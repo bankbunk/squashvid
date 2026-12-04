@@ -318,7 +318,15 @@ export async function runPreflightForUrl(
           const data = (await r.json()) as { title?: string; files?: Array<{ id: string; name: string; size: number }> };
           const files: InspectedFileItem[] = (data.files || []).map((f, i) => {
             const ext = getExt(f.name);
-            return { id: String(i + 1), name: f.name, path: f.name, sizeBytes: f.size, isVideo: VIDEO_EXTENSIONS.has(ext), ext };
+            return {
+              id: String(i + 1),
+              name: f.name,
+              path: f.name,
+              sizeBytes: f.size,
+              isVideo: VIDEO_EXTENSIONS.has(ext),
+              ext,
+              directUrl: `https://pixeldrain.com/u/${f.id}`,
+            };
           });
           const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
           const df = diskFlags(total, false);

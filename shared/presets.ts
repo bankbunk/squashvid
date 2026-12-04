@@ -1,4 +1,4 @@
-import type { AppSettings, ComposerSavedState, EncoderConfig, PresetDefinition } from './types.ts';
+import type { AppSettings, ComposerSavedState, EncoderConfig, InspectedFileItem, PresetDefinition } from './types.ts';
 
 export const BASE_ENCODER_CONFIG: EncoderConfig = {
   videoCodec: 'libx265',
@@ -306,4 +306,109 @@ export function estimateEncodeMinutes(config: EncoderConfig, durationSec: number
   const coreFactor = Math.max(1, cores) / 2;
   const effSpeed = Math.max(0.04, speed * resFactor * passFactor * coreFactor);
   return Math.max(1, Math.ceil((durationSec / effSpeed) / 60));
+}
+
+export const SMALL_FILE_THRESHOLD_BYTES = 200_000_000; // 200 MB
+export const SMALL_BATCH_MAX_BYTES = 1_500_000_000; // 1.5 GB per grouped small-file runner
+export const SMALL_BATCH_MAX_FILES = 12;
+const LONE_SMALL_MERGE_MAX_BIG = 3_500_000_000; // Only piggyback a lone <200MB file onto a <=3.5 GB runner
+
+export interface PackedRunnerGroup {
+  files: InspectedFileItem[];
+  totalBytes: number | null;
+  groupedSmallCount: number;
+}
+
+/**
+ * Splits checked files across parallel matrix runners:
+ * - Each file >= 200 MB (or unknown size) gets its own dedicated runner VM.
+ * - Small files (< 200 MB) are packed together (<= 1.5 GB & <= 12 files per runner)
+ *   to avoid wasting VM boot time and per-job minute rounding.
+ * - A single lone < 200 MB file piggybacks onto the smallest big runner (if <= 3.5 GB).
+ */
+export function packFilesIntoRunners(
+  allFiles: InspectedFileItem[],
+  selectedIds: Set<string>,
+  smallThresholdBytes = SMALL_FILE_THRESHOLD_BYTES,
+): { groups: PackedRunnerGroup[]; smallGroupedTotal: number } {
+  const selected = allFiles.filter((f) => selectedIds.has(f.id));
+  if (selected.length === 0) return { groups: [], smallGroupedTotal: 0 };
+  if (selected.length === 1) {
+    const f = selected[0];
+    return {
+      groups: [{ files: [f], totalBytes: f.sizeBytes ?? null, groupedSmallCount: 0 }],
+      smallGroupedTotal: 0,
+    };
+  }
+
+  const big: InspectedFileItem[] = [];
+  const small: InspectedFileItem[] = [];
+  for (const f of selected) {
+    if (typeof f.sizeBytes === 'number' && f.sizeBytes > 0 && f.sizeBytes < smallThresholdBytes) {
+      small.push(f);
+    } else {
+      big.push(f);
+    }
+  }
+
+  const groups: PackedRunnerGroup[] = big.map((f) => ({
+    files: [f],
+    totalBytes: f.sizeBytes ?? null,
+    groupedSmallCount: 0,
+  }));
+
+  let smallGroupedTotal = 0;
+
+  if (small.length === 1 && groups.length > 0) {
+    // Piggyback a single tiny file onto the smallest big runner (staying well under 6 GB/IP cap)
+    let bestIdx = -1;
+    let bestSize = Infinity;
+    for (let i = 0; i < groups.length; i++) {
+      const sz = groups[i].totalBytes;
+      if (typeof sz === 'number' && sz > 0 && sz <= LONE_SMALL_MERGE_MAX_BIG && sz < bestSize) {
+        bestSize = sz;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1) {
+      groups[bestIdx].files.push(small[0]);
+      groups[bestIdx].totalBytes = bestSize + (small[0].sizeBytes || 0);
+      groups[bestIdx].groupedSmallCount = 1;
+      smallGroupedTotal = 1;
+    } else {
+      groups.push({ files: [small[0]], totalBytes: small[0].sizeBytes ?? null, groupedSmallCount: 0 });
+    }
+  } else if (small.length > 0) {
+    // Greedy pack small files (<200 MB) in original order
+    let curFiles: InspectedFileItem[] = [];
+    let curBytes = 0;
+    for (const sf of small) {
+      const sz = sf.sizeBytes || 0;
+      if (
+        curFiles.length > 0 &&
+        (curBytes + sz > SMALL_BATCH_MAX_BYTES || curFiles.length >= SMALL_BATCH_MAX_FILES)
+      ) {
+        groups.push({
+          files: curFiles,
+          totalBytes: curBytes,
+          groupedSmallCount: curFiles.length > 1 ? curFiles.length : 0,
+        });
+        if (curFiles.length > 1) smallGroupedTotal += curFiles.length;
+        curFiles = [];
+        curBytes = 0;
+      }
+      curFiles.push(sf);
+      curBytes += sz;
+    }
+    if (curFiles.length > 0) {
+      groups.push({
+        files: curFiles,
+        totalBytes: curBytes,
+        groupedSmallCount: curFiles.length > 1 ? curFiles.length : 0,
+      });
+      if (curFiles.length > 1) smallGroupedTotal += curFiles.length;
+    }
+  }
+
+  return { groups, smallGroupedTotal };
 }

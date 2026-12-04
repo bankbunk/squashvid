@@ -223,6 +223,14 @@ def probe_remote_size(
                 r = requests.get(f"https://pixeldrain.com/api/file/{m.group(1)}/info", timeout=15)
                 if r.status_code == 200:
                     return int(r.json().get("size") or 0) or None
+            ml = re.search(r"pixeldrain\.(?:com|net)/l/([A-Za-z0-9_-]+)", url)
+            if ml:
+                r = requests.get(f"https://pixeldrain.com/api/list/{ml.group(1)}", timeout=20)
+                if r.status_code == 200:
+                    fms = r.json().get("files") or []
+                    wanted = _expand_index_set(selected_files) if selected_files and selected_files != "all" else None
+                    total = sum(int(fm.get("size") or 0) for i, fm in enumerate(fms, start=1) if not wanted or i in wanted)
+                    return total or None
 
         if source_type in ("direct", "archive", "dropbox"):
             target = _rewrite_dropbox(url) if source_type == "dropbox" else url
@@ -400,7 +408,9 @@ def _run_aria2_http(
         "--allow-overwrite=true",
     ]
     if out_name:
-        cmd.extend(["--out", out_name])
+        safe_out = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", out_name).strip().strip(".")
+        if safe_out:
+            cmd.extend(["--out", safe_out])
     if cookies_file:
         cmd.extend(["--load-cookies", cookies_file])
     for k, v in headers.items():
@@ -779,12 +789,17 @@ def download_source(
             lst = requests.get(f"https://pixeldrain.com/api/list/{m_list.group(1)}", timeout=20).json()
             files_meta = lst.get("files") or []
             wanted = _expand_index_set(selected_files) if selected_files and selected_files != "all" else None
-            for idx, fm in enumerate(files_meta, start=1):
-                if wanted and idx not in wanted:
-                    continue
+            chosen = [fm for idx, fm in enumerate(files_meta, start=1) if not wanted or idx in wanted]
+            total_n = len(chosen)
+            for c_idx, fm in enumerate(chosen, start=1):
+                def _pd_cb(pct: float, spd: str | None, eta: int | None, _: str | None, _i: int = c_idx) -> None:
+                    if progress_cb:
+                        overall = ((_i - 1) + pct / 100.0) / max(1, total_n) * 100.0
+                        lbl = f"Downloading file {_i}/{total_n} ({pct:.0f}%)" if total_n > 1 else None
+                        progress_cb(overall, spd, eta, lbl)
                 sub = _run_aria2_http(
                     f"https://pixeldrain.com/api/file/{fm['id']}?download",
-                    raw_dir, headers, out_name=fm.get("name"), progress_cb=progress_cb
+                    raw_dir, headers, out_name=fm.get("name"), progress_cb=_pd_cb
                 )
                 downloaded.extend(sub)
         elif m_file:

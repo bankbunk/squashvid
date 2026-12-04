@@ -805,7 +805,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         maxParallel?: number;
       }>(request);
 
-      const items = (body.items || []).filter((it) => it && String(it.url || '').trim()).slice(0, 25);
+      const items = (body.items || []).filter((it) => it && String(it.url || '').trim()).slice(0, 50);
       if (!items.length) return errorJson('Provide at least one source URL or torrent');
 
       const appSettings = await getAppSettings(env);

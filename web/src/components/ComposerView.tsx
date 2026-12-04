@@ -23,6 +23,7 @@ import {
   BUILTIN_PRESETS,
   estimateEncodeMinutes,
   estimateOutputSizeBytes,
+  packFilesIntoRunners,
 } from '@shared/presets.ts';
 import type {
   BunkrAlbum,
@@ -346,8 +347,8 @@ export function ComposerView({
         const files = remoteInspections[url]?.files || pf.files;
         const sel = selectedByUrl[url];
         if (files?.length && sel?.size) {
-          const selSum = files.filter((f) => sel.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
-          if (selSum > 58 * 1024 ** 3) continue;
+          const { groups: checkGroups } = packFilesIntoRunners(files, sel);
+          if (checkGroups.some((g) => (g.totalBytes || 0) > 58 * 1024 ** 3)) continue;
         } else {
           continue;
         }
@@ -355,37 +356,79 @@ export function ComposerView({
       const rem = remoteInspections[url];
       const files = rem?.status === 'ready' ? rem.files : pf?.files;
       const sel = selectedByUrl[url];
-      let selectedExpr: string | undefined;
-      let knownSize = pf?.sizeBytes ?? rem?.total_size_bytes ?? null;
+      const baseTitle = (rem?.status === 'ready' ? rem.title : pf?.filename) || 'Video';
+      const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
+      const inspId = rem?.status === 'ready' ? rem.id : pf?.inspectionId;
+
       if (files?.length && sel) {
         if (sel.size === 0) continue;
-        if (sel.size < files.length) {
-          selectedExpr = compressIndices(Array.from(sel));
+        const { groups } = packFilesIntoRunners(files, sel);
+        for (const grp of groups) {
+          if (grp.files.length === 1) {
+            const f = grp.files[0];
+            if (f.directUrl) {
+              out.push({
+                url: f.directUrl,
+                title: f.name,
+                sourceType: baseType,
+                knownSizeBytes: f.sizeBytes ?? null,
+              });
+            } else {
+              out.push({
+                url,
+                title: f.name,
+                sourceType: baseType,
+                selectedFiles: files.length === 1 ? undefined : f.id,
+                inspectionId: inspId,
+                knownSizeBytes: f.sizeBytes ?? null,
+              });
+            }
+          } else {
+            const label =
+              grp.groupedSmallCount === grp.files.length
+                ? `${baseTitle} (${grp.files.length} small files)`
+                : `${grp.files[0].name} (+${grp.files.length - 1} small)`;
+            out.push({
+              url,
+              title: label,
+              sourceType: baseType,
+              selectedFiles: grp.files.length < files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
+              inspectionId: inspId,
+              knownSizeBytes: grp.totalBytes,
+            });
+          }
         }
-        const sum = files.filter((f) => sel.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
-        if (sum > 0) knownSize = sum;
+        continue;
       }
+
       out.push({
         url,
-        title: rem?.status === 'ready' ? rem.title : pf?.filename,
-        sourceType: pf?.sourceType || rem?.source_type || 'auto',
-        selectedFiles: selectedExpr,
-        inspectionId: rem?.status === 'ready' ? rem.id : pf?.inspectionId,
-        knownSizeBytes: knownSize,
+        title: baseTitle,
+        sourceType: baseType,
+        inspectionId: inspId,
+        knownSizeBytes: pf?.sizeBytes ?? rem?.total_size_bytes ?? null,
       });
     }
 
     for (const lt of localTorrents) {
       if (lt.selectedIds.size === 0) continue;
-      const selSum = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
-      out.push({
-        url: lt.sourceUrl,
-        title: lt.title,
-        sourceType: 'torrent',
-        selectedFiles: lt.selectedIds.size < lt.files.length ? compressIndices(Array.from(lt.selectedIds)) : 'all',
-        inspectionId: lt.id,
-        knownSizeBytes: selSum || lt.totalSizeBytes,
-      });
+      const { groups } = packFilesIntoRunners(lt.files, lt.selectedIds);
+      for (const grp of groups) {
+        const label =
+          grp.files.length === 1
+            ? grp.files[0].name
+            : grp.groupedSmallCount === grp.files.length
+              ? `${lt.title} (${grp.files.length} small files)`
+              : `${grp.files[0].name} (+${grp.files.length - 1} small)`;
+        out.push({
+          url: lt.sourceUrl,
+          title: label,
+          sourceType: 'torrent',
+          selectedFiles: grp.files.length < lt.files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
+          inspectionId: lt.id,
+          knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
+        });
+      }
     }
     return out;
   }, [parsedUrls, preflights, overrideErrors, remoteInspections, selectedByUrl, localTorrents]);
@@ -636,12 +679,20 @@ export function ComposerView({
                       </div>
                     ) : null}
 
-                    {pickerFiles && pickerFiles.length > 0 ? (
+                    {pickerFiles && pickerFiles.length > 0 ? (() => {
+                      const packed = selSet ? packFilesIntoRunners(pickerFiles, selSet) : { groups: [], smallGroupedTotal: 0 };
+                      return (
                       <div className="file-picker-box">
                         <div className="file-picker-bar">
                           <span className="mono" style={{ color: 'var(--text-2)' }}>
                             {selSet?.size ?? 0} / {pickerFiles.length} selected
                             {selBytes > 0 ? ` · ${fmtBytes(selBytes)}` : ''}
+                            {packed.groups.length > 0 ? (
+                              <span style={{ color: 'var(--accent-bright)' }}>
+                                {` → ${packed.groups.length} runner${packed.groups.length === 1 ? '' : 's'}`}
+                                {packed.smallGroupedTotal > 0 ? ` (${packed.smallGroupedTotal} <200MB grouped)` : ''}
+                              </span>
+                            ) : null}
                           </span>
                           <div className="row" style={{ gap: 4 }}>
                             <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'videos')}>
@@ -674,7 +725,8 @@ export function ComposerView({
                           ))}
                         </div>
                       </div>
-                    ) : null}
+                      );
+                    })() : null}
                   </div>
                 );
               })}
@@ -684,6 +736,7 @@ export function ComposerView({
           {/* Locally dropped .torrent files */}
           {localTorrents.map((lt) => {
             const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
+            const ltPacked = packFilesIntoRunners(lt.files, lt.selectedIds);
             return (
               <div key={lt.id} className="pf-item ready">
                 <div className="row-between">
@@ -706,6 +759,12 @@ export function ComposerView({
                   <div className="file-picker-bar">
                     <span className="mono" style={{ color: 'var(--text-2)' }}>
                       {lt.selectedIds.size} / {lt.files.length} selected · Total {fmtBytes(lt.totalSizeBytes)}
+                      {ltPacked.groups.length > 0 ? (
+                        <span style={{ color: 'var(--accent-bright)' }}>
+                          {` → ${ltPacked.groups.length} runner${ltPacked.groups.length === 1 ? '' : 's'}`}
+                          {ltPacked.smallGroupedTotal > 0 ? ` (${ltPacked.smallGroupedTotal} <200MB grouped)` : ''}
+                        </span>
+                      ) : null}
                     </span>
                     <div className="row" style={{ gap: 4 }}>
                       <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'videos')}>Videos only</button>
