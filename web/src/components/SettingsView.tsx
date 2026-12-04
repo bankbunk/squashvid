@@ -329,7 +329,7 @@ export function SettingsView({
                 </span>
               </div>
               <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
-                {repo?.fullName || 'bankbunk/video-compressor'} ({repo?.defaultBranch || 'main'})
+                {repo?.fullName || 'bankbunk/squashvid'} ({repo?.defaultBranch || 'main'})
               </div>
               <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
                 Spec: {repo?.runnerSpec || '2 vCPU · 8 GB RAM'}

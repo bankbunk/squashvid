@@ -82,6 +82,7 @@ jobs:
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           PAYLOAD_SECRET: ${{ secrets.PAYLOAD_SECRET }}
           GH_TOKEN: ${{ github.token }}
+          REPO_IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
           ffmpeg -version | head -n 1
           python -u runner/main.py --mode compress --job-id "${{ matrix.job_id }}"

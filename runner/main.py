@@ -128,7 +128,10 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         print(f"[job] id={job_id} type={source_type} cores={cores}", flush=True)
 
         # 1. Pre-flight Bunkr check BEFORE spending time downloading & encoding
-        fallback_allowed = bool(config.get("fallbackToRelease", True))
+        repo_is_private = (os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() != "false")
+        fallback_allowed = bool(config.get("fallbackToRelease", True)) and repo_is_private
+        if bool(config.get("fallbackToRelease", True)) and not repo_is_private:
+            print("[security] repo is public; GitHub Release fallback disabled automatically.", flush=True)
         if not bunkr:
             if not fallback_allowed:
                 raise RuntimeError("BUNKR_TOKEN secret is not configured in GitHub Actions.")

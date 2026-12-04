@@ -9,6 +9,6 @@ database_id = "97f9e8e1-b121-47de-8ef6-b60853fdaf5f"
 
 [vars]
 GITHUB_OWNER = "bankbunk"
-GITHUB_REPO = "video-compressor"
+GITHUB_REPO = "squashvid"
 GITHUB_BRANCH = "main"
 APP_NAME = "Squash"

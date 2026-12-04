@@ -28,7 +28,7 @@ function getEnv(): Env {
   return {
     DB: cachedDb,
     GITHUB_OWNER: (e.GITHUB_OWNER || 'bankbunk').trim(),
-    GITHUB_REPO: (e.GITHUB_REPO || 'video-compressor').trim(),
+    GITHUB_REPO: (e.GITHUB_REPO || 'squashvid').trim(),
     GITHUB_BRANCH: (e.GITHUB_BRANCH || 'main').trim(),
     APP_NAME: (e.APP_NAME || 'Squash').trim(),
     GITHUB_TOKEN: (e.GITHUB_TOKEN || '').trim(),

@@ -826,7 +826,7 @@ def download_source(
 
     elif source_type == "gdrive":
         import gdown
-        out = gdown.download(url=url, output=raw_dir + os.sep, fuzzy=True, quiet=False)
+        out = gdown.download(url=url, output=raw_dir + os.sep, fuzzy=True, quiet=True)
         if out and os.path.isfile(out):
             downloaded = [out]
         else:
