@@ -1,13 +1,10 @@
-import { onRequest } from '../functions/api/[[route]].ts';
-import { createD1RestDatabase } from '../functions/_lib/d1-rest.ts';
-import type { AppContext, Env } from '../functions/_lib/env.ts';
+import { onRequest } from '../api/[[route]].ts';
+import { createD1RestDatabase } from './d1-rest.ts';
+import type { AppContext, Env } from './env.ts';
 
 declare const process: { env: Record<string, string | undefined> };
 
-export const config = {
-  runtime: 'nodejs',
-  maxDuration: 30,
-};
+export const maxDuration = 30;
 
 let cachedDb: D1Database | null = null;
 
@@ -49,7 +46,7 @@ function normalizeRewrittenRequest(request: Request): Request {
   if (routeParam === null) return request;
 
   url.searchParams.delete('__route');
-  if (url.pathname === '/api/index' || url.pathname === '/api') {
+  if (url.pathname === '/api/index' || url.pathname === '/api/index.mjs' || url.pathname === '/api') {
     const clean = routeParam.replace(/^\/+/, '');
     url.pathname = `/api/${clean}`;
   }
