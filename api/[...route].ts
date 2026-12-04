@@ -1,0 +1,84 @@
+import { onRequest } from '../functions/api/[[route]].ts';
+import { createD1RestDatabase } from '../functions/_lib/d1-rest.ts';
+import type { AppContext, Env } from '../functions/_lib/env.ts';
+
+declare const process: { env: Record<string, string | undefined> };
+
+export const config = {
+  runtime: 'nodejs',
+  maxDuration: 30,
+};
+
+let cachedDb: D1Database | null = null;
+
+function getEnv(): Env {
+  const e = process.env;
+  if (!cachedDb) {
+    const accountId = (e.CLOUDFLARE_ACCOUNT_ID || '').trim();
+    const databaseId = (e.D1_DATABASE_ID || '').trim();
+    if (!accountId || !databaseId) {
+      throw new Error('Missing CLOUDFLARE_ACCOUNT_ID or D1_DATABASE_ID environment variables');
+    }
+    cachedDb = createD1RestDatabase({
+      accountId,
+      databaseId,
+      apiToken: e.CLOUDFLARE_API_TOKEN,
+      email: e.CLOUDFLARE_EMAIL,
+      apiKey: e.CLOUDFLARE_API_KEY,
+    });
+  }
+
+  return {
+    DB: cachedDb,
+    GITHUB_OWNER: (e.GITHUB_OWNER || 'bankbunk').trim(),
+    GITHUB_REPO: (e.GITHUB_REPO || 'video-compressor').trim(),
+    GITHUB_BRANCH: (e.GITHUB_BRANCH || 'main').trim(),
+    APP_NAME: (e.APP_NAME || 'Squash').trim(),
+    GITHUB_TOKEN: (e.GITHUB_TOKEN || '').trim(),
+    BUNKR_TOKEN: (e.BUNKR_TOKEN || '').trim(),
+    PAYLOAD_SECRET: (e.PAYLOAD_SECRET || '').trim(),
+    WEBHOOK_SECRET: (e.WEBHOOK_SECRET || '').trim(),
+    SESSION_SECRET: (e.SESSION_SECRET || '').trim(),
+    APP_PASSWORD_HASH: (e.APP_PASSWORD_HASH || '').trim(),
+  };
+}
+
+export default {
+  async fetch(request: Request): Promise<Response> {
+    const bgTasks: Promise<unknown>[] = [];
+    let env: Env;
+    try {
+      env = getEnv();
+    } catch (err) {
+      return new Response(
+        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Server misconfigured' }),
+        { status: 500, headers: { 'Content-Type': 'application/json; charset=utf-8' } },
+      );
+    }
+
+    const ctx = {
+      request: request as unknown as AppContext['request'],
+      env,
+      params: {},
+      data: {},
+      functionPath: new URL(request.url).pathname,
+      waitUntil(promise: Promise<unknown>) {
+        bgTasks.push(promise.catch(() => {}));
+      },
+      passThroughOnException() {},
+      next: async () => new Response('Not Found', { status: 404 }),
+    } as unknown as AppContext;
+
+    const response = await onRequest(ctx);
+
+    if (bgTasks.length > 0) {
+      // Wait briefly for webhook notifications / log-purge tasks inside Node function lifecycle
+      await Promise.race([
+        Promise.allSettled(bgTasks),
+        new Promise((r) => setTimeout(r, 12_000)),
+      ]);
+    }
+
+    return response;
+  },
+};

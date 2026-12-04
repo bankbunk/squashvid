@@ -1,0 +1,11 @@
+.env
+.env.*
+.git
+.github
+.wrangler
+runner
+migrations
+node_modules
+dist
+README.md
+*.tsbuildinfo
