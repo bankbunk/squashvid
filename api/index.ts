@@ -43,6 +43,28 @@ function getEnv(): Env {
   };
 }
 
+function normalizeRewrittenRequest(request: Request): Request {
+  const url = new URL(request.url);
+  const routeParam = url.searchParams.get('__route');
+  if (routeParam === null) return request;
+
+  url.searchParams.delete('__route');
+  if (url.pathname === '/api/index' || url.pathname === '/api') {
+    const clean = routeParam.replace(/^\/+/, '');
+    url.pathname = `/api/${clean}`;
+  }
+  const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
+  const init: RequestInit & { duplex?: 'half' } = {
+    method: request.method,
+    headers: request.headers,
+  };
+  if (hasBody && request.body) {
+    init.body = request.body;
+    init.duplex = 'half';
+  }
+  return new Request(url.toString(), init);
+}
+
 export default {
   async fetch(request: Request): Promise<Response> {
     const bgTasks: Promise<unknown>[] = [];
@@ -56,12 +78,13 @@ export default {
       );
     }
 
+    const req = normalizeRewrittenRequest(request);
     const ctx = {
-      request: request as unknown as AppContext['request'],
+      request: req as unknown as AppContext['request'],
       env,
       params: {},
       data: {},
-      functionPath: new URL(request.url).pathname,
+      functionPath: new URL(req.url).pathname,
       waitUntil(promise: Promise<unknown>) {
         bgTasks.push(promise.catch(() => {}));
       },
@@ -72,7 +95,6 @@ export default {
     const response = await onRequest(ctx);
 
     if (bgTasks.length > 0) {
-      // Wait briefly for webhook notifications / log-purge tasks inside Node function lifecycle
       await Promise.race([
         Promise.allSettled(bgTasks),
         new Promise((r) => setTimeout(r, 12_000)),
