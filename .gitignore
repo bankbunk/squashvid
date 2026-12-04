@@ -1,0 +1,25 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+.dev.vars
+
+# Dependencies & builds
+node_modules/
+dist/
+.wrangler/
+.vite/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+*.log
+tmp/

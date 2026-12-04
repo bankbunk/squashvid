@@ -1,0 +1,1026 @@
+import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import {
+  Zap,
+  Search,
+  Upload,
+  ChevronDown,
+  ChevronUp,
+  FolderPlus,
+  BookmarkPlus,
+  Trash2,
+  ExternalLink,
+  Loader2,
+  AlertTriangle,
+  CheckCircle2,
+  HelpCircle,
+  XCircle,
+  RefreshCw,
+  HardDrive,
+  FileVideo,
+  Radar,
+} from 'lucide-react';
+import {
+  BUILTIN_PRESETS,
+  estimateEncodeMinutes,
+  estimateOutputSizeBytes,
+} from '@shared/presets.ts';
+import type {
+  BunkrAlbum,
+  ComposerSavedState,
+  EncoderConfig,
+  InspectedFileItem,
+  PreflightItemResult,
+  PresetDefinition,
+  SourceType,
+} from '@shared/types.ts';
+import { api, type BunkrHealth, type InspectionResponse } from '../lib/api.ts';
+import { compressIndices, fmtBytes, fmtDuration, sourceLabel, summarizeConfig } from '../lib/format.ts';
+import { EncoderTabs } from './EncoderTabs.tsx';
+import { Modal } from './Modal.tsx';
+
+interface LocalTorrentEntry {
+  id: string;
+  title: string;
+  sourceUrl: string;
+  totalSizeBytes: number;
+  files: InspectedFileItem[];
+  selectedIds: Set<string>;
+}
+
+interface ComposerViewProps {
+  state: ComposerSavedState;
+  onStateChange: (next: ComposerSavedState) => void;
+  customPresets: PresetDefinition[];
+  onCreatePreset: (name: string, desc: string, cfg: EncoderConfig) => Promise<void>;
+  onDeletePreset: (id: string) => Promise<void>;
+  albums: BunkrAlbum[];
+  onRefreshAlbums: () => Promise<void>;
+  bunkrHealth: BunkrHealth | null;
+  runnerCores: number;
+  prefillUrl?: string | null;
+  onPrefillConsumed?: () => void;
+  onDispatched: (count: number) => void;
+  notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
+}
+
+export function ComposerView({
+  state,
+  onStateChange,
+  customPresets,
+  onCreatePreset,
+  onDeletePreset,
+  albums,
+  onRefreshAlbums,
+  bunkrHealth,
+  runnerCores,
+  prefillUrl,
+  onPrefillConsumed,
+  onDispatched,
+  notify,
+}: ComposerViewProps) {
+  const [urlsText, setUrlsText] = useState('');
+  const [cookies, setCookies] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [preflights, setPreflights] = useState<Array<PreflightItemResult & { inspectionId?: string }>>([]);
+  const [overrideErrors, setOverrideErrors] = useState<Record<string, boolean>>({});
+  const [selectedByUrl, setSelectedByUrl] = useState<Record<string, Set<string>>>({});
+  const [remoteInspections, setRemoteInspections] = useState<Record<string, InspectionResponse>>({});
+  const [localTorrents, setLocalTorrents] = useState<LocalTorrentEntry[]>([]);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [newPresetName, setNewPresetName] = useState('');
+  const [newPresetDesc, setNewPresetDesc] = useState('');
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [refreshingAlbums, setRefreshingAlbums] = useState(false);
+  const [lastCheckedKey, setLastCheckedKey] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const parsedUrls = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const raw of urlsText.split(/\r?\n/)) {
+      const t = raw.trim();
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      list.push(t);
+    }
+    return list.slice(0, 25);
+  }, [urlsText]);
+
+  useEffect(() => {
+    if (prefillUrl) {
+      setUrlsText(prefillUrl);
+      onPrefillConsumed?.();
+    }
+  }, [prefillUrl, onPrefillConsumed]);
+
+  // Smart auto-preflight 750ms after URL list changes (free Cloudflare Worker check!)
+  useEffect(() => {
+    if (!parsedUrls.length) {
+      setPreflights([]);
+      setLastCheckedKey('');
+      return;
+    }
+    const key = parsedUrls.join('\n') + '|' + state.config.sourceOverride;
+    if (key === lastCheckedKey) return;
+    const timer = setTimeout(() => {
+      void runPreflight(parsedUrls, true);
+    }, 750);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [parsedUrls, state.config.sourceOverride]);
+
+  // Poll any active remote inspections (magnet DHT / yt-dlp playlist)
+  useEffect(() => {
+    const pending = Object.entries(remoteInspections).filter(
+      ([, v]) => v.status === 'queued' || v.status === 'running',
+    );
+    if (!pending.length) return;
+    const timer = setInterval(async () => {
+      for (const [url, insp] of pending) {
+        try {
+          const res = await api.getInspection(insp.id);
+          const next = res.inspection;
+          setRemoteInspections((prev) => ({ ...prev, [url]: next }));
+          if (next.status === 'ready') {
+            const vids = next.files.filter((f) => f.isVideo);
+            const defaults = vids.length ? vids : next.files;
+            setSelectedByUrl((prev) => ({ ...prev, [url]: new Set(defaults.map((f) => f.id)) }));
+            notify(`Inspected "${next.title}" · ${next.files.length} file(s)`, 'ok');
+          } else if (next.status === 'failed') {
+            notify(next.error_message || 'Remote inspect failed', 'err');
+          }
+        } catch {
+          // keep polling
+        }
+      }
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [remoteInspections, notify]);
+
+  const allPresets = useMemo(() => [...BUILTIN_PRESETS, ...customPresets], [customPresets]);
+  const activePreset = useMemo(() => allPresets.find((p) => p.id === state.presetId), [allPresets, state.presetId]);
+
+  function updateConfig(patch: Partial<EncoderConfig>) {
+    onStateChange({
+      ...state,
+      presetId: 'custom',
+      config: { ...state.config, ...patch },
+    });
+  }
+
+  function applyPreset(p: PresetDefinition) {
+    onStateChange({
+      ...state,
+      presetId: p.id,
+      config: {
+        ...p.config,
+        // Preserve per-session delivery preferences the user set
+        referer: state.config.referer,
+        userAgent: state.config.userAgent,
+        customName: state.config.customName,
+        fallbackToRelease: state.config.fallbackToRelease,
+        neverInflate: state.config.neverInflate,
+        autoFitTimeout: state.config.autoFitTimeout,
+        overLimitPolicy: state.config.overLimitPolicy,
+      },
+    });
+  }
+
+  async function runPreflight(urls = parsedUrls, silent = false) {
+    if (!urls.length) return;
+    setChecking(true);
+    setLastCheckedKey(urls.join('\n') + '|' + state.config.sourceOverride);
+    try {
+      const res = await api.preflight({
+        urls,
+        referer: state.config.referer || undefined,
+        userAgent: state.config.userAgent || undefined,
+        cookie: cookies && !cookies.includes('\t') ? cookies : undefined,
+        sourceOverride: state.config.sourceOverride,
+      });
+      setPreflights(res.items);
+      // Pre-select video files automatically for any parsed torrent/Gofile/Pixeldrain album
+      setSelectedByUrl((prev) => {
+        const next = { ...prev };
+        for (const it of res.items) {
+          if (it.files?.length && !next[it.normalizedUrl]) {
+            const vids = it.files.filter((f) => f.isVideo);
+            next[it.normalizedUrl] = new Set((vids.length ? vids : it.files).map((f) => f.id));
+          }
+        }
+        return next;
+      });
+      if (!silent) {
+        const okCount = res.items.filter((i) => i.status === 'ready').length;
+        notify(`Checked ${res.items.length} link(s): ${okCount} verified ready`, 'info');
+      }
+    } catch (err) {
+      if (!silent) notify(err instanceof Error ? err.message : 'Pre-flight check failed', 'err');
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function handleTorrentFiles(fileList: FileList | null) {
+    if (!fileList?.length) return;
+    for (const file of Array.from(fileList)) {
+      if (!file.name.toLowerCase().endsWith('.torrent')) {
+        notify(`Skipped "${file.name}" — only .torrent files can be dropped here`, 'err');
+        continue;
+      }
+      try {
+        const res = await api.uploadTorrentFile(file);
+        const insp = res.inspection;
+        const vids = insp.files.filter((f) => f.isVideo);
+        const initialSel = new Set((vids.length ? vids : insp.files).map((f) => f.id));
+        setLocalTorrents((prev) => [
+          ...prev,
+          {
+            id: insp.id,
+            title: insp.title,
+            sourceUrl: insp.source_url,
+            totalSizeBytes: insp.total_size_bytes || 0,
+            files: insp.files,
+            selectedIds: initialSel,
+          },
+        ]);
+        notify(`Parsed "${insp.title}" (${insp.files.length} files) · 0 Actions min used`, 'ok');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Could not parse .torrent file', 'err');
+      }
+    }
+  }
+
+  async function triggerRemoteInspect(url: string, sourceType: SourceType) {
+    try {
+      const res = await api.startRemoteInspect({
+        url,
+        sourceType,
+        referer: state.config.referer || undefined,
+        userAgent: state.config.userAgent || undefined,
+        cookies: cookies.trim() || undefined,
+      });
+      setRemoteInspections((prev) => ({
+        ...prev,
+        [url]: { id: res.id, source_url: url, source_type: sourceType, title: 'Resolving metadata…', status: 'queued', files: [] },
+      }));
+      notify('Remote inspect started (~20–60s, exits immediately — 0 idle min)', 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to launch remote inspect', 'err');
+    }
+  }
+
+  function onDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDragging(false);
+    if (e.dataTransfer.files?.length) {
+      void handleTorrentFiles(e.dataTransfer.files);
+    }
+  }
+
+  function toggleUrlFile(url: string, id: string) {
+    setSelectedByUrl((prev) => {
+      const cur = new Set(prev[url] || []);
+      if (cur.has(id)) cur.delete(id);
+      else cur.add(id);
+      return { ...prev, [url]: cur };
+    });
+  }
+
+  function setUrlFileSelection(url: string, files: InspectedFileItem[], mode: 'all' | 'videos' | 'none') {
+    const next =
+      mode === 'none'
+        ? new Set<string>()
+        : mode === 'videos'
+          ? new Set(files.filter((f) => f.isVideo).map((f) => f.id))
+          : new Set(files.map((f) => f.id));
+    setSelectedByUrl((prev) => ({ ...prev, [url]: next }));
+  }
+
+  function setLocalTorrentSelection(tid: string, mode: 'all' | 'videos' | 'none') {
+    setLocalTorrents((prev) =>
+      prev.map((t) => {
+        if (t.id !== tid) return t;
+        const sel =
+          mode === 'none'
+            ? new Set<string>()
+            : mode === 'videos'
+              ? new Set(t.files.filter((f) => f.isVideo).map((f) => f.id))
+              : new Set(t.files.map((f) => f.id));
+        return { ...t, selectedIds: sel };
+      }),
+    );
+  }
+
+  function toggleLocalTorrentFile(tid: string, fid: string) {
+    setLocalTorrents((prev) =>
+      prev.map((t) => {
+        if (t.id !== tid) return t;
+        const sel = new Set(t.selectedIds);
+        if (sel.has(fid)) sel.delete(fid);
+        else sel.add(fid);
+        return { ...t, selectedIds: sel };
+      }),
+    );
+  }
+
+  // Build final dispatch items
+  const dispatchItems = useMemo(() => {
+    const out: Array<{
+      url: string;
+      title?: string;
+      sourceType?: SourceType;
+      selectedFiles?: string;
+      inspectionId?: string;
+      knownSizeBytes?: number | null;
+    }> = [];
+
+    const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
+
+    for (const url of parsedUrls) {
+      const pf = pfMap.get(url);
+      if (pf?.status === 'error' && !overrideErrors[url]) {
+        // Allow torrent whose total > 58GB if user picked a smaller subset!
+        const files = remoteInspections[url]?.files || pf.files;
+        const sel = selectedByUrl[url];
+        if (files?.length && sel?.size) {
+          const selSum = files.filter((f) => sel.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
+          if (selSum > 58 * 1024 ** 3) continue;
+        } else {
+          continue;
+        }
+      }
+      const rem = remoteInspections[url];
+      const files = rem?.status === 'ready' ? rem.files : pf?.files;
+      const sel = selectedByUrl[url];
+      let selectedExpr: string | undefined;
+      let knownSize = pf?.sizeBytes ?? rem?.total_size_bytes ?? null;
+      if (files?.length && sel) {
+        if (sel.size === 0) continue;
+        if (sel.size < files.length) {
+          selectedExpr = compressIndices(Array.from(sel));
+        }
+        const sum = files.filter((f) => sel.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
+        if (sum > 0) knownSize = sum;
+      }
+      out.push({
+        url,
+        title: rem?.status === 'ready' ? rem.title : pf?.filename,
+        sourceType: pf?.sourceType || rem?.source_type || 'auto',
+        selectedFiles: selectedExpr,
+        inspectionId: rem?.status === 'ready' ? rem.id : pf?.inspectionId,
+        knownSizeBytes: knownSize,
+      });
+    }
+
+    for (const lt of localTorrents) {
+      if (lt.selectedIds.size === 0) continue;
+      const selSum = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
+      out.push({
+        url: lt.sourceUrl,
+        title: lt.title,
+        sourceType: 'torrent',
+        selectedFiles: lt.selectedIds.size < lt.files.length ? compressIndices(Array.from(lt.selectedIds)) : 'all',
+        inspectionId: lt.id,
+        knownSizeBytes: selSum || lt.totalSizeBytes,
+      });
+    }
+    return out;
+  }, [parsedUrls, preflights, overrideErrors, remoteInspections, selectedByUrl, localTorrents]);
+
+  async function handleDispatch() {
+    if (!dispatchItems.length) {
+      notify('Add at least one valid URL or .torrent file (with ≥1 selected file).', 'err');
+      return;
+    }
+    if (state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
+      notify('Enter a name for the new Bunkr album.', 'err');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const chosenAlbum = albums.find((a) => String(a.id) === String(state.albumId));
+      const res = await api.createJobs({
+        items: dispatchItems,
+        presetId: state.presetId,
+        presetName: activePreset?.name || 'Custom',
+        config: state.config,
+        cookies: cookies.trim() || undefined,
+        albumMode: state.albumMode,
+        albumId: chosenAlbum ? String(chosenAlbum.id) : state.albumId || undefined,
+        albumName: chosenAlbum?.name,
+        albumUrl: chosenAlbum?.url,
+        newAlbumName: state.newAlbumName.trim() || undefined,
+        newAlbumPublic: state.newAlbumPublic,
+        maxParallel: state.maxParallel,
+      });
+      if (res.album) void onRefreshAlbums();
+      setUrlsText('');
+      setPreflights([]);
+      setLocalTorrents([]);
+      setRemoteInspections({});
+      setSelectedByUrl({});
+      setOverrideErrors({});
+      setCookies('');
+      notify(`Dispatched ${res.jobIds.length} compression job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
+      onDispatched(res.jobIds.length);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to dispatch job', 'err');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function handleTextareaKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !submitting && dispatchItems.length > 0) {
+      e.preventDefault();
+      void handleDispatch();
+    }
+  }
+
+  async function handleSaveCustomPreset() {
+    if (!newPresetName.trim()) return;
+    setSavingPreset(true);
+    try {
+      await onCreatePreset(newPresetName.trim(), newPresetDesc.trim(), state.config);
+      setSaveModalOpen(false);
+      setNewPresetName('');
+      setNewPresetDesc('');
+    } finally {
+      setSavingPreset(false);
+    }
+  }
+
+  // Live 1-hour estimator readout (or actual known duration if HLS/inspect returned one)
+  const knownDur = preflights.find((p) => p.durationSec && p.durationSec > 0)?.durationSec || 3600;
+  const estLabelUnit = preflights.some((p) => p.durationSec && p.durationSec > 0) ? fmtDuration(knownDur) : '1 hr';
+  const estBytes = estimateOutputSizeBytes(state.config, knownDur);
+  const estMins = estimateEncodeMinutes(state.config, knownDur, runnerCores);
+  const fitsBunkr = estBytes <= 1_950_000_000;
+
+  return (
+    <div className="stack-lg">
+      {bunkrHealth && !bunkrHealth.ok ? (
+        <div className="alert warn">
+          <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>
+            <strong>Bunkr check warning:</strong> {bunkrHealth.error || 'Unavailable'}.{' '}
+            {state.config.fallbackToRelease
+              ? 'Private GitHub Release fallback is ON — finished encodes will still be saved safely.'
+              : 'Enable private GitHub Release fallback under Delivery if you want to dispatch anyway.'}
+          </span>
+        </div>
+      ) : null}
+
+      {/* 1. SOURCE INPUT & PRE-FLIGHT PANEL */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <FileVideo size={14} />
+            Sources
+            {parsedUrls.length + localTorrents.length > 0 ? (
+              <span className="badge green">{parsedUrls.length + localTorrents.length} queued</span>
+            ) : null}
+          </h2>
+          <div className="row" style={{ gap: 6 }}>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".torrent"
+              multiple
+              hidden
+              onChange={(e) => {
+                void handleTorrentFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => fileInputRef.current?.click()}
+              title="Parsed instantly with 0 GitHub Actions minutes"
+            >
+              <Upload size={13} />
+              Load .torrent
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!parsedUrls.length || checking}
+              onClick={() => void runPreflight(parsedUrls, false)}
+              title="Run free Cloudflare edge pre-flight check"
+            >
+              {checking ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
+              {checking ? 'Checking…' : 'Check Links'}
+            </button>
+          </div>
+        </div>
+
+        <div className="panel-body stack-md">
+          <div
+            className={`dropzone-wrap ${dragging ? 'dragging' : ''}`}
+            onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={onDrop}
+          >
+            <label htmlFor="source-urls" className="sr-only">Source URLs or Magnet URIs</label>
+            <textarea
+              id="source-urls"
+              className="textarea url-box"
+              placeholder={
+                'Paste 1 or multiple URLs (one per line) — or drop a .torrent file here\n' +
+                'Supports: Direct links · yt-dlp · HLS .m3u8 · Pixeldrain · Gofile · GDrive · Dropbox · MediaFire · MEGA · Bunkr · .zip/.7z/.rar · magnet:?'
+              }
+              value={urlsText}
+              onChange={(e) => setUrlsText(e.target.value)}
+              onKeyDown={handleTextareaKeyDown}
+              spellCheck={false}
+            />
+            {dragging ? <div className="dropzone-overlay">Drop .torrent file to parse instantly (0 Actions min)</div> : null}
+          </div>
+
+          {/* Pre-flight status cards */}
+          {preflights.length > 0 ? (
+            <div className="stack-sm">
+              {preflights.map((pf) => {
+                const rem = remoteInspections[pf.normalizedUrl];
+                const pickerFiles = rem?.status === 'ready' ? rem.files : pf.files;
+                const selSet = selectedByUrl[pf.normalizedUrl];
+                const selBytes = pickerFiles && selSet
+                  ? pickerFiles.filter((f) => selSet.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0)
+                  : 0;
+                const isInspecting = rem && (rem.status === 'queued' || rem.status === 'running');
+
+                return (
+                  <div key={pf.normalizedUrl} className={`pf-item ${pf.status}`}>
+                    <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <div className="row-wrap" style={{ minWidth: 0, flex: 1 }}>
+                        {pf.status === 'ready' ? (
+                          <CheckCircle2 size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                        ) : pf.status === 'error' ? (
+                          <XCircle size={14} style={{ color: 'var(--rose)', flexShrink: 0 }} />
+                        ) : (
+                          <HelpCircle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
+                        )}
+                        <span className="badge">{sourceLabel(pf.sourceType)}</span>
+                        <span
+                          className="mono"
+                          style={{ fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 420 }}
+                          title={pf.filename || pf.normalizedUrl}
+                        >
+                          {rem?.status === 'ready' ? rem.title : pf.filename || pf.normalizedUrl}
+                        </span>
+                        {pf.sizeBytes ? <span className="badge cyan">{fmtBytes(pf.sizeBytes)}</span> : null}
+                        {pf.durationSec ? <span className="badge">{fmtDuration(pf.durationSec)}</span> : null}
+                        {pf.needsDiskCleanup ? (
+                          <span className="badge amber" title="Runner will auto-free ~45 GB before downloading">
+                            <HardDrive size={10} /> auto-cleanup
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="row" style={{ gap: 6 }}>
+                        {pf.needsRemoteInspect && rem?.status !== 'ready' ? (
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={Boolean(isInspecting)}
+                            onClick={() => void triggerRemoteInspect(pf.normalizedUrl, pf.sourceType)}
+                            title="Runs short inspect job (~30s) then exits with 0 idle minutes"
+                          >
+                            {isInspecting ? <Loader2 size={11} className="spin" /> : <Radar size={11} />}
+                            {isInspecting ? 'Inspecting…' : 'Remote Inspect'}
+                          </button>
+                        ) : null}
+                        {pf.status === 'error' ? (
+                          <label className="check-row" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(overrideErrors[pf.normalizedUrl])}
+                              onChange={(e) =>
+                                setOverrideErrors((prev) => ({ ...prev, [pf.normalizedUrl]: e.target.checked }))
+                              }
+                            />
+                            <span>Dispatch anyway</span>
+                          </label>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{pf.message}</div>
+
+                    {pf.duplicateJob ? (
+                      <div className="alert warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                        <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span style={{ flex: 1 }}>
+                          Already compressed with <strong>{pf.duplicateJob.presetName}</strong>.
+                        </span>
+                        {pf.duplicateJob.albumUrl || pf.duplicateJob.firstUrl ? (
+                          <a
+                            href={pf.duplicateJob.albumUrl || pf.duplicateJob.firstUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="btn btn-xs"
+                          >
+                            Open existing <ExternalLink size={10} />
+                          </a>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {rem?.status === 'failed' ? (
+                      <div className="alert err" style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                        <span>Remote inspect failed: {rem.error_message}</span>
+                      </div>
+                    ) : null}
+
+                    {pickerFiles && pickerFiles.length > 0 ? (
+                      <div className="file-picker-box">
+                        <div className="file-picker-bar">
+                          <span className="mono" style={{ color: 'var(--text-2)' }}>
+                            {selSet?.size ?? 0} / {pickerFiles.length} selected
+                            {selBytes > 0 ? ` · ${fmtBytes(selBytes)}` : ''}
+                          </span>
+                          <div className="row" style={{ gap: 4 }}>
+                            <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'videos')}>
+                              Videos only
+                            </button>
+                            <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'all')}>
+                              All
+                            </button>
+                            <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'none')}>
+                              None
+                            </button>
+                          </div>
+                        </div>
+                        <div className="file-picker-list">
+                          {pickerFiles.map((f) => (
+                            <label key={f.id} className="file-picker-row">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(selSet?.has(f.id))}
+                                onChange={() => toggleUrlFile(pf.normalizedUrl, f.id)}
+                              />
+                              <span className="file-picker-name" title={f.path}>{f.path}</span>
+                              {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
+                              {f.resolution ? <span className="badge">{f.resolution}</span> : null}
+                              {f.durationSec ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtDuration(f.durationSec)}</span> : null}
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
+                                {fmtBytes(f.sizeBytes)}
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {/* Locally dropped .torrent files */}
+          {localTorrents.map((lt) => {
+            const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
+            return (
+              <div key={lt.id} className="pf-item ready">
+                <div className="row-between">
+                  <div className="row-wrap">
+                    <CheckCircle2 size={14} style={{ color: 'var(--accent)' }} />
+                    <span className="badge green">Local .torrent</span>
+                    <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{lt.title}</span>
+                    <span className="badge cyan">{fmtBytes(selBytes)} selected</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => setLocalTorrents((prev) => prev.filter((x) => x.id !== lt.id))}
+                    aria-label="Remove torrent"
+                  >
+                    <Trash2 size={12} /> Remove
+                  </button>
+                </div>
+                <div className="file-picker-box">
+                  <div className="file-picker-bar">
+                    <span className="mono" style={{ color: 'var(--text-2)' }}>
+                      {lt.selectedIds.size} / {lt.files.length} selected · Total {fmtBytes(lt.totalSizeBytes)}
+                    </span>
+                    <div className="row" style={{ gap: 4 }}>
+                      <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'videos')}>Videos only</button>
+                      <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'all')}>All</button>
+                      <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'none')}>None</button>
+                    </div>
+                  </div>
+                  <div className="file-picker-list">
+                    {lt.files.map((f) => (
+                      <label key={f.id} className="file-picker-row">
+                        <input
+                          type="checkbox"
+                          checked={lt.selectedIds.has(f.id)}
+                          onChange={() => toggleLocalTorrentFile(lt.id, f.id)}
+                        />
+                        <span className="file-picker-name" title={f.path}>{f.path}</span>
+                        {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
+                          {fmtBytes(f.sizeBytes)}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 2. PRESETS & HANDBRAKE-GRADE SETTINGS */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            Encoding Preset
+            <span className="badge green">{activePreset?.name || 'Custom'}</span>
+          </h2>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setNewPresetName(activePreset && !activePreset.builtIn ? activePreset.name : '');
+                setSaveModalOpen(true);
+              }}
+            >
+              <BookmarkPlus size={13} />
+              Save Preset
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={state.settingsExpanded}
+              onClick={() => onStateChange({ ...state, settingsExpanded: !state.settingsExpanded })}
+            >
+              {state.settingsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              {state.settingsExpanded ? 'Hide Settings' : 'All Settings'}
+            </button>
+          </div>
+        </div>
+
+        <div className="panel-body stack-md">
+          <div className="preset-grid">
+            {allPresets.map((p) => {
+              const selected = state.presetId === p.id;
+              return (
+                <div
+                  key={p.id}
+                  role="button"
+                  tabIndex={0}
+                  className={`preset-card ${selected ? 'selected' : ''}`}
+                  title={p.description}
+                  onClick={() => applyPreset(p)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      applyPreset(p);
+                    }
+                  }}
+                >
+                  <div className="preset-name">
+                    <span style={{ paddingRight: p.builtIn ? 0 : 18 }}>{p.name}</span>
+                  </div>
+                  <div className="row-between" style={{ gap: 6 }}>
+                    <span className={`badge ${p.id === 'asmr-smart-crf' ? 'green' : p.id === 'asmr-950k-match' ? 'cyan' : ''}`}>
+                      {p.badge}
+                    </span>
+                    <span className="preset-est">{p.estLabel}</span>
+                  </div>
+                  {!p.builtIn ? (
+                    <button
+                      type="button"
+                      className="preset-del"
+                      title="Delete custom preset"
+                      aria-label={`Delete preset ${p.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onDeletePreset(p.id);
+                      }}
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Live Pipeline Summary & Instant Size/Time Estimator */}
+          <div className="pipeline-strip">
+            <span style={{ color: 'var(--text-1)' }}>{summarizeConfig(state.config)}</span>
+            <div className="row-wrap" style={{ gap: 8 }}>
+              <span title="Estimated compressed size for duration">
+                Est ({estLabelUnit}):{' '}
+                <strong style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>
+                  {fmtBytes(estBytes, 0)}
+                </strong>
+              </span>
+              <span>·</span>
+              <span title={`Rough encode time on ${runnerCores}-vCPU GitHub runner`}>
+                ~{estMins} min ({runnerCores}c)
+              </span>
+              <span>·</span>
+              <span style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>
+                {fitsBunkr ? 'Fits Bunkr ✓' : 'Auto-split / cap'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {state.settingsExpanded ? (
+          <EncoderTabs
+            activeTab={state.activeSettingsTab}
+            onTabChange={(tab) => onStateChange({ ...state, activeSettingsTab: tab })}
+            config={state.config}
+            onChange={updateConfig}
+            cookies={cookies}
+            onCookiesChange={setCookies}
+          />
+        ) : null}
+      </section>
+
+      {/* 3. DESTINATION & DISPATCH BAR */}
+      <section className="panel">
+        <div className="panel-body stack-md">
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 14 }}>
+            <div className="stack-sm" style={{ flex: '1 1 420px' }}>
+              <div className="field-label">
+                <span>Bunkr Album Destination</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  disabled={refreshingAlbums}
+                  onClick={async () => {
+                    setRefreshingAlbums(true);
+                    try { await onRefreshAlbums(); } finally { setRefreshingAlbums(false); }
+                  }}
+                >
+                  <RefreshCw size={11} className={refreshingAlbums ? 'spin' : ''} /> Refresh
+                </button>
+              </div>
+              <div className="row-wrap">
+                <div className="segmented">
+                  {(
+                    [
+                      ['none', 'No Album'],
+                      ['existing', 'Existing'],
+                      ['create_new', 'New Album'],
+                      ['auto_per_batch', 'Auto Batch'],
+                    ] as const
+                  ).map(([mode, lbl]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`seg-btn accent ${state.albumMode === mode ? 'active' : ''}`}
+                      onClick={() => onStateChange({ ...state, albumMode: mode })}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                {state.albumMode === 'existing' ? (
+                  <select
+                    aria-label="Choose existing Bunkr album"
+                    className="select"
+                    style={{ width: 'auto', minWidth: 210, flex: '1 1 210px' }}
+                    value={state.albumId}
+                    onChange={(e) => onStateChange({ ...state, albumId: e.target.value })}
+                  >
+                    <option value="">Select album…</option>
+                    {albums.map((a) => (
+                      <option key={a.id} value={String(a.id)}>
+                        {a.name} ({a.uploads ?? 0} files)
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                {state.albumMode === 'create_new' ? (
+                  <div className="row" style={{ flex: '1 1 240px' }}>
+                    <input
+                      type="text"
+                      className="input"
+                      aria-label="New album name"
+                      placeholder="New album name…"
+                      value={state.newAlbumName}
+                      onChange={(e) => onStateChange({ ...state, newAlbumName: e.target.value })}
+                    />
+                    <label className="check-row" style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={state.newAlbumPublic}
+                        onChange={(e) => onStateChange({ ...state, newAlbumPublic: e.target.checked })}
+                      />
+                      <span>Public</span>
+                    </label>
+                  </div>
+                ) : null}
+
+                {state.albumMode === 'auto_per_batch' ? (
+                  <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                    <FolderPlus size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                    Creates a fresh private album named after the first video
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            {dispatchItems.length > 1 ? (
+              <div className="field" style={{ width: 150 }}>
+                <label htmlFor="max-parallel" className="field-label">
+                  Parallel Runners
+                  <span className="mono" style={{ color: 'var(--accent-bright)' }}>{state.maxParallel}×</span>
+                </label>
+                <input
+                  id="max-parallel"
+                  type="range"
+                  min={1}
+                  max={Math.min(10, Math.max(2, dispatchItems.length))}
+                  value={state.maxParallel}
+                  onChange={(e) => onStateChange({ ...state, maxParallel: Number(e.target.value) })}
+                />
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              className="btn btn-primary btn-lg"
+              style={{ minWidth: 215 }}
+              disabled={submitting || dispatchItems.length === 0}
+              onClick={() => void handleDispatch()}
+            >
+              {submitting ? <Loader2 size={16} className="spin" /> : <Zap size={16} />}
+              {submitting
+                ? 'Dispatching…'
+                : dispatchItems.length > 1
+                  ? `Compress ${dispatchItems.length} Videos`
+                  : 'Start Compression'}
+              {!submitting && dispatchItems.length > 0 ? <span className="kbd hide-sm">Ctrl↵</span> : null}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* SAVE CUSTOM PRESET DIALOG */}
+      <Modal
+        open={saveModalOpen}
+        title="Save Custom Preset (Cloud Synced)"
+        onClose={() => setSaveModalOpen(false)}
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setSaveModalOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!newPresetName.trim() || savingPreset}
+              onClick={() => void handleSaveCustomPreset()}
+            >
+              {savingPreset ? <Loader2 size={14} className="spin" /> : <BookmarkPlus size={14} />}
+              Save Preset
+            </button>
+          </>
+        }
+      >
+        <div className="field">
+          <label htmlFor="preset-name-in" className="field-label">Preset Name</label>
+          <input
+            id="preset-name-in"
+            type="text"
+            className="input"
+            placeholder="e.g. Ear Cleaning 700k"
+            value={newPresetName}
+            onChange={(e) => setNewPresetName(e.target.value)}
+            maxLength={60}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="preset-desc-in" className="field-label">Description (optional)</label>
+          <input
+            id="preset-desc-in"
+            type="text"
+            className="input"
+            placeholder="Quick note about when to use this preset"
+            value={newPresetDesc}
+            onChange={(e) => setNewPresetDesc(e.target.value)}
+            maxLength={200}
+          />
+        </div>
+        <div className="pipeline-strip" style={{ fontSize: 11 }}>
+          {summarizeConfig(state.config)}
+        </div>
+      </Modal>
+    </div>
+  );
+}

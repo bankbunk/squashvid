@@ -1,0 +1,44 @@
+name: Inspect Source
+
+on:
+  workflow_dispatch:
+    inputs:
+      inspection_id:
+        description: 'Inspection record ID in Cloudflare D1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: Inspect (${{ inputs.inspection_id }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout runner scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            runner
+          sparse-checkout-cone-mode: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'runner/requirements.txt'
+
+      - name: Install tools
+        run: |
+          pip install --quiet requests cryptography yt-dlp beautifulsoup4
+          sudo apt-get update -qq && sudo apt-get install -y -qq aria2
+
+      - name: Run remote metadata inspect
+        env:
+          WEBHOOK_BASE_URL: ${{ secrets.WEBHOOK_BASE_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          PAYLOAD_SECRET: ${{ secrets.PAYLOAD_SECRET }}
+        run: python -u runner/main.py --mode inspect --job-id "${{ inputs.inspection_id }}"

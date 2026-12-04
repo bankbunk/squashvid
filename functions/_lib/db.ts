@@ -1,0 +1,185 @@
+import type { Env } from './env.ts';
+import type { AppSettings, ComposerSavedState, DashboardStats, JobFileRecord, JobRecord } from '../../shared/types.ts';
+import { BASE_ENCODER_CONFIG, DEFAULT_APP_SETTINGS, DEFAULT_COMPOSER_STATE } from '../../shared/presets.ts';
+import { safeJsonParse } from './env.ts';
+
+export async function getSessionVersion(env: Env): Promise<number> {
+  const row = await env.DB.prepare('SELECT session_version FROM auth_meta WHERE id = 1').first<{ session_version: number }>();
+  return row?.session_version ?? 1;
+}
+
+export async function bumpSessionVersion(env: Env): Promise<number> {
+  await env.DB.prepare(
+    "UPDATE auth_meta SET session_version = session_version + 1, updated_at = datetime('now') WHERE id = 1",
+  ).run();
+  return getSessionVersion(env);
+}
+
+export async function getAppSettings(env: Env): Promise<AppSettings> {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'app_settings'").first<{ value_json: string }>();
+  if (!row) return { ...DEFAULT_APP_SETTINGS };
+  return { ...DEFAULT_APP_SETTINGS, ...safeJsonParse<Partial<AppSettings>>(row.value_json, {}) };
+}
+
+export async function getComposerState(env: Env): Promise<ComposerSavedState> {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'composer_state'").first<{ value_json: string }>();
+  if (!row) return { ...DEFAULT_COMPOSER_STATE, config: { ...DEFAULT_COMPOSER_STATE.config } };
+  const parsed = safeJsonParse<Partial<ComposerSavedState>>(row.value_json, {});
+  return {
+    ...DEFAULT_COMPOSER_STATE,
+    ...parsed,
+    config: { ...BASE_ENCODER_CONFIG, ...(parsed.config || {}) },
+  };
+}
+
+export async function saveSettingKey(env: Env, key: string, value: unknown): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  )
+    .bind(key, JSON.stringify(value))
+    .run();
+}
+
+export function hydrateJobRow(row: Record<string, unknown>, files: JobFileRecord[]): JobRecord {
+  return {
+    id: String(row.id),
+    batch_id: (row.batch_id as string | null) ?? null,
+    title: String(row.title || 'Video'),
+    source_url: String(row.source_url || ''),
+    source_type: String(row.source_type || 'direct') as JobRecord['source_type'],
+    status: String(row.status || 'queued') as JobRecord['status'],
+    stage_label: String(row.stage_label || 'Queued'),
+    progress_pct: Number(row.progress_pct || 0),
+    speed_text: (row.speed_text as string | null) ?? null,
+    eta_sec: row.eta_sec !== null && row.eta_sec !== undefined ? Number(row.eta_sec) : null,
+    current_file_index: Number(row.current_file_index || 0),
+    total_files_count: Number(row.total_files_count || 1),
+    preset_id: String(row.preset_id || 'asmr-smart-crf'),
+    preset_name: String(row.preset_name || 'ASMR Smart CRF'),
+    config: { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json as string, {}) },
+    album_id: (row.album_id as string | null) ?? null,
+    album_name: (row.album_name as string | null) ?? null,
+    album_url: (row.album_url as string | null) ?? null,
+    selected_files: (row.selected_files as string | null) ?? null,
+    inspection_id: (row.inspection_id as string | null) ?? null,
+    disk_cleaned: Boolean(row.disk_cleaned),
+    runner_cores: row.runner_cores !== null && row.runner_cores !== undefined ? Number(row.runner_cores) : null,
+    input_size_bytes: row.input_size_bytes !== null && row.input_size_bytes !== undefined ? Number(row.input_size_bytes) : null,
+    output_size_bytes: row.output_size_bytes !== null && row.output_size_bytes !== undefined ? Number(row.output_size_bytes) : null,
+    duration_sec: row.duration_sec !== null && row.duration_sec !== undefined ? Number(row.duration_sec) : null,
+    input_info: safeJsonParse(row.input_info_json as string, null),
+    output_info: safeJsonParse(row.output_info_json as string, null),
+    probe_est: safeJsonParse(row.probe_est_json as string, null),
+    destination: (row.destination === 'github_release' ? 'github_release' : 'bunkr'),
+    release_tag: (row.release_tag as string | null) ?? null,
+    gh_run_id: row.gh_run_id !== null && row.gh_run_id !== undefined ? Number(row.gh_run_id) : null,
+    gh_run_url: (row.gh_run_url as string | null) ?? null,
+    gh_duration_sec: row.gh_duration_sec !== null && row.gh_duration_sec !== undefined ? Number(row.gh_duration_sec) : null,
+    log_purged: Boolean(row.log_purged),
+    error_message: (row.error_message as string | null) ?? null,
+    warnings: safeJsonParse<string[]>(row.warnings_json as string, []),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    completed_at: (row.completed_at as string | null) ?? null,
+    files,
+  };
+}
+
+export async function getDashboardStats(env: Env, budget = 2000): Promise<DashboardStats> {
+  const monthPrefix = new Date().toISOString().slice(0, 7); // YYYY-MM
+  const agg = await env.DB.prepare(
+    `SELECT
+      COUNT(*) AS total_jobs,
+      SUM(CASE WHEN status NOT IN ('completed','failed','cancelled') THEN 1 ELSE 0 END) AS active_jobs,
+      SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_jobs,
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_jobs,
+      SUM(CASE WHEN status = 'completed' THEN COALESCE(input_size_bytes, 0) ELSE 0 END) AS total_in,
+      SUM(CASE WHEN status = 'completed' THEN COALESCE(output_size_bytes, 0) ELSE 0 END) AS total_out
+     FROM jobs`,
+  ).first<{
+    total_jobs: number;
+    active_jobs: number;
+    completed_jobs: number;
+    failed_jobs: number;
+    total_in: number;
+    total_out: number;
+  }>();
+
+  // GitHub bills per job rounded UP to the next full minute
+  const minAgg = await env.DB.prepare(
+    `SELECT COALESCE(SUM(CAST((COALESCE(gh_duration_sec, 0) + 59) / 60 AS INTEGER)), 0) AS mins
+     FROM jobs
+     WHERE created_at LIKE ? AND gh_duration_sec IS NOT NULL AND gh_duration_sec > 0`,
+  )
+    .bind(`${monthPrefix}%`)
+    .first<{ mins: number }>();
+
+  const totalIn = Number(agg?.total_in || 0);
+  const totalOut = Number(agg?.total_out || 0);
+  const saved = Math.max(0, totalIn - totalOut);
+  const savedPct = totalIn > 0 ? Math.round((saved / totalIn) * 1000) / 10 : 0;
+
+  return {
+    totalJobs: Number(agg?.total_jobs || 0),
+    activeJobs: Number(agg?.active_jobs || 0),
+    completedJobs: Number(agg?.completed_jobs || 0),
+    failedJobs: Number(agg?.failed_jobs || 0),
+    totalInputBytes: totalIn,
+    totalOutputBytes: totalOut,
+    totalSavedBytes: saved,
+    savedPct,
+    monthMinutesUsed: Number(minAgg?.mins || 0),
+    monthMinuteBudget: budget,
+  };
+}
+
+export async function sendCompletionNotifications(
+  settings: AppSettings,
+  summary: {
+    jobId: string;
+    title: string;
+    status: string;
+    inputBytes?: number | null;
+    outputBytes?: number | null;
+    firstUrl?: string | null;
+    albumUrl?: string | null;
+    error?: string | null;
+    fileCount?: number;
+  },
+): Promise<void> {
+  const fmtMb = (b?: number | null) => (b && b > 0 ? `${(b / 1_000_000).toFixed(1)} MB` : '?');
+  const isOk = summary.status === 'completed';
+  const pct =
+    summary.inputBytes && summary.outputBytes && summary.inputBytes > 0
+      ? ` (-${(((summary.inputBytes - summary.outputBytes) / summary.inputBytes) * 100).toFixed(1)}%)`
+      : '';
+  const line = isOk
+    ? `✅ **Compressed:** ${summary.title}\n${fmtMb(summary.inputBytes)} → ${fmtMb(summary.outputBytes)}${pct} · ${summary.fileCount || 1} file(s)\n${summary.albumUrl || summary.firstUrl || ''}`
+    : `❌ **Failed:** ${summary.title}\n${summary.error || 'Unknown error'}`;
+
+  const tasks: Promise<unknown>[] = [];
+  if (settings.discordWebhookUrl?.startsWith('https://')) {
+    tasks.push(
+      fetch(settings.discordWebhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: line.slice(0, 1900) }),
+      }).catch(() => {}),
+    );
+  }
+  if (settings.telegramBotToken && settings.telegramChatId) {
+    tasks.push(
+      fetch(`https://api.telegram.org/bot${settings.telegramBotToken.trim()}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: settings.telegramChatId.trim(),
+          text: line.replace(/\*\*/g, ''),
+          disable_web_page_preview: true,
+        }),
+      }).catch(() => {}),
+    );
+  }
+  if (tasks.length) await Promise.allSettled(tasks);
+}

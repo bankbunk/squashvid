@@ -1,0 +1,299 @@
+export type SourceType =
+  | 'auto'
+  | 'direct'
+  | 'ytdlp'
+  | 'hls'
+  | 'pixeldrain'
+  | 'gofile'
+  | 'gdrive'
+  | 'dropbox'
+  | 'mediafire'
+  | 'mega'
+  | 'bunkr'
+  | 'archive'
+  | 'torrent'
+  | 'magnet';
+
+export type VideoCodec = 'libx265' | 'libsvtav1' | 'libx264' | 'copy' | 'none';
+export type RateControl = 'crf' | 'abr' | 'target_mb';
+export type BitDepth = 8 | 10;
+export type FpsMode = 'peak' | 'cfr';
+export type MaxResolution = 'source' | '2160' | '1440' | '1080' | '720' | '480';
+export type MaxFps = 'source' | '60' | '30' | '24';
+export type DenoiseLevel = 'off' | 'light' | 'medium';
+export type ContainerFormat = 'mp4' | 'mkv' | 'webm' | 'opus' | 'm4a' | 'flac';
+export type AudioCodec = 'aac' | 'libopus' | 'flac' | 'copy' | 'none';
+export type OverLimitPolicy = 'reencode_1900' | 'split_video' | 'split_zip';
+export type NonVideoPolicy = 'skip' | 'upload_as_is';
+export type AlbumMode = 'none' | 'existing' | 'create_new' | 'auto_per_batch';
+
+export interface EncoderConfig {
+  // Video tab
+  videoCodec: VideoCodec;
+  bitDepth: BitDepth;
+  rateControl: RateControl;
+  crf: number;
+  bitrateKbps: number;
+  twoPass: boolean;
+  targetSizeMb: number;
+  encoderPreset: string; // e.g. 'medium', 'slow', or '0'-'13' for svtav1
+  aqDarkBias: boolean; // x265 aq-mode=3 + strong-intra-smoothing=0
+  encoderProfile: string; // 'auto' | 'main' | 'main10' | 'high'
+  encoderLevel: string; // 'auto' | '4.0' | '4.1' | '5.0' | '5.1'
+  container: ContainerFormat;
+  faststart: boolean;
+  extraVideoArgs: string;
+
+  // Dimensions & Filters tab
+  maxResolution: MaxResolution;
+  maxFps: MaxFps;
+  fpsMode: FpsMode;
+  denoise: DenoiseLevel;
+  deinterlace: boolean;
+  trimStart: string; // '' or 'HH:MM:SS' / seconds
+  trimEnd: string;
+
+  // Audio tab
+  audioCodec: AudioCodec;
+  audioBitrateKbps: number;
+  audioCopyIfSmaller: boolean;
+  audioSampleRate: 'source' | '48000' | '44100';
+  audioNormalize: boolean;
+
+  // Subtitles & Chapters tab
+  keepSubtitles: boolean;
+  embedYtdlpSubs: boolean;
+  keepChapters: boolean;
+  keepMetadata: boolean;
+  sponsorBlock: boolean;
+
+  // Delivery & Safety tab
+  unpackArchives: boolean;
+  nonVideoPolicy: NonVideoPolicy;
+  overLimitPolicy: OverLimitPolicy;
+  neverInflate: boolean;
+  autoFitTimeout: boolean;
+  fallbackToRelease: boolean;
+  extractPlaylist: boolean;
+  playlistItems: string; // e.g. '1-5,8'
+  ytdlpQuality: 'best' | '2160' | '1080' | '720';
+  customName: string;
+  referer: string;
+  userAgent: string;
+  sourceOverride: SourceType;
+}
+
+export interface PresetDefinition {
+  id: string;
+  name: string;
+  description: string;
+  badge: string;
+  estLabel: string;
+  builtIn?: boolean;
+  config: EncoderConfig;
+}
+
+export interface ComposerSavedState {
+  presetId: string;
+  config: EncoderConfig;
+  albumMode: AlbumMode;
+  albumId: string;
+  newAlbumName: string;
+  newAlbumPublic: boolean;
+  maxParallel: number;
+  activeSettingsTab: 'video' | 'dimensions' | 'audio' | 'subtitles' | 'delivery';
+  settingsExpanded: boolean;
+}
+
+export interface AppSettings {
+  defaultPresetId: string;
+  defaultAlbumId: string;
+  defaultAlbumName: string;
+  autoFitTimeout: boolean;
+  neverInflate: boolean;
+  fallbackToRelease: boolean;
+  autoPurgeLogs: boolean;
+  monthlyMinuteBudget: number;
+  bunkrChunkMb: number;
+  browserNotifications: boolean;
+  discordWebhookUrl: string;
+  telegramBotToken: string;
+  telegramChatId: string;
+}
+
+export type JobStatus =
+  | 'queued'
+  | 'preflight'
+  | 'cleanup'
+  | 'downloading'
+  | 'probing'
+  | 'encoding'
+  | 'splitting'
+  | 'uploading'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface MediaStreamInfo {
+  codec?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  pixFmt?: string;
+  audioCodec?: string;
+  audioChannels?: number;
+  audioBitrateKbps?: number;
+  audioSampleRate?: number;
+  encoderPresetUsed?: string;
+  autoAdjustedReason?: string;
+  uploadedOriginal?: boolean;
+}
+
+export interface ProbeEstimate {
+  estTimeSec: number;
+  estSizeBytes: number;
+  sampleFps: number;
+  sampleSpeed: number;
+  adjustedPreset?: string;
+  reason?: string;
+}
+
+export interface JobFileRecord {
+  id: string;
+  job_id: string;
+  file_name: string;
+  original_name?: string | null;
+  input_size_bytes?: number | null;
+  output_size_bytes?: number | null;
+  duration_sec?: number | null;
+  url: string;
+  album_url?: string | null;
+  destination: 'bunkr' | 'github_release';
+  part_index: number;
+  part_total: number;
+  skipped_reencode: number;
+  created_at: string;
+}
+
+export interface JobRecord {
+  id: string;
+  batch_id?: string | null;
+  title: string;
+  source_url: string;
+  source_type: SourceType;
+  status: JobStatus;
+  stage_label: string;
+  progress_pct: number;
+  speed_text?: string | null;
+  eta_sec?: number | null;
+  current_file_index: number;
+  total_files_count: number;
+  preset_id: string;
+  preset_name: string;
+  config: EncoderConfig;
+  album_id?: string | null;
+  album_name?: string | null;
+  album_url?: string | null;
+  selected_files?: string | null;
+  inspection_id?: string | null;
+  disk_cleaned: boolean;
+  runner_cores?: number | null;
+  input_size_bytes?: number | null;
+  output_size_bytes?: number | null;
+  duration_sec?: number | null;
+  input_info?: MediaStreamInfo | null;
+  output_info?: MediaStreamInfo | null;
+  probe_est?: ProbeEstimate | null;
+  destination: 'bunkr' | 'github_release';
+  release_tag?: string | null;
+  gh_run_id?: number | null;
+  gh_run_url?: string | null;
+  gh_duration_sec?: number | null;
+  log_purged: boolean;
+  error_message?: string | null;
+  warnings: string[];
+  created_at: string;
+  updated_at: string;
+  completed_at?: string | null;
+  files: JobFileRecord[];
+}
+
+export interface InspectedFileItem {
+  id: string;
+  name: string;
+  path: string;
+  sizeBytes?: number | null;
+  durationSec?: number | null;
+  resolution?: string | null;
+  isVideo: boolean;
+  ext: string;
+  directUrl?: string;
+}
+
+export interface PreflightItemResult {
+  url: string;
+  normalizedUrl: string;
+  sourceType: SourceType;
+  status: 'ready' | 'unverified' | 'error';
+  message: string;
+  httpStatus?: number;
+  filename?: string;
+  contentType?: string;
+  sizeBytes?: number | null;
+  durationSec?: number | null;
+  acceptRanges?: boolean;
+  needsDiskCleanup?: boolean;
+  exceedsRunnerDisk?: boolean;
+  needsRemoteInspect?: boolean;
+  hlsVariants?: Array<{ resolution: string; bandwidthKbps: number }>;
+  files?: InspectedFileItem[];
+  duplicateJob?: {
+    id: string;
+    title: string;
+    completedAt: string;
+    presetName: string;
+    firstUrl?: string;
+    albumUrl?: string | null;
+  } | null;
+}
+
+export interface BunkrAlbum {
+  id: number;
+  name: string;
+  identifier: string;
+  enabled?: number;
+  timestamp?: number;
+  editedAt?: number;
+  download?: boolean;
+  public?: boolean;
+  description?: string;
+  uploads?: number;
+  size?: number;
+  url: string;
+}
+
+export interface BunkrUploadFile {
+  id?: number;
+  name: string;
+  original?: string;
+  type?: string;
+  size: number;
+  timestamp?: number;
+  albumid?: number | null;
+  url: string;
+  thumb?: string;
+}
+
+export interface DashboardStats {
+  totalJobs: number;
+  activeJobs: number;
+  completedJobs: number;
+  failedJobs: number;
+  totalInputBytes: number;
+  totalOutputBytes: number;
+  totalSavedBytes: number;
+  savedPct: number;
+  monthMinutesUsed: number;
+  monthMinuteBudget: number;
+}

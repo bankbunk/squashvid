@@ -1,0 +1,567 @@
+"""Main orchestrator for Squash GitHub Actions workflows (compress & inspect)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from typing import Any
+
+# Ensure sibling imports work regardless of CWD
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from bunkr import BUNKR_SAFE_MAX_BYTES, BunkrClient, sanitize_filename
+from crypto_util import mask_value
+from disk import ensure_space
+from downloader import (
+    detect_source_type,
+    download_source,
+    inspect_source,
+    is_archive_file,
+    is_video_file,
+    probe_remote_size,
+    resolve_torrent_metadata,
+)
+from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
+from webhook import WebhookClient
+
+MAX_JOB_BUDGET_SEC = 305 * 60  # Leave ~40m margin inside 345m timeout for upload & cleanup
+
+
+def _upload_to_github_release(
+    file_paths: list[str],
+    job_id: str,
+    title: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Private-repo fallback: upload finished file(s) to a temporary GitHub Release."""
+    tag = f"fallback-{job_id}"
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
+    env = {**os.environ, "GH_TOKEN": gh_token}
+
+    subprocess.run(
+        [
+            "gh", "release", "create", tag,
+            "--title", f"Fallback: {title[:100]}",
+            "--notes", f"Temporary fallback delivery for job {job_id} (Bunkr unavailable). Delete from Squash UI after downloading.",
+        ],
+        env=env,
+        check=False,
+    )
+    uploaded: list[dict[str, Any]] = []
+    for p in file_paths:
+        name = os.path.basename(p)
+        subprocess.run(["gh", "release", "upload", tag, p, "--clobber"], env=env, check=True)
+        dl_url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+        uploaded.append({"url": dl_url, "name": name, "size": os.path.getsize(p)})
+    return tag, uploaded
+
+
+def run_inspect(job_id: str, client: WebhookClient) -> int:
+    work_dir = tempfile.mkdtemp(prefix=f"squash_insp_{job_id}_")
+    try:
+        payload = client.fetch_job_payload(kind="inspect")
+        url = (payload.get("source_url") or "").strip()
+        cookies_text = payload.get("cookies")
+        mask_value(url)
+        mask_value(cookies_text)
+
+        result = inspect_source(
+            url=url,
+            source_type=payload.get("source_type") or "auto",
+            work_dir=work_dir,
+            config=payload.get("config") or {},
+            cookies_text=cookies_text,
+        )
+        client.complete_inspection({"status": "ready", **result})
+        print(f"[inspect] completed: {len(result.get('files') or [])} item(s)", flush=True)
+        return 0
+    except Exception as exc:
+        err = str(exc)[:600]
+        print(f"[inspect] failed: {err}", flush=True)
+        client.complete_inspection({"status": "failed", "error_message": err})
+        return 1
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def run_compress(job_id: str, client: WebhookClient) -> int:
+    started_at = time.monotonic()
+    cores = os.cpu_count() or 2
+    work_dir = tempfile.mkdtemp(prefix=f"squash_{job_id}_")
+    warnings: list[str] = []
+    disk_cleaned = False
+    bunkr_online = True
+    bunkr_max_bytes = BUNKR_SAFE_MAX_BYTES
+    bunkr_token = (os.environ.get("BUNKR_TOKEN") or "").strip()
+    bunkr = BunkrClient(bunkr_token) if bunkr_token else None
+
+    try:
+        client.progress(
+            "preflight", "Fetching job configuration...", 2.0,
+            extra={"runner_cores": cores}, force=True
+        )
+        payload = client.fetch_job_payload(kind="job")
+        url = (payload.get("source_url") or "").strip()
+        config: dict[str, Any] = payload.get("config") or {}
+        cookies_text: str | None = payload.get("cookies")
+        selected_files: str | None = payload.get("selected_files")
+        inspection_id: str | None = payload.get("inspection_id")
+        album_id: str | None = payload.get("album_id")
+        album_name: str | None = payload.get("album_name")
+        album_url: str | None = payload.get("album_url")
+        chunk_mb: int = int(payload.get("bunkr_chunk_mb") or 50)
+        job_title: str = payload.get("title") or "Video"
+        known_size: int | None = payload.get("known_size_bytes")
+
+        # Mask sensitive inputs from logs
+        mask_value(url)
+        mask_value(cookies_text)
+        mask_value(config.get("referer"))
+
+        source_type = detect_source_type(url, config.get("sourceOverride") or payload.get("source_type") or "auto")
+        print(f"[job] id={job_id} type={source_type} cores={cores}", flush=True)
+
+        # 1. Pre-flight Bunkr check BEFORE spending time downloading & encoding
+        fallback_allowed = bool(config.get("fallbackToRelease", True))
+        if not bunkr:
+            if not fallback_allowed:
+                raise RuntimeError("BUNKR_TOKEN secret is not configured in GitHub Actions.")
+            bunkr_online = False
+            warnings.append("BUNKR_TOKEN missing — using private GitHub Release fallback.")
+        else:
+            client.progress("preflight", "Checking Bunkr health & storage node...", 5.0, force=True)
+            try:
+                bunkr.check_health()
+                bunkr.get_upload_node()
+                bunkr_max_bytes = bunkr.max_size_bytes
+            except Exception as exc:
+                if fallback_allowed:
+                    bunkr_online = False
+                    warnings.append(f"Bunkr pre-flight failed ({exc}); will fall back to private GitHub Release.")
+                else:
+                    raise RuntimeError(f"Bunkr pre-flight failed: {exc}") from exc
+
+        # 2. If torrent/magnet, load cached .torrent from D1 or resolve metadata for accurate disk sizing
+        cached_torrent_path: str | None = None
+        if source_type in ("torrent", "magnet"):
+            meta_dir = os.path.join(work_dir, "meta")
+            os.makedirs(meta_dir, exist_ok=True)
+            if inspection_id:
+                tbytes = client.fetch_torrent_bytes(inspection_id)
+                if tbytes:
+                    cached_torrent_path = os.path.join(meta_dir, "cached.torrent")
+                    with open(cached_torrent_path, "wb") as fh:
+                        fh.write(tbytes)
+            if not cached_torrent_path:
+                client.progress("preflight", "Resolving torrent metadata...", 7.0, force=True)
+                cached_torrent_path = resolve_torrent_metadata(url, meta_dir, timeout_sec=180)
+
+        # 3. Remote size check + CONDITIONAL disk cleanup (only if tight!)
+        est_input_bytes = known_size or probe_remote_size(
+            url, source_type, config, cookies_text=cookies_text,
+            torrent_path=cached_torrent_path, selected_files=selected_files
+        )
+        is_arc = source_type == "archive" or is_archive_file(url.split("?")[0])
+        audio_only = config.get("videoCodec") == "none"
+
+        def _on_cleanup(msg: str) -> None:
+            client.progress("cleanup", msg, 8.0, force=True)
+
+        disk_cleaned, _ = ensure_space(
+            est_input_bytes,
+            work_dir=work_dir,
+            is_archive=is_arc,
+            audio_only=audio_only,
+            already_cleaned=False,
+            on_cleanup_start=_on_cleanup,
+        )
+        if disk_cleaned:
+            client.progress("cleanup", "Disk space freed", 12.0, extra={"disk_cleaned": True}, force=True)
+
+        # 4. Download source
+        client.progress(
+            "downloading", f"Downloading source ({source_type})...", 12.0,
+            extra={"disk_cleaned": disk_cleaned, "input_size_bytes": est_input_bytes},
+            force=True,
+        )
+
+        def _dl_progress(pct: float, speed: str | None, eta: int | None, custom_label: str | None) -> None:
+            mapped = 12.0 + (pct / 100.0) * 18.0  # 12% -> 30%
+            client.progress(
+                "downloading",
+                custom_label or f"Downloading ({pct:.0f}%)",
+                mapped,
+                speed_text=speed,
+                eta_sec=eta,
+            )
+
+        local_files = download_source(
+            url=url,
+            source_type=source_type,
+            work_dir=work_dir,
+            config=config,
+            cookies_text=cookies_text,
+            selected_files=selected_files,
+            cached_torrent_path=cached_torrent_path,
+            progress_cb=_dl_progress,
+        )
+
+        # Separate video vs non-video files
+        video_files = [f for f in local_files if is_video_file(f)]
+        other_files = [f for f in local_files if not is_video_file(f)]
+        if not video_files and len(local_files) == 1:
+            # Extensionless direct video stream — probe to see if FFmpeg recognizes it
+            video_files = local_files
+            other_files = []
+
+        non_video_policy = config.get("nonVideoPolicy", "skip")
+        work_queue: list[tuple[str, bool]] = [(f, True) for f in video_files]
+        if non_video_policy == "upload_as_is":
+            work_queue.extend((f, False) for f in other_files)
+        elif other_files:
+            warnings.append(f"Skipped {len(other_files)} non-video file(s) (policy: skip).")
+
+        if not work_queue:
+            raise RuntimeError("No video files were found in the downloaded source.")
+
+        total_items = len(work_queue)
+        total_input_bytes = sum(os.path.getsize(f) for f, _ in work_queue)
+        total_output_bytes = 0
+        total_duration_sec = 0.0
+        first_input_info: dict[str, Any] | None = None
+        first_output_info: dict[str, Any] | None = None
+        first_probe_est: dict[str, Any] | None = None
+        uploaded_records: list[dict[str, Any]] = []
+        used_destination = "bunkr"
+        release_tag: str | None = None
+        custom_name = (config.get("customName") or "").strip()
+
+        # Re-check disk space now that real downloaded file sizes are known (for encode output!)
+        if not disk_cleaned and total_items > 0:
+            largest_in = max(os.path.getsize(f) for f, _ in work_queue)
+            need_out = min(largest_in, 2_500_000_000) + 2_000_000_000
+            free_now = shutil.disk_usage(work_dir).free
+            if need_out > free_now:
+                disk_cleaned, _ = ensure_space(
+                    largest_in, work_dir=work_dir, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
+                )
+
+        # 5. Process each item sequentially (deleting raw -> encoded immediately after upload!)
+        for idx, (src_path, should_encode) in enumerate(work_queue, start=1):
+            orig_name = os.path.basename(src_path)
+            in_size = os.path.getsize(src_path)
+            item_base = (
+                custom_name if (custom_name and total_items == 1)
+                else (f"{custom_name}_{idx:02d}{os.path.splitext(orig_name)[1]}" if custom_name else orig_name)
+            )
+            item_out_dir = os.path.join(work_dir, f"out_{idx}")
+            os.makedirs(item_out_dir, exist_ok=True)
+            item_span = 68.0 / total_items  # 30% -> 98% across all files
+            item_start_pct = 30.0 + (idx - 1) * item_span
+
+            files_to_upload: list[str] = []
+            skipped_reencode = False
+            item_dur = 0.0
+
+            if should_encode:
+                client.progress(
+                    "probing",
+                    f"Probing & estimating ({idx}/{total_items})...",
+                    item_start_pct,
+                    current_file_index=idx,
+                    total_files_count=total_items,
+                    extra={"input_size_bytes": total_input_bytes, "disk_cleaned": disk_cleaned},
+                    force=True,
+                )
+                info = probe_media(src_path)
+                item_dur = float(info.get("durationSec") or 0.0)
+                total_duration_sec += item_dur
+                if first_input_info is None:
+                    first_input_info = {
+                        "codec": info.get("codec"),
+                        "width": info.get("width"),
+                        "height": info.get("height"),
+                        "fps": info.get("fps"),
+                        "bitrateKbps": info.get("bitrateKbps"),
+                        "pixFmt": info.get("pixFmt"),
+                        "audioCodec": info.get("audioCodec"),
+                        "audioChannels": info.get("audioChannels"),
+                        "audioBitrateKbps": info.get("audioBitrateKbps"),
+                        "audioSampleRate": info.get("audioSampleRate"),
+                    }
+
+                elapsed_total = time.monotonic() - started_at
+                remaining_for_item = max(300.0, (MAX_JOB_BUDGET_SEC - elapsed_total) / max(1, total_items - idx + 1))
+                probe_est = estimate_via_sample(
+                    src_path, info, config, item_out_dir,
+                    remaining_budget_sec=remaining_for_item,
+                    bunkr_max_bytes=bunkr_max_bytes,
+                )
+                if first_probe_est is None and probe_est.get("estTimeSec", 0) > 0:
+                    first_probe_est = {
+                        "estTimeSec": probe_est["estTimeSec"],
+                        "estSizeBytes": probe_est["estSizeBytes"],
+                        "sampleFps": probe_est["sampleFps"],
+                        "sampleSpeed": probe_est["sampleSpeed"],
+                        "adjustedPreset": probe_est.get("adjustedPreset"),
+                        "reason": probe_est.get("reason"),
+                    }
+                if probe_est.get("reason"):
+                    warnings.append(probe_est["reason"])
+
+                def _enc_progress(pct: float, spd: str, eta: int | None) -> None:
+                    overall = item_start_pct + (pct / 100.0) * (item_span * 0.78)
+                    client.progress(
+                        "encoding",
+                        f"Encoding {idx}/{total_items} ({pct:.0f}%)",
+                        overall,
+                        speed_text=spd or None,
+                        eta_sec=eta,
+                        current_file_index=idx,
+                        total_files_count=total_items,
+                    )
+
+                client.progress(
+                    "encoding",
+                    f"Encoding video {idx}/{total_items}...",
+                    item_start_pct + 0.5,
+                    current_file_index=idx,
+                    total_files_count=total_items,
+                    extra={
+                        "duration_sec": round(total_duration_sec, 2),
+                        "input_info": first_input_info,
+                        "probe_est": first_probe_est,
+                    },
+                    force=True,
+                )
+
+                out_path, out_info, skipped_reencode = encode_video(
+                    input_path=src_path,
+                    out_dir=item_out_dir,
+                    base_name=item_base,
+                    info=info,
+                    config=config,
+                    probe_est=probe_est,
+                    bunkr_max_bytes=bunkr_max_bytes,
+                    progress_cb=_enc_progress,
+                )
+                if first_output_info is None:
+                    first_output_info = {
+                        "codec": out_info.get("codec"),
+                        "width": out_info.get("width"),
+                        "height": out_info.get("height"),
+                        "fps": out_info.get("fps"),
+                        "bitrateKbps": out_info.get("bitrateKbps"),
+                        "pixFmt": out_info.get("pixFmt"),
+                        "audioCodec": out_info.get("audioCodec"),
+                        "audioChannels": out_info.get("audioChannels"),
+                        "audioBitrateKbps": out_info.get("audioBitrateKbps"),
+                        "encoderPresetUsed": out_info.get("encoderPresetUsed"),
+                        "autoAdjustedReason": out_info.get("autoAdjustedReason"),
+                        "uploadedOriginal": out_info.get("uploadedOriginal"),
+                    }
+
+                # Check Bunkr 2000MB limit BEFORE removing src_path (in case reencode_1900 needs source)
+                if os.path.getsize(out_path) > bunkr_max_bytes:
+                    client.progress(
+                        "splitting",
+                        f"Fitting file {idx}/{total_items} under Bunkr limit...",
+                        item_start_pct + item_span * 0.79,
+                        force=True,
+                    )
+                    files_to_upload = enforce_size_limit(
+                        out_path, src_path, info, config, item_out_dir, item_base,
+                        bunkr_max_bytes=bunkr_max_bytes,
+                        already_capped=bool(probe_est.get("forceTargetMaxBytes")),
+                        progress_cb=_enc_progress,
+                    )
+                else:
+                    files_to_upload = [out_path]
+
+                # Delete raw input right away to free SSD for subsequent files!
+                try:
+                    os.remove(src_path)
+                except OSError:
+                    pass
+            else:
+                if in_size > bunkr_max_bytes:
+                    warnings.append(f"Skipped non-video file larger than Bunkr limit ({in_size // 1_000_000} MB).")
+                    continue
+                files_to_upload = [src_path]
+                skipped_reencode = True
+
+            # 6. Upload part(s) to Bunkr (or private GitHub Release fallback)
+            part_total = len(files_to_upload)
+            for p_idx, up_path in enumerate(files_to_upload, start=1):
+                up_size = os.path.getsize(up_path)
+                total_output_bytes += up_size
+                up_name = sanitize_filename(os.path.basename(up_path))
+                up_base_pct = item_start_pct + item_span * (0.80 + 0.19 * ((p_idx - 1) / part_total))
+
+                def _up_progress(done_b: int, tot_b: int, c_idx: int, c_tot: int, mbps: float) -> None:
+                    frac = done_b / max(1, tot_b)
+                    pct = up_base_pct + frac * (item_span * 0.19 / part_total)
+                    eta_s = int((tot_b - done_b) / max(1.0, mbps * 1_000_000)) if mbps > 0.05 else None
+                    chunk_txt = f"chunk {c_idx}/{c_tot}" if c_tot > 1 else "uploading"
+                    client.progress(
+                        "uploading",
+                        f"Uploading {idx}/{total_items} ({chunk_txt})",
+                        pct,
+                        speed_text=f"{mbps:.1f} MB/s",
+                        eta_sec=eta_s,
+                        current_file_index=idx,
+                        total_files_count=total_items,
+                    )
+
+                client.progress(
+                    "uploading",
+                    f"Uploading file {idx}/{total_items}" + (f" · part {p_idx}/{part_total}" if part_total > 1 else ""),
+                    up_base_pct,
+                    current_file_index=idx,
+                    total_files_count=total_items,
+                    force=True,
+                )
+
+                up_result: dict[str, Any] | None = None
+                dest_used = "bunkr"
+                if bunkr_online and bunkr is not None:
+                    try:
+                        up_result = bunkr.upload_file(
+                            up_path,
+                            album_id=album_id,
+                            chunk_mb=chunk_mb,
+                            display_name=up_name,
+                            progress_cb=_up_progress,
+                        )
+                    except Exception as exc:
+                        if fallback_allowed:
+                            warnings.append(f"Bunkr upload failed ({exc}); fell back to private GitHub Release.")
+                            dest_used = "github_release"
+                            used_destination = "github_release"
+                            release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
+                            up_result = rel_items[0]
+                        else:
+                            raise
+                else:
+                    dest_used = "github_release"
+                    used_destination = "github_release"
+                    release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
+                    up_result = rel_items[0]
+
+                mask_value(up_result["url"])
+                uploaded_records.append({
+                    "file_name": up_result["name"],
+                    "original_name": orig_name,
+                    "input_size_bytes": in_size if p_idx == 1 else None,
+                    "output_size_bytes": up_size,
+                    "duration_sec": round(item_dur, 2) if item_dur > 0 else None,
+                    "url": up_result["url"],
+                    "album_url": album_url if dest_used == "bunkr" else None,
+                    "destination": dest_used,
+                    "part_index": p_idx,
+                    "part_total": part_total,
+                    "skipped_reencode": 1 if skipped_reencode else 0,
+                })
+
+                # Free output file immediately after confirmed upload
+                try:
+                    os.remove(up_path)
+                except OSError:
+                    pass
+
+            shutil.rmtree(item_out_dir, ignore_errors=True)
+
+        duration_wall = int(time.monotonic() - started_at)
+        saved_pct = (
+            ((total_input_bytes - total_output_bytes) / total_input_bytes) * 100.0
+            if total_input_bytes > 0 else 0.0
+        )
+        print(
+            f"[done] files={len(uploaded_records)} "
+            f"in={total_input_bytes/1_000_000:.1f}MB out={total_output_bytes/1_000_000:.1f}MB "
+            f"saved={saved_pct:.1f}% wall={duration_wall}s dest={used_destination}",
+            flush=True,
+        )
+
+        client.complete({
+            "status": "completed",
+            "stage_label": f"Completed ({len(uploaded_records)} file{'s' if len(uploaded_records) != 1 else ''})",
+            "progress_pct": 100.0,
+            "disk_cleaned": disk_cleaned,
+            "runner_cores": cores,
+            "input_size_bytes": total_input_bytes,
+            "output_size_bytes": total_output_bytes,
+            "duration_sec": round(total_duration_sec, 2) if total_duration_sec > 0 else None,
+            "input_info": first_input_info,
+            "output_info": first_output_info,
+            "probe_est": first_probe_est,
+            "destination": used_destination,
+            "release_tag": release_tag,
+            "album_id": album_id,
+            "album_name": album_name,
+            "album_url": album_url,
+            "gh_duration_sec": duration_wall,
+            "warnings": warnings,
+            "files": uploaded_records,
+        })
+        return 0
+
+    except Exception as exc:
+        err = str(exc).strip() or exc.__class__.__name__
+        print(f"[error] {err}", flush=True)
+        traceback.print_exc()
+        client.complete({
+            "status": "failed",
+            "stage_label": "Failed",
+            "disk_cleaned": disk_cleaned,
+            "runner_cores": cores,
+            "gh_duration_sec": int(time.monotonic() - started_at),
+            "warnings": warnings,
+            "error_message": err[:800],
+        })
+        return 1
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Squash Video Compressor Runner")
+    parser.add_argument("--mode", choices=["compress", "inspect"], required=True)
+    parser.add_argument("--job-id", required=True)
+    args = parser.parse_args()
+
+    base_url = (os.environ.get("WEBHOOK_BASE_URL") or "").strip()
+    webhook_secret = (os.environ.get("WEBHOOK_SECRET") or "").strip()
+    payload_secret = (os.environ.get("PAYLOAD_SECRET") or "").strip()
+    if not base_url or not webhook_secret or not payload_secret:
+        print("FATAL: Missing WEBHOOK_BASE_URL, WEBHOOK_SECRET, or PAYLOAD_SECRET", file=sys.stderr)
+        return 2
+
+    run_id_raw = os.environ.get("GITHUB_RUN_ID", "")
+    run_id = int(run_id_raw) if run_id_raw.isdigit() else None
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    run_url = f"{server}/{repo}/actions/runs/{run_id}" if (repo and run_id) else None
+
+    client = WebhookClient(
+        base_url=base_url,
+        webhook_secret=webhook_secret,
+        payload_secret=payload_secret,
+        job_id=args.job_id,
+        run_id=run_id,
+        run_url=run_url,
+    )
+
+    if args.mode == "inspect":
+        return run_inspect(args.job_id, client)
+    return run_compress(args.job_id, client)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

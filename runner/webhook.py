@@ -1,0 +1,172 @@
+"""HMAC-authenticated webhook reporter & payload fetcher for Cloudflare Pages Functions."""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+import requests
+
+from crypto_util import decrypt_payload, hmac_sign
+
+
+class WebhookClient:
+    def __init__(
+        self,
+        base_url: str,
+        webhook_secret: str,
+        payload_secret: str,
+        job_id: str,
+        run_id: int | None = None,
+        run_url: str | None = None,
+        min_interval_sec: float = 8.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.webhook_secret = webhook_secret.strip()
+        self.payload_secret = payload_secret.strip()
+        self.job_id = job_id
+        self.run_id = run_id
+        self.run_url = run_url
+        self.min_interval_sec = min_interval_sec
+        self._last_sent_at = 0.0
+        self._last_status = ""
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "squash-runner/1.0"})
+
+    def _signed_headers(self, method: str, path: str, body_bytes: bytes) -> dict[str, str]:
+        ts = str(int(time.time()))
+        signing_input = f"{ts}.{method.upper()}.{path}.".encode("utf-8") + body_bytes
+        sig = hmac_sign(signing_input, self.webhook_secret)
+        return {
+            "Content-Type": "application/json",
+            "X-Squash-Timestamp": ts,
+            "X-Squash-Signature": sig,
+        }
+
+    def fetch_job_payload(self, kind: str = "job") -> dict[str, Any]:
+        """Fetch one-time encrypted payload (including cookies/headers/torrent ref) from CF D1."""
+        path = f"/api/webhook/payload/{kind}/{self.job_id}"
+        url = f"{self.base_url}{path}"
+        last_err: Exception | None = None
+        for attempt in range(1, 5):
+            try:
+                headers = self._signed_headers("GET", path, b"")
+                resp = self._session.get(url, headers=headers, timeout=30)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    blob = data.get("payload")
+                    if not blob:
+                        raise RuntimeError("Missing encrypted payload in server response")
+                    return decrypt_payload(blob, self.payload_secret)
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+            except Exception as exc:
+                last_err = exc
+                time.sleep(min(2 * attempt, 10))
+        raise RuntimeError(f"Failed to fetch payload for {self.job_id}: {last_err}")
+
+    def fetch_torrent_bytes(self, inspection_id: str) -> bytes | None:
+        """Download cached .torrent file bytes stored in Cloudflare D1."""
+        path = f"/api/webhook/torrent/{inspection_id}"
+        url = f"{self.base_url}{path}"
+        for attempt in range(1, 4):
+            try:
+                headers = self._signed_headers("GET", path, b"")
+                resp = self._session.get(url, headers=headers, timeout=45)
+                if resp.status_code == 404:
+                    return None
+                if resp.status_code == 200 and resp.content:
+                    return resp.content
+            except Exception:
+                time.sleep(2 * attempt)
+        return None
+
+    def progress(
+        self,
+        status: str,
+        stage_label: str,
+        progress_pct: float = 0.0,
+        speed_text: str | None = None,
+        eta_sec: int | None = None,
+        current_file_index: int | None = None,
+        total_files_count: int | None = None,
+        extra: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> None:
+        """Send throttled progress heartbeat to Cloudflare Pages D1."""
+        now = time.monotonic()
+        status_changed = status != self._last_status
+        if not force and not status_changed and (now - self._last_sent_at) < self.min_interval_sec:
+            return
+        self._last_sent_at = now
+        self._last_status = status
+
+        payload: dict[str, Any] = {
+            "job_id": self.job_id,
+            "status": status,
+            "stage_label": stage_label,
+            "progress_pct": round(max(0.0, min(100.0, float(progress_pct))), 1),
+            "speed_text": speed_text,
+            "eta_sec": int(eta_sec) if eta_sec is not None and eta_sec >= 0 else None,
+            "gh_run_id": self.run_id,
+            "gh_run_url": self.run_url,
+        }
+        if current_file_index is not None:
+            payload["current_file_index"] = int(current_file_index)
+        if total_files_count is not None:
+            payload["total_files_count"] = int(total_files_count)
+        if extra:
+            payload.update(extra)
+
+        path = "/api/webhook/progress"
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        try:
+            headers = self._signed_headers("POST", path, body)
+            self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=15)
+        except Exception:
+            pass  # Heartbeats are best-effort and must never abort an encode
+
+    def complete(self, data: dict[str, Any]) -> None:
+        """Send final job completion/failure payload with retries."""
+        payload = {
+            "job_id": self.job_id,
+            "gh_run_id": self.run_id,
+            "gh_run_url": self.run_url,
+            **data,
+        }
+        path = "/api/webhook/job"
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        delays = [2, 4, 8, 12, 16]
+        last_err = ""
+        for idx, delay in enumerate(delays, start=1):
+            try:
+                headers = self._signed_headers("POST", path, body)
+                resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=30)
+                if 200 <= resp.status_code < 300:
+                    return
+                last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+            except Exception as exc:
+                last_err = str(exc)
+            print(f"[webhook] complete retry {idx}/{len(delays)} failed: {last_err}", flush=True)
+            time.sleep(delay)
+        print(f"[webhook] WARNING: unable to report final state: {last_err}", flush=True)
+
+    def complete_inspection(self, data: dict[str, Any]) -> None:
+        """Send final inspect.yml result payload with retries."""
+        payload = {
+            "inspection_id": self.job_id,
+            "gh_run_id": self.run_id,
+            **data,
+        }
+        path = "/api/webhook/inspect"
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        for idx, delay in enumerate([2, 4, 8, 12], start=1):
+            try:
+                headers = self._signed_headers("POST", path, body)
+                resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=45)
+                if 200 <= resp.status_code < 300:
+                    return
+                print(f"[webhook] inspect retry {idx} HTTP {resp.status_code}", flush=True)
+            except Exception as exc:
+                print(f"[webhook] inspect retry {idx} err: {exc}", flush=True)
+            time.sleep(delay)

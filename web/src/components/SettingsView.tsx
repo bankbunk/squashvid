@@ -1,0 +1,411 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Bell,
+  Cloud,
+  ExternalLink,
+  Loader2,
+  LogOut,
+  RefreshCw,
+  Save,
+  Server,
+  Shield,
+} from 'lucide-react';
+import type { AppSettings, BunkrAlbum, PresetDefinition } from '@shared/types.ts';
+import { BUILTIN_PRESETS } from '@shared/presets.ts';
+import { api, type BunkrHealth, type RepoInfo } from '../lib/api.ts';
+import { fmtRelativeTime } from '../lib/format.ts';
+
+interface SettingsViewProps {
+  settings: AppSettings;
+  onSave: (next: AppSettings) => Promise<void>;
+  customPresets: PresetDefinition[];
+  albums: BunkrAlbum[];
+  bunkrHealth: BunkrHealth | null;
+  repoInfo: RepoInfo | null;
+  onLogout: () => Promise<void>;
+  onLogoutAll: (includeCurrent: boolean) => Promise<void>;
+  notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
+}
+
+export function SettingsView({
+  settings,
+  onSave,
+  customPresets,
+  albums,
+  bunkrHealth: initialBunkr,
+  repoInfo: initialRepo,
+  onLogout,
+  onLogoutAll,
+  notify,
+}: SettingsViewProps) {
+  const [draft, setDraft] = useState<AppSettings>(settings);
+  const [saving, setSaving] = useState(false);
+  const [bunkr, setBunkr] = useState<BunkrHealth | null>(initialBunkr);
+  const [repo, setRepo] = useState<RepoInfo | null>(initialRepo);
+  const [runs, setRuns] = useState<Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>>([]);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  const loadHealth = useCallback(async () => {
+    setCheckingHealth(true);
+    try {
+      const res = await api.systemHealth();
+      setBunkr(res.bunkrHealth);
+      setRepo(res.repoInfo);
+      setRuns(res.recentRuns);
+    } catch {
+      // ignore
+    } finally {
+      setCheckingHealth(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHealth();
+  }, [loadHealth]);
+
+  async function handleSave() {
+    setSaving(true);
+    try {
+      await onSave(draft);
+      notify('Settings saved to Cloudflare D1', 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to save settings', 'err');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function requestBrowserNotifs(enabled: boolean) {
+    if (enabled && 'Notification' in window && Notification.permission === 'default') {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        notify('Browser notification permission was denied', 'info');
+        setDraft((d) => ({ ...d, browserNotifications: false }));
+        return;
+      }
+    }
+    setDraft((d) => ({ ...d, browserNotifications: enabled }));
+  }
+
+  const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+
+  return (
+    <div className="stack-lg">
+      {/* Cloud-synced defaults */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <Cloud size={14} />
+            Cloud-Synced Workspace Defaults
+          </h2>
+          <button type="button" className="btn btn-sm btn-primary" disabled={saving} onClick={() => void handleSave()}>
+            {saving ? <Loader2 size={13} className="spin" /> : <Save size={13} />}
+            Save Settings
+          </button>
+        </div>
+        <div className="panel-body stack-md">
+          <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
+            All workspace preferences, composer encoder settings, and custom presets are stored in your private Cloudflare D1 database and automatically restored on any device when you sign in.
+          </div>
+
+          <div className="form-grid-4">
+            <div className="field">
+              <label htmlFor="set-preset" className="field-label">Default Preset</label>
+              <select
+                id="set-preset"
+                className="select"
+                value={draft.defaultPresetId}
+                onChange={(e) => setDraft({ ...draft, defaultPresetId: e.target.value })}
+              >
+                {allPresets.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="set-album" className="field-label">Default Bunkr Album</label>
+              <select
+                id="set-album"
+                className="select"
+                value={draft.defaultAlbumId}
+                onChange={(e) => {
+                  const found = albums.find((a) => String(a.id) === e.target.value);
+                  setDraft({ ...draft, defaultAlbumId: e.target.value, defaultAlbumName: found?.name || '' });
+                }}
+              >
+                <option value="">None (root dashboard)</option>
+                {albums.map((a) => (
+                  <option key={a.id} value={String(a.id)}>{a.name}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="set-chunk" className="field-label">
+                Bunkr Upload Chunk
+                <span className="field-hint">Max {bunkr?.maxChunkMb || 95} MB</span>
+              </label>
+              <select
+                id="set-chunk"
+                className="select mono"
+                value={draft.bunkrChunkMb}
+                onChange={(e) => setDraft({ ...draft, bunkrChunkMb: Number(e.target.value) })}
+              >
+                <option value={25}>25 MB (default safe)</option>
+                <option value={50}>50 MB (recommended)</option>
+                <option value={75}>75 MB (fast fewer reqs)</option>
+                <option value={85}>85 MB (max speed)</option>
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="set-budget" className="field-label">
+                Monthly Quota (min)
+                <span className="field-hint">Free private = 2,000</span>
+              </label>
+              <input
+                id="set-budget"
+                type="number"
+                className="input mono"
+                min={100}
+                max={100000}
+                step={100}
+                value={draft.monthlyMinuteBudget}
+                onChange={(e) => setDraft({ ...draft, monthlyMinuteBudget: Number(e.target.value) || 2000 })}
+              />
+            </div>
+          </div>
+
+          <div className="form-grid-2">
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.autoFitTimeout}
+                onChange={(e) => setDraft({ ...draft, autoFitTimeout: e.target.checked })}
+              />
+              <span>
+                Auto-fit 6-hour GitHub job limit
+                <span className="check-sub">8s mid-video probe steps preset faster when an encode would exceed 5h</span>
+              </span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.neverInflate}
+                onChange={(e) => setDraft({ ...draft, neverInflate: e.target.checked })}
+              />
+              <span>
+                Never-inflate guard
+                <span className="check-sub">Keep untouched original if compressed file saves less than 4%</span>
+              </span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.fallbackToRelease}
+                onChange={(e) => setDraft({ ...draft, fallbackToRelease: e.target.checked })}
+              />
+              <span>
+                Fallback to temporary private GitHub Release
+                <span className="check-sub">Protects multi-hour encodes if Bunkr has an outage or rate-limit</span>
+              </span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.autoPurgeLogs}
+                onChange={(e) => setDraft({ ...draft, autoPurgeLogs: e.target.checked })}
+              />
+              <span>
+                Auto-delete GitHub Actions logs after completion
+                <span className="check-sub">Calls GitHub API to wipe workflow run logs once a job finishes</span>
+              </span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      {/* Notifications */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <Bell size={14} />
+            Notifications (Optional)
+          </h2>
+          <button type="button" className="btn btn-sm btn-primary" disabled={saving} onClick={() => void handleSave()}>
+            <Save size={13} /> Save
+          </button>
+        </div>
+        <div className="panel-body stack-md">
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={draft.browserNotifications}
+              onChange={(e) => void requestBrowserNotifs(e.target.checked)}
+            />
+            <span>
+              Browser desktop notifications
+              <span className="check-sub">Alert when an active job completes or fails while tab is open</span>
+            </span>
+          </label>
+
+          <div className="field">
+            <label htmlFor="set-discord" className="field-label">Discord Webhook URL</label>
+            <input
+              id="set-discord"
+              type="url"
+              className="input mono"
+              placeholder="https://discord.com/api/webhooks/..."
+              value={draft.discordWebhookUrl}
+              onChange={(e) => setDraft({ ...draft, discordWebhookUrl: e.target.value })}
+            />
+          </div>
+
+          <div className="form-grid-2">
+            <div className="field">
+              <label htmlFor="set-tg-tok" className="field-label">Telegram Bot Token</label>
+              <input
+                id="set-tg-tok"
+                type="text"
+                className="input mono"
+                placeholder="123456:ABC-DEF..."
+                value={draft.telegramBotToken}
+                onChange={(e) => setDraft({ ...draft, telegramBotToken: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="set-tg-chat" className="field-label">Telegram Chat ID</label>
+              <input
+                id="set-tg-chat"
+                type="text"
+                className="input mono"
+                placeholder="e.g. 987654321"
+                value={draft.telegramChatId}
+                onChange={(e) => setDraft({ ...draft, telegramChatId: e.target.value })}
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* System Health */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <Server size={14} />
+            System Health &amp; Recent Runners
+          </h2>
+          <button type="button" className="btn btn-sm" disabled={checkingHealth} onClick={() => void loadHealth()}>
+            <RefreshCw size={12} className={checkingHealth ? 'spin' : ''} /> Re-check
+          </button>
+        </div>
+        <div className="panel-body stack-md">
+          <div className="form-grid-2">
+            <div className="pf-item">
+              <div className="row-between">
+                <span style={{ fontWeight: 600 }}>Bunkr Storage API</span>
+                <span className={`badge ${bunkr?.ok ? 'green' : 'rose'}`}>
+                  {bunkr?.ok ? 'Online' : bunkr?.maintenance ? 'Maintenance' : 'Error'}
+                </span>
+              </div>
+              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                Limit: {bunkr?.maxSize || '2000MB'} · Max chunk: {bunkr?.maxChunkMb || 95}MB
+              </div>
+              <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                Node: {bunkr?.nodeUrl || bunkr?.error || '—'}
+              </div>
+            </div>
+
+            <div className="pf-item">
+              <div className="row-between">
+                <span style={{ fontWeight: 600 }}>GitHub Actions Runner</span>
+                <span className={`badge ${repo?.ok ? 'green' : 'rose'}`}>
+                  {repo?.ok ? (repo.isPrivate ? 'Private' : 'Public') : 'Error'}
+                </span>
+              </div>
+              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                {repo?.fullName || 'bankbunk/video-compressor'} ({repo?.defaultBranch || 'main'})
+              </div>
+              <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                Spec: {repo?.runnerSpec || '2 vCPU · 8 GB RAM'}
+              </div>
+            </div>
+          </div>
+
+          {runs.length > 0 ? (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Workflow</th>
+                    <th>Status</th>
+                    <th>Started</th>
+                    <th style={{ textAlign: 'right' }}>GitHub</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runs.map((r) => (
+                    <tr key={r.id}>
+                      <td className="mono" style={{ fontSize: 12 }}>{r.name} #{r.id}</td>
+                      <td>
+                        <span
+                          className={`badge ${
+                            r.conclusion === 'success'
+                              ? 'green'
+                              : r.conclusion === 'failure'
+                                ? 'rose'
+                                : r.status !== 'completed'
+                                  ? 'cyan'
+                                  : ''
+                          }`}
+                        >
+                          {r.status === 'completed' ? r.conclusion || 'done' : r.status}
+                        </span>
+                      </td>
+                      <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                        {fmtRelativeTime(r.created_at)}
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <a href={r.html_url} target="_blank" rel="noreferrer" className="btn btn-xs">
+                          Logs <ExternalLink size={10} />
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Session Security */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <Shield size={14} />
+            Session &amp; Security
+          </h2>
+        </div>
+        <div className="panel-body row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
+          <div style={{ fontSize: 12, color: 'var(--text-2)', maxWidth: 520 }}>
+            Your login cookie uses a <strong>400-day auto-renewing sliding window</strong> (refreshed every active day), so this browser stays signed in virtually forever while keeping credentials encrypted server-side.
+          </div>
+          <div className="row-wrap">
+            <button type="button" className="btn btn-sm" onClick={() => void onLogoutAll(false)}>
+              Revoke other devices
+            </button>
+            <button type="button" className="btn btn-sm btn-danger" onClick={() => void onLogout()}>
+              <LogOut size={13} /> Sign out
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

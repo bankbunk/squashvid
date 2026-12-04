@@ -1,0 +1,14 @@
+name = "video-compressor"
+compatibility_date = "2026-04-01"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "video-compressor-db"
+database_id = "97f9e8e1-b121-47de-8ef6-b60853fdaf5f"
+
+[vars]
+GITHUB_OWNER = "bankbunk"
+GITHUB_REPO = "video-compressor"
+GITHUB_BRANCH = "main"
+APP_NAME = "Squash"

@@ -1,0 +1,309 @@
+import type { AppSettings, ComposerSavedState, EncoderConfig, PresetDefinition } from './types.ts';
+
+export const BASE_ENCODER_CONFIG: EncoderConfig = {
+  videoCodec: 'libx265',
+  bitDepth: 10,
+  rateControl: 'crf',
+  crf: 28,
+  bitrateKbps: 950,
+  twoPass: false,
+  targetSizeMb: 450,
+  encoderPreset: 'medium',
+  aqDarkBias: true,
+  encoderProfile: 'auto',
+  encoderLevel: 'auto',
+  container: 'mp4',
+  faststart: true,
+  extraVideoArgs: '',
+
+  maxResolution: '1080',
+  maxFps: '30',
+  fpsMode: 'peak',
+  denoise: 'off',
+  deinterlace: false,
+  trimStart: '',
+  trimEnd: '',
+
+  audioCodec: 'aac',
+  audioBitrateKbps: 192,
+  audioCopyIfSmaller: true,
+  audioSampleRate: 'source',
+  audioNormalize: false,
+
+  keepSubtitles: true,
+  embedYtdlpSubs: false,
+  keepChapters: true,
+  keepMetadata: true,
+  sponsorBlock: false,
+
+  unpackArchives: true,
+  nonVideoPolicy: 'skip',
+  overLimitPolicy: 'reencode_1900',
+  neverInflate: true,
+  autoFitTimeout: true,
+  fallbackToRelease: true,
+  extractPlaylist: false,
+  playlistItems: '',
+  ytdlpQuality: 'best',
+  customName: '',
+  referer: '',
+  userAgent: '',
+  sourceOverride: 'auto',
+};
+
+export const BUILTIN_PRESETS: PresetDefinition[] = [
+  {
+    id: 'asmr-smart-crf',
+    name: 'ASMR Smart CRF',
+    description: '10-bit HEVC with dark-scene bias (aq-mode=3), single-pass CRF 28. Beats NVEnc 950k while saving ~35% Actions minutes.',
+    badge: 'Recommended',
+    estLabel: '~280–500 MB/hr',
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: 'libx265',
+      bitDepth: 10,
+      rateControl: 'crf',
+      crf: 28,
+      encoderPreset: 'medium',
+      aqDarkBias: true,
+      maxResolution: '1080',
+      maxFps: '30',
+      fpsMode: 'peak',
+      audioCodec: 'aac',
+      audioBitrateKbps: 192,
+      container: 'mp4',
+    },
+  },
+  {
+    id: 'asmr-950k-match',
+    name: 'ASMR 950k (PC+)',
+    description: 'Matches your HandBrake 950 kbps · 30 fps baseline using 2-pass 10-bit software HEVC for much sharper dark scenes.',
+    badge: 'PC Match',
+    estLabel: '~490 MB/hr',
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: 'libx265',
+      bitDepth: 10,
+      rateControl: 'abr',
+      bitrateKbps: 950,
+      twoPass: true,
+      encoderPreset: 'medium',
+      aqDarkBias: true,
+      maxResolution: '1080',
+      maxFps: '30',
+      fpsMode: 'peak',
+      audioCodec: 'aac',
+      audioBitrateKbps: 192,
+      container: 'mp4',
+    },
+  },
+  {
+    id: 'asmr-ultra-av1',
+    name: 'ASMR Ultra Squeeze',
+    description: '10-bit SVT-AV1 CRF 35 + Opus 160k stereo. Maximum compression for static low-motion videos.',
+    badge: 'Smallest',
+    estLabel: '~220–360 MB/hr',
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: 'libsvtav1',
+      bitDepth: 10,
+      rateControl: 'crf',
+      crf: 35,
+      encoderPreset: '6',
+      aqDarkBias: false,
+      maxResolution: '1080',
+      maxFps: '30',
+      fpsMode: 'peak',
+      audioCodec: 'libopus',
+      audioBitrateKbps: 160,
+      container: 'mp4',
+    },
+  },
+  {
+    id: 'universal-h264',
+    name: 'Universal H.264',
+    description: '8-bit H.264 MP4 +faststart. Guaranteed native playback in every browser, TV, and Bunkr preview player.',
+    badge: 'Compatible',
+    estLabel: '~520–800 MB/hr',
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: 'libx264',
+      bitDepth: 8,
+      rateControl: 'crf',
+      crf: 24,
+      encoderPreset: 'medium',
+      aqDarkBias: false,
+      maxResolution: '1080',
+      maxFps: '30',
+      fpsMode: 'peak',
+      audioCodec: 'aac',
+      audioBitrateKbps: 192,
+      container: 'mp4',
+    },
+  },
+  {
+    id: 'high-fidelity',
+    name: 'High Fidelity',
+    description: 'Near-transparent 10-bit HEVC CRF 22, original resolution & FPS, high-bitrate stereo audio for favorites.',
+    badge: 'Archive',
+    estLabel: '~0.9–1.4 GB/hr',
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: 'libx265',
+      bitDepth: 10,
+      rateControl: 'crf',
+      crf: 22,
+      encoderPreset: 'medium',
+      aqDarkBias: true,
+      maxResolution: 'source',
+      maxFps: 'source',
+      fpsMode: 'peak',
+      audioCodec: 'aac',
+      audioBitrateKbps: 256,
+      container: 'mp4',
+    },
+  },
+  {
+    id: 'mobile-720p',
+    name: 'Mobile 720p',
+    description: 'Compact 720p 30 fps HEVC 10-bit with crisp stereo audio — great for phone storage & fast downloads.',
+    badge: 'Tiny',
+    estLabel: '~200–310 MB/hr',
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: 'libx265',
+      bitDepth: 10,
+      rateControl: 'crf',
+      crf: 29,
+      encoderPreset: 'medium',
+      aqDarkBias: true,
+      maxResolution: '720',
+      maxFps: '30',
+      fpsMode: 'peak',
+      audioCodec: 'aac',
+      audioBitrateKbps: 160,
+      container: 'mp4',
+    },
+  },
+  {
+    id: 'audio-only',
+    name: 'Audio Only',
+    description: 'Strips video completely for pure ASMR listening. Converts in seconds with minimal Actions minutes.',
+    badge: 'Instant',
+    estLabel: '~65–85 MB/hr',
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: 'none',
+      container: 'm4a',
+      audioCodec: 'aac',
+      audioBitrateKbps: 192,
+      audioCopyIfSmaller: true,
+      keepSubtitles: false,
+    },
+  },
+];
+
+export const DEFAULT_COMPOSER_STATE: ComposerSavedState = {
+  presetId: 'asmr-smart-crf',
+  config: { ...BUILTIN_PRESETS[0].config },
+  albumMode: 'none',
+  albumId: '',
+  newAlbumName: '',
+  newAlbumPublic: false,
+  maxParallel: 3,
+  activeSettingsTab: 'video',
+  settingsExpanded: false,
+};
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  defaultPresetId: 'asmr-smart-crf',
+  defaultAlbumId: '',
+  defaultAlbumName: '',
+  autoFitTimeout: true,
+  neverInflate: true,
+  fallbackToRelease: true,
+  autoPurgeLogs: false,
+  monthlyMinuteBudget: 2000,
+  bunkrChunkMb: 50,
+  browserNotifications: true,
+  discordWebhookUrl: '',
+  telegramBotToken: '',
+  telegramChatId: '',
+};
+
+export const VIDEO_EXTENSIONS = new Set([
+  '.mp4', '.mkv', '.mov', '.avi', '.wmv', '.flv', '.webm', '.m4v',
+  '.ts', '.m2ts', '.mts', '.mpg', '.mpeg', '.vob', '.ogv', '.3gp',
+  '.divx', '.rmvb', '.asf', '.f4v',
+]);
+
+export const ARCHIVE_EXTENSIONS = new Set([
+  '.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.xz', '.bz2',
+]);
+
+export function getPresetById(id: string, customPresets: PresetDefinition[] = []): PresetDefinition | undefined {
+  return BUILTIN_PRESETS.find((p) => p.id === id) ?? customPresets.find((p) => p.id === id);
+}
+
+export function estimateVideoKbps(config: EncoderConfig): number {
+  if (config.videoCodec === 'none') return 0;
+  if (config.videoCodec === 'copy') return 4000;
+  if (config.rateControl === 'abr') return Math.max(100, config.bitrateKbps);
+  // Empirical low-motion ASMR 1080p30 estimates
+  const resFactor =
+    config.maxResolution === '2160' ? 2.4
+    : config.maxResolution === '1440' ? 1.5
+    : config.maxResolution === '720' ? 0.58
+    : config.maxResolution === '480' ? 0.34
+    : 1.0;
+  const fpsFactor = config.maxFps === '60' || config.maxFps === 'source' ? 1.25 : config.maxFps === '24' ? 0.88 : 1.0;
+
+  let base = 750;
+  if (config.videoCodec === 'libx265') {
+    base = 720 * Math.pow(2, (28 - config.crf) / 6);
+  } else if (config.videoCodec === 'libsvtav1') {
+    base = 540 * Math.pow(2, (35 - config.crf) / 7);
+  } else if (config.videoCodec === 'libx264') {
+    base = 1050 * Math.pow(2, (24 - config.crf) / 6);
+  }
+  return Math.max(120, Math.round(base * resFactor * fpsFactor));
+}
+
+export function estimateOutputSizeBytes(config: EncoderConfig, durationSec: number): number {
+  if (!durationSec || durationSec <= 0) return 0;
+  if (config.videoCodec !== 'none' && config.rateControl === 'target_mb') {
+    return Math.round(config.targetSizeMb * 1_000_000);
+  }
+  const vKbps = estimateVideoKbps(config);
+  const aKbps = config.audioCodec === 'none' ? 0 : config.audioCodec === 'flac' ? 850 : config.audioBitrateKbps;
+  return Math.round(((vKbps + aKbps) * 1000 / 8) * durationSec * 1.02);
+}
+
+export function estimateEncodeMinutes(config: EncoderConfig, durationSec: number, cores = 2): number {
+  if (!durationSec || durationSec <= 0) return 0;
+  if (config.videoCodec === 'none' || config.videoCodec === 'copy') {
+    return Math.max(1, Math.ceil(durationSec / 600));
+  }
+  // Rough realtime speed factor on 2-vCPU GitHub private runner for 1080p30
+  let speed = 1.0;
+  if (config.videoCodec === 'libx264') speed = 1.6;
+  else if (config.videoCodec === 'libx265') {
+    const p = config.encoderPreset;
+    speed = p === 'ultrafast' ? 3.5 : p === 'superfast' ? 2.6 : p === 'veryfast' ? 2.0 : p === 'faster' ? 1.5 : p === 'fast' ? 1.15 : p === 'medium' ? 0.85 : p === 'slow' ? 0.42 : p === 'slower' ? 0.2 : 0.1;
+  } else if (config.videoCodec === 'libsvtav1') {
+    const n = Number(config.encoderPreset) || 6;
+    speed = n >= 10 ? 3.0 : n >= 8 ? 1.7 : n >= 6 ? 0.8 : n >= 5 ? 0.48 : n >= 4 ? 0.28 : 0.12;
+  }
+  const resFactor = config.maxResolution === '2160' ? 0.28 : config.maxResolution === '1440' ? 0.55 : config.maxResolution === '720' ? 1.9 : config.maxResolution === '480' ? 3.2 : 1.0;
+  const passFactor = config.twoPass || config.rateControl === 'target_mb' ? 0.68 : 1.0;
+  const coreFactor = Math.max(1, cores) / 2;
+  const effSpeed = Math.max(0.04, speed * resFactor * passFactor * coreFactor);
+  return Math.max(1, Math.ceil((durationSec / effSpeed) / 60));
+}

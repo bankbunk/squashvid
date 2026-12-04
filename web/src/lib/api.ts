@@ -1,0 +1,227 @@
+import type {
+  AppSettings,
+  BunkrAlbum,
+  BunkrUploadFile,
+  ComposerSavedState,
+  DashboardStats,
+  EncoderConfig,
+  InspectedFileItem,
+  JobRecord,
+  PreflightItemResult,
+  PresetDefinition,
+  SourceType,
+} from '@shared/types.ts';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    ...init,
+    headers: {
+      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers || {}),
+    },
+  });
+  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  if (!res.ok) {
+    throw new ApiError(data.error || `Request failed (${res.status})`, res.status);
+  }
+  return data;
+}
+
+export interface BunkrHealth {
+  ok: boolean;
+  maintenance: boolean;
+  maxSize: string;
+  maxSizeMb: number;
+  defaultChunkMb: number;
+  maxChunkMb: number;
+  nodeUrl?: string;
+  error?: string;
+}
+
+export interface RepoInfo {
+  fullName: string;
+  isPrivate: boolean;
+  defaultBranch: string;
+  runnerSpec: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface BootstrapResponse {
+  ok: true;
+  appName: string;
+  appSettings: AppSettings;
+  composerState: ComposerSavedState;
+  customPresets: PresetDefinition[];
+  albums: BunkrAlbum[];
+  stats: DashboardStats;
+  bunkrHealth: BunkrHealth;
+  repoInfo: RepoInfo;
+}
+
+export interface InspectionResponse {
+  id: string;
+  source_url: string;
+  source_type: SourceType;
+  title: string;
+  status: 'queued' | 'running' | 'ready' | 'failed';
+  total_size_bytes?: number | null;
+  error_message?: string | null;
+  files: InspectedFileItem[];
+}
+
+export const api = {
+  authStatus: () => req<{ authenticated: boolean; appName: string }>('/api/auth/status'),
+  login: (password: string) =>
+    req<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logoutAll: (includeCurrent = false) =>
+    req<{ ok: boolean; loggedOut: boolean }>('/api/auth/logout-all', {
+      method: 'POST',
+      body: JSON.stringify({ includeCurrent }),
+    }),
+
+  bootstrap: () => req<BootstrapResponse>('/api/bootstrap'),
+
+  saveComposerState: (state: ComposerSavedState) =>
+    req<{ ok: boolean; state: ComposerSavedState }>('/api/composer-state', {
+      method: 'PUT',
+      body: JSON.stringify(state),
+    }),
+
+  saveSettings: (settings: Partial<AppSettings>) =>
+    req<{ ok: boolean; settings: AppSettings }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+
+  createPreset: (payload: { name: string; description?: string; badge?: string; config: EncoderConfig }) =>
+    req<{ ok: boolean; preset: PresetDefinition }>('/api/presets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deletePreset: (id: string) => req<{ ok: boolean }>(`/api/presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  preflight: (payload: {
+    urls: string[];
+    referer?: string;
+    userAgent?: string;
+    cookie?: string;
+    sourceOverride?: SourceType;
+  }) =>
+    req<{ ok: boolean; bunkrHealth: BunkrHealth; items: Array<PreflightItemResult & { inspectionId?: string }> }>(
+      '/api/preflight',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  uploadTorrentFile: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req<{ ok: boolean; inspection: InspectionResponse }>('/api/inspect/torrent-upload', {
+      method: 'POST',
+      body: fd,
+    });
+  },
+
+  startRemoteInspect: (payload: {
+    url: string;
+    sourceType?: SourceType;
+    referer?: string;
+    userAgent?: string;
+    cookies?: string;
+  }) =>
+    req<{ ok: boolean; id: string; status: string }>('/api/inspect/remote', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getInspection: (id: string) =>
+    req<{ ok: boolean; inspection: InspectionResponse }>(`/api/inspect/${encodeURIComponent(id)}`),
+
+  listJobs: (params?: { status?: string; q?: string; reconcile?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.reconcile === false) qs.set('reconcile', '0');
+    const s = qs.toString();
+    return req<{ ok: boolean; jobs: JobRecord[]; stats: DashboardStats }>(`/api/jobs${s ? '?' + s : ''}`);
+  },
+
+  createJobs: (payload: {
+    items: Array<{
+      url: string;
+      title?: string;
+      sourceType?: SourceType;
+      selectedFiles?: string;
+      inspectionId?: string;
+      knownSizeBytes?: number | null;
+    }>;
+    presetId: string;
+    presetName: string;
+    config: EncoderConfig;
+    cookies?: string;
+    albumMode: 'none' | 'existing' | 'create_new' | 'auto_per_batch';
+    albumId?: string;
+    albumName?: string;
+    albumUrl?: string;
+    newAlbumName?: string;
+    newAlbumPublic?: boolean;
+    maxParallel: number;
+  }) =>
+    req<{
+      ok: boolean;
+      batchId: string | null;
+      jobIds: string[];
+      album: { id: string; name: string; url: string } | null;
+    }>('/api/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+
+  cancelJob: (id: string) =>
+    req<{ ok: boolean; ghCancelled: boolean }>(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+
+  retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string }) =>
+    req<{ ok: boolean; jobId: string }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  deleteJob: (id: string, deleteRelease = false) =>
+    req<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}${deleteRelease ? '?deleteRelease=1' : ''}`, {
+      method: 'DELETE',
+    }),
+
+  deleteJobRelease: (id: string) =>
+    req<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}/release`, { method: 'DELETE' }),
+
+  listAlbums: () => req<{ ok: boolean; albums: BunkrAlbum[] }>('/api/bunkr/albums'),
+  createAlbum: (payload: { name: string; description?: string; public?: boolean }) =>
+    req<{ ok: boolean; album: BunkrAlbum }>('/api/bunkr/albums', { method: 'POST', body: JSON.stringify(payload) }),
+
+  listUploads: (page = 0) =>
+    req<{ ok: boolean; files: BunkrUploadFile[]; count: number; basedomain: string }>(
+      `/api/bunkr/uploads?page=${page}`,
+    ),
+  deleteUpload: (id: number) =>
+    req<{ ok: boolean }>('/api/bunkr/uploads/delete', { method: 'POST', body: JSON.stringify({ id }) }),
+
+  systemHealth: () =>
+    req<{
+      ok: boolean;
+      bunkrHealth: BunkrHealth;
+      repoInfo: RepoInfo;
+      recentRuns: Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>;
+      stats: DashboardStats;
+    }>('/api/health/system'),
+};

@@ -1,0 +1,1098 @@
+import type { AppContext, Env } from '../_lib/env.ts';
+import { errorJson, json, nowIso, randomId, safeJsonParse } from '../_lib/env.ts';
+import {
+  buildClearCookieHeader,
+  buildSessionCookieHeader,
+  createSessionToken,
+  encryptPayloadAesGcm,
+  fromBase64,
+  getCookie,
+  SESSION_COOKIE_NAME,
+  sha256Hex,
+  toBase64,
+  verifyPassword,
+  verifySessionToken,
+  verifyWebhookRequest,
+} from '../_lib/crypto.ts';
+import {
+  bunkrCheck,
+  bunkrCreateAlbum,
+  bunkrDeleteFile,
+  bunkrListAlbums,
+  bunkrListUploads,
+} from '../_lib/bunkr.ts';
+import {
+  cancelWorkflowRun,
+  deleteReleaseByTag,
+  deleteWorkflowRunLogs,
+  dispatchCompressWorkflow,
+  dispatchInspectWorkflow,
+  getRepoInfo,
+  getWorkflowRun,
+  listRecentRuns,
+} from '../_lib/github.ts';
+import {
+  bumpSessionVersion,
+  getAppSettings,
+  getComposerState,
+  getDashboardStats,
+  getSessionVersion,
+  hydrateJobRow,
+  saveSettingKey,
+  sendCompletionNotifications,
+} from '../_lib/db.ts';
+import { classifySourceUrl, filenameFromUrl, runPreflightForUrl } from '../_lib/preflight.ts';
+import { BASE_ENCODER_CONFIG, BUILTIN_PRESETS, DEFAULT_APP_SETTINGS, DEFAULT_COMPOSER_STATE } from '../../shared/presets.ts';
+import { parseTorrentBytes } from '../../shared/bencode.ts';
+import type {
+  AppSettings,
+  ComposerSavedState,
+  EncoderConfig,
+  JobFileRecord,
+  PresetDefinition,
+  SourceType,
+} from '../../shared/types.ts';
+
+function withCookie(resp: Response, cookieHeader: string | null): Response {
+  if (!cookieHeader) return resp;
+  const headers = new Headers(resp.headers);
+  headers.append('Set-Cookie', cookieHeader);
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers });
+}
+
+async function readJsonBody<T>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new Error('Invalid JSON request body');
+  }
+}
+
+async function listCustomPresets(env: Env): Promise<PresetDefinition[]> {
+  const { results } = await env.DB.prepare('SELECT * FROM presets ORDER BY updated_at DESC').all<Record<string, unknown>>();
+  return (results || []).map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    description: String(r.description || ''),
+    badge: String(r.badge || 'Custom'),
+    estLabel: 'Custom',
+    builtIn: false,
+    config: { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(r.config_json as string, {}) },
+  }));
+}
+
+async function reconcileActiveJobs(env: Env): Promise<void> {
+  const staleCutoff = new Date(Date.now() - 45_000).toISOString();
+  const { results } = await env.DB.prepare(
+    `SELECT id, status, gh_run_id, created_at, updated_at
+     FROM jobs
+     WHERE status NOT IN ('completed','failed','cancelled') AND updated_at < ?
+     ORDER BY created_at DESC LIMIT 8`,
+  )
+    .bind(staleCutoff)
+    .all<{ id: string; status: string; gh_run_id: number | null; created_at: string; updated_at: string }>();
+
+  if (!results?.length) return;
+  const checkedRuns = new Map<number, Awaited<ReturnType<typeof getWorkflowRun>>>();
+
+  for (const job of results) {
+    if (job.gh_run_id) {
+      let run = checkedRuns.get(job.gh_run_id);
+      if (run === undefined) {
+        run = await getWorkflowRun(env, job.gh_run_id);
+        checkedRuns.set(job.gh_run_id, run);
+      }
+      if (run && run.status === 'completed') {
+        const finalStatus = run.conclusion === 'cancelled' ? 'cancelled' : 'failed';
+        const durSec = Math.max(
+          1,
+          Math.round((new Date(run.updated_at).getTime() - new Date(run.created_at).getTime()) / 1000),
+        );
+        const msg =
+          run.conclusion === 'cancelled'
+            ? 'Workflow cancelled on GitHub Actions.'
+            : run.conclusion === 'timed_out'
+              ? 'Exceeded GitHub Actions 6-hour maximum job timeout.'
+              : `GitHub Actions job ended (${run.conclusion || 'unknown'}) without reporting completion.`;
+        await env.DB.prepare(
+          `UPDATE jobs SET status = ?, stage_label = ?, error_message = COALESCE(error_message, ?),
+           gh_duration_sec = COALESCE(gh_duration_sec, ?), updated_at = ?, completed_at = ?
+           WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`,
+        )
+          .bind(finalStatus, finalStatus === 'cancelled' ? 'Cancelled' : 'Failed', msg, durSec, nowIso(), nowIso(), job.id)
+          .run();
+        await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(job.id).run();
+      }
+    } else {
+      // Never got a first webhook heartbeat after 12 minutes -> likely failed before python ran
+      const ageMs = Date.now() - new Date(job.created_at).getTime();
+      if (ageMs > 12 * 60_000) {
+        await env.DB.prepare(
+          `UPDATE jobs SET status = 'failed', stage_label = 'Failed',
+           error_message = 'Runner did not start or check in within 12 minutes. Verify GitHub Actions quota/logs.',
+           updated_at = ?, completed_at = ?
+           WHERE id = ? AND status = 'queued'`,
+        )
+          .bind(nowIso(), nowIso(), job.id)
+          .run();
+        await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(job.id).run();
+      }
+    }
+  }
+}
+
+async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
+  const { request, env } = ctx;
+  const { valid, bodyBytes } = await verifyWebhookRequest(request, env.WEBHOOK_SECRET);
+  if (!valid) return errorJson('Invalid webhook signature', 401);
+
+  const td = new TextDecoder();
+
+  // GET /api/webhook/payload/:kind/:id
+  const mPayload = path.match(/^\/api\/webhook\/payload\/(job|inspect)\/([A-Za-z0-9_-]+)$/);
+  if (request.method === 'GET' && mPayload) {
+    const [, kind, id] = mPayload;
+    const row = await env.DB.prepare('SELECT payload_enc, fetch_count FROM job_payloads WHERE id = ? AND kind = ?')
+      .bind(id, kind)
+      .first<{ payload_enc: string; fetch_count: number }>();
+    if (!row) return errorJson('Payload not found or already consumed', 404);
+    if (row.fetch_count >= 5) return errorJson('Payload fetch limit exceeded', 410);
+    await env.DB.prepare('UPDATE job_payloads SET fetch_count = fetch_count + 1 WHERE id = ?').bind(id).run();
+    return json({ ok: true, payload: row.payload_enc });
+  }
+
+  // GET /api/webhook/torrent/:id
+  const mTor = path.match(/^\/api\/webhook\/torrent\/([A-Za-z0-9_-]+)$/);
+  if (request.method === 'GET' && mTor) {
+    const row = await env.DB.prepare('SELECT torrent_b64 FROM inspections WHERE id = ?')
+      .bind(mTor[1])
+      .first<{ torrent_b64: string | null }>();
+    if (!row?.torrent_b64) return errorJson('Torrent file not cached', 404);
+    const bytes = fromBase64(row.torrent_b64);
+    return new Response(bytes as BodyInit, {
+      status: 200,
+      headers: { 'Content-Type': 'application/x-bittorrent', 'Cache-Control': 'no-store' },
+    });
+  }
+
+  // POST /api/webhook/progress
+  if (request.method === 'POST' && path === '/api/webhook/progress') {
+    const d = JSON.parse(td.decode(bodyBytes) || '{}') as Record<string, unknown>;
+    const jobId = String(d.job_id || '');
+    if (!jobId) return errorJson('Missing job_id');
+
+    const sets: string[] = ['updated_at = ?'];
+    const vals: unknown[] = [nowIso()];
+    const add = (col: string, val: unknown) => {
+      if (val !== undefined) {
+        sets.push(`${col} = ?`);
+        vals.push(val);
+      }
+    };
+    add('status', d.status);
+    add('stage_label', d.stage_label);
+    add('progress_pct', typeof d.progress_pct === 'number' ? d.progress_pct : undefined);
+    add('speed_text', d.speed_text === null ? null : d.speed_text !== undefined ? String(d.speed_text) : undefined);
+    add('eta_sec', d.eta_sec === null ? null : typeof d.eta_sec === 'number' ? d.eta_sec : undefined);
+    add('current_file_index', typeof d.current_file_index === 'number' ? d.current_file_index : undefined);
+    add('total_files_count', typeof d.total_files_count === 'number' ? d.total_files_count : undefined);
+    add('gh_run_id', typeof d.gh_run_id === 'number' ? d.gh_run_id : undefined);
+    add('gh_run_url', typeof d.gh_run_url === 'string' ? d.gh_run_url : undefined);
+    add('runner_cores', typeof d.runner_cores === 'number' ? d.runner_cores : undefined);
+    add('disk_cleaned', typeof d.disk_cleaned === 'boolean' ? (d.disk_cleaned ? 1 : 0) : undefined);
+    add('input_size_bytes', typeof d.input_size_bytes === 'number' ? d.input_size_bytes : undefined);
+    add('duration_sec', typeof d.duration_sec === 'number' ? d.duration_sec : undefined);
+    if (d.input_info) add('input_info_json', JSON.stringify(d.input_info));
+    if (d.probe_est) add('probe_est_json', JSON.stringify(d.probe_est));
+
+    vals.push(jobId);
+    await env.DB.prepare(
+      `UPDATE jobs SET ${sets.join(', ')} WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`,
+    )
+      .bind(...vals)
+      .run();
+    return json({ ok: true });
+  }
+
+  // POST /api/webhook/job
+  if (request.method === 'POST' && path === '/api/webhook/job') {
+    const d = JSON.parse(td.decode(bodyBytes) || '{}') as Record<string, unknown>;
+    const jobId = String(d.job_id || '');
+    if (!jobId) return errorJson('Missing job_id');
+
+    const status = d.status === 'completed' ? 'completed' : 'failed';
+    const ts = nowIso();
+    const files = Array.isArray(d.files) ? (d.files as Array<Record<string, unknown>>) : [];
+
+    await env.DB.prepare(
+      `UPDATE jobs SET
+        status = ?,
+        stage_label = ?,
+        progress_pct = ?,
+        speed_text = NULL,
+        eta_sec = NULL,
+        disk_cleaned = COALESCE(?, disk_cleaned),
+        runner_cores = COALESCE(?, runner_cores),
+        input_size_bytes = COALESCE(?, input_size_bytes),
+        output_size_bytes = COALESCE(?, output_size_bytes),
+        duration_sec = COALESCE(?, duration_sec),
+        input_info_json = COALESCE(?, input_info_json),
+        output_info_json = COALESCE(?, output_info_json),
+        probe_est_json = COALESCE(?, probe_est_json),
+        destination = COALESCE(?, destination),
+        release_tag = COALESCE(?, release_tag),
+        album_id = COALESCE(?, album_id),
+        album_name = COALESCE(?, album_name),
+        album_url = COALESCE(?, album_url),
+        gh_run_id = COALESCE(?, gh_run_id),
+        gh_run_url = COALESCE(?, gh_run_url),
+        gh_duration_sec = COALESCE(?, gh_duration_sec),
+        warnings_json = ?,
+        error_message = ?,
+        updated_at = ?,
+        completed_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        status,
+        String(d.stage_label || (status === 'completed' ? 'Completed' : 'Failed')),
+        status === 'completed' ? 100 : Number(d.progress_pct || 0),
+        typeof d.disk_cleaned === 'boolean' ? (d.disk_cleaned ? 1 : 0) : null,
+        typeof d.runner_cores === 'number' ? d.runner_cores : null,
+        typeof d.input_size_bytes === 'number' ? d.input_size_bytes : null,
+        typeof d.output_size_bytes === 'number' ? d.output_size_bytes : null,
+        typeof d.duration_sec === 'number' ? d.duration_sec : null,
+        d.input_info ? JSON.stringify(d.input_info) : null,
+        d.output_info ? JSON.stringify(d.output_info) : null,
+        d.probe_est ? JSON.stringify(d.probe_est) : null,
+        typeof d.destination === 'string' ? d.destination : null,
+        typeof d.release_tag === 'string' ? d.release_tag : null,
+        d.album_id ? String(d.album_id) : null,
+        d.album_name ? String(d.album_name) : null,
+        d.album_url ? String(d.album_url) : null,
+        typeof d.gh_run_id === 'number' ? d.gh_run_id : null,
+        typeof d.gh_run_url === 'string' ? d.gh_run_url : null,
+        typeof d.gh_duration_sec === 'number' ? d.gh_duration_sec : null,
+        JSON.stringify(Array.isArray(d.warnings) ? d.warnings : []),
+        d.error_message ? String(d.error_message).slice(0, 1000) : null,
+        ts,
+        ts,
+        jobId,
+      )
+      .run();
+
+    if (files.length > 0) {
+      await env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(jobId).run();
+      const stmts = files.map((f, i) =>
+        env.DB.prepare(
+          `INSERT INTO job_files (id, job_id, file_name, original_name, input_size_bytes, output_size_bytes,
+           duration_sec, url, album_url, destination, part_index, part_total, skipped_reencode, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          randomId('jf'),
+          jobId,
+          String(f.file_name || `file_${i + 1}`),
+          f.original_name ? String(f.original_name) : null,
+          typeof f.input_size_bytes === 'number' ? f.input_size_bytes : null,
+          typeof f.output_size_bytes === 'number' ? f.output_size_bytes : null,
+          typeof f.duration_sec === 'number' ? f.duration_sec : null,
+          String(f.url || ''),
+          f.album_url ? String(f.album_url) : null,
+          f.destination === 'github_release' ? 'github_release' : 'bunkr',
+          Number(f.part_index || 1),
+          Number(f.part_total || 1),
+          Number(f.skipped_reencode || 0),
+          ts,
+        ),
+      );
+      await env.DB.batch(stmts);
+    }
+
+    // Always wipe transient encrypted payload (cookies/headers) once finished
+    await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId).run();
+
+    const jobRow = await env.DB.prepare('SELECT title, album_url, gh_run_id FROM jobs WHERE id = ?')
+      .bind(jobId)
+      .first<{ title: string; album_url: string | null; gh_run_id: number | null }>();
+    const settings = await getAppSettings(env);
+
+    ctx.waitUntil(
+      (async () => {
+        await sendCompletionNotifications(settings, {
+          jobId,
+          title: jobRow?.title || jobId,
+          status,
+          inputBytes: typeof d.input_size_bytes === 'number' ? d.input_size_bytes : null,
+          outputBytes: typeof d.output_size_bytes === 'number' ? d.output_size_bytes : null,
+          firstUrl: files[0]?.url ? String(files[0].url) : null,
+          albumUrl: (d.album_url as string | null) || jobRow?.album_url || null,
+          error: d.error_message ? String(d.error_message) : null,
+          fileCount: files.length,
+        });
+
+        if (settings.autoPurgeLogs && jobRow?.gh_run_id) {
+          // Wait briefly for GitHub run teardown; only delete if entire matrix run completed
+          await new Promise((r) => setTimeout(r, 8000));
+          const run = await getWorkflowRun(env, jobRow.gh_run_id);
+          if (run?.status === 'completed') {
+            const ok = await deleteWorkflowRunLogs(env, jobRow.gh_run_id);
+            if (ok) {
+              await env.DB.prepare('UPDATE jobs SET log_purged = 1 WHERE gh_run_id = ?').bind(jobRow.gh_run_id).run();
+            }
+          }
+        }
+      })(),
+    );
+
+    return json({ ok: true });
+  }
+
+  // POST /api/webhook/inspect
+  if (request.method === 'POST' && path === '/api/webhook/inspect') {
+    const d = JSON.parse(td.decode(bodyBytes) || '{}') as Record<string, unknown>;
+    const inspId = String(d.inspection_id || '');
+    if (!inspId) return errorJson('Missing inspection_id');
+    const status = d.status === 'ready' ? 'ready' : 'failed';
+    await env.DB.prepare(
+      `UPDATE inspections SET
+        status = ?,
+        source_type = COALESCE(?, source_type),
+        title = COALESCE(?, title),
+        gh_run_id = COALESCE(?, gh_run_id),
+        files_json = COALESCE(?, files_json),
+        torrent_b64 = COALESCE(?, torrent_b64),
+        total_size_bytes = COALESCE(?, total_size_bytes),
+        error_message = ?,
+        updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        status,
+        typeof d.source_type === 'string' ? d.source_type : null,
+        typeof d.title === 'string' ? d.title : null,
+        typeof d.gh_run_id === 'number' ? d.gh_run_id : null,
+        Array.isArray(d.files) ? JSON.stringify(d.files) : null,
+        typeof d.torrent_b64 === 'string' ? d.torrent_b64 : null,
+        typeof d.total_size_bytes === 'number' ? d.total_size_bytes : null,
+        d.error_message ? String(d.error_message).slice(0, 800) : null,
+        nowIso(),
+        inspId,
+      )
+      .run();
+    await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(inspId).run();
+    return json({ ok: true });
+  }
+
+  return errorJson('Unknown webhook route', 404);
+}
+
+export const onRequest: PagesFunction<Env> = async (ctx) => {
+  const { request, env } = ctx;
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+
+  try {
+    // 1. Runner webhooks (HMAC-authenticated, separate from browser cookie)
+    if (path.startsWith('/api/webhook/')) {
+      return await handleWebhook(ctx, path);
+    }
+
+    // 2. Auth endpoints
+    if (path === '/api/auth/status' && request.method === 'GET') {
+      const sv = await getSessionVersion(env);
+      const token = getCookie(request, SESSION_COOKIE_NAME);
+      const check = await verifySessionToken(token, sv, env.SESSION_SECRET);
+      let refreshCookie: string | null = null;
+      if (check.valid && check.needsRefresh) {
+        const fresh = await createSessionToken(sv, env.SESSION_SECRET);
+        refreshCookie = buildSessionCookieHeader(fresh, request.url);
+      }
+      return withCookie(
+        json({ authenticated: check.valid, appName: env.APP_NAME || 'Squash' }),
+        refreshCookie,
+      );
+    }
+
+    if (path === '/api/auth/login' && request.method === 'POST') {
+      let password = '';
+      const ct = (request.headers.get('Content-Type') || '').toLowerCase();
+      if (ct.includes('application/x-www-form-urlencoded') || ct.includes('multipart/form-data')) {
+        const fd = await request.formData();
+        password = String(fd.get('password') || '');
+      } else {
+        const body = await readJsonBody<{ password?: string }>(request);
+        password = String(body.password || '');
+      }
+
+      const ok = password.length > 0 && (await verifyPassword(password, env.APP_PASSWORD_HASH));
+      if (!ok) {
+        await new Promise((r) => setTimeout(r, 450));
+        return errorJson('Incorrect password', 401);
+      }
+
+      const sv = await getSessionVersion(env);
+      const token = await createSessionToken(sv, env.SESSION_SECRET);
+      const cookie = buildSessionCookieHeader(token, request.url);
+
+      // If submitted by native browser form navigation, redirect to / so Chrome Password Manager saves credentials cleanly
+      const accept = request.headers.get('Accept') || '';
+      if (ct.includes('application/x-www-form-urlencoded') && accept.includes('text/html')) {
+        return new Response(null, {
+          status: 303,
+          headers: { Location: '/', 'Set-Cookie': cookie },
+        });
+      }
+      return withCookie(json({ ok: true, authenticated: true }), cookie);
+    }
+
+    if (path === '/api/auth/logout' && request.method === 'POST') {
+      return withCookie(json({ ok: true }), buildClearCookieHeader(request.url));
+    }
+
+    // 3. Auth gate + 400-day sliding cookie renewal for every remaining /api/* route
+    const sessionVersion = await getSessionVersion(env);
+    const cookieToken = getCookie(request, SESSION_COOKIE_NAME);
+    const verified = await verifySessionToken(cookieToken, sessionVersion, env.SESSION_SECRET);
+    if (!verified.valid) {
+      return errorJson('Authentication required', 401);
+    }
+    let slidingCookie: string | null = null;
+    if (verified.needsRefresh) {
+      const fresh = await createSessionToken(sessionVersion, env.SESSION_SECRET);
+      slidingCookie = buildSessionCookieHeader(fresh, request.url);
+    }
+
+    if (path === '/api/auth/logout-all' && request.method === 'POST') {
+      const body = await request.json().catch(() => ({})) as { includeCurrent?: boolean };
+      const newVersion = await bumpSessionVersion(env);
+      if (body.includeCurrent) {
+        return withCookie(json({ ok: true, loggedOut: true }), buildClearCookieHeader(request.url));
+      }
+      const fresh = await createSessionToken(newVersion, env.SESSION_SECRET);
+      return withCookie(json({ ok: true, loggedOut: false }), buildSessionCookieHeader(fresh, request.url));
+    }
+
+    // 4. Bootstrap (fast parallel load of all cloud-synced GUI state)
+    if (path === '/api/bootstrap' && request.method === 'GET') {
+      const [appSettings, composerState, customPresets, albums, bunkrHealth, repoInfo] = await Promise.all([
+        getAppSettings(env),
+        getComposerState(env),
+        listCustomPresets(env),
+        bunkrListAlbums(env).catch(() => []),
+        bunkrCheck(env),
+        getRepoInfo(env),
+      ]);
+      const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
+      return withCookie(
+        json({
+          ok: true,
+          appName: env.APP_NAME || 'Squash',
+          appSettings,
+          composerState,
+          customPresets,
+          albums,
+          stats,
+          bunkrHealth,
+          repoInfo,
+        }),
+        slidingCookie,
+      );
+    }
+
+    // 5. Cloud-synced GUI Settings & Composer State
+    if (path === '/api/settings' && request.method === 'GET') {
+      return withCookie(json({ ok: true, settings: await getAppSettings(env) }), slidingCookie);
+    }
+    if (path === '/api/settings' && request.method === 'PUT') {
+      const incoming = await readJsonBody<Partial<AppSettings>>(request);
+      const current = await getAppSettings(env);
+      const merged: AppSettings = {
+        ...DEFAULT_APP_SETTINGS,
+        ...current,
+        ...incoming,
+        monthlyMinuteBudget: Math.max(100, Math.min(100000, Number(incoming.monthlyMinuteBudget ?? current.monthlyMinuteBudget) || 2000)),
+        bunkrChunkMb: Math.max(10, Math.min(90, Number(incoming.bunkrChunkMb ?? current.bunkrChunkMb) || 50)),
+      };
+      await saveSettingKey(env, 'app_settings', merged);
+      return withCookie(json({ ok: true, settings: merged }), slidingCookie);
+    }
+
+    if (path === '/api/composer-state' && request.method === 'GET') {
+      return withCookie(json({ ok: true, state: await getComposerState(env) }), slidingCookie);
+    }
+    if (path === '/api/composer-state' && request.method === 'PUT') {
+      const incoming = await readJsonBody<Partial<ComposerSavedState>>(request);
+      const current = await getComposerState(env);
+      const merged: ComposerSavedState = {
+        ...DEFAULT_COMPOSER_STATE,
+        ...current,
+        ...incoming,
+        maxParallel: Math.max(1, Math.min(10, Number(incoming.maxParallel ?? current.maxParallel) || 3)),
+        config: {
+          ...BASE_ENCODER_CONFIG,
+          ...current.config,
+          ...(incoming.config || {}),
+        },
+      };
+      await saveSettingKey(env, 'composer_state', merged);
+      return withCookie(json({ ok: true, state: merged }), slidingCookie);
+    }
+
+    // 6. Custom Presets CRUD (synced in D1)
+    if (path === '/api/presets' && request.method === 'GET') {
+      return withCookie(json({ ok: true, presets: await listCustomPresets(env) }), slidingCookie);
+    }
+    if (path === '/api/presets' && request.method === 'POST') {
+      const body = await readJsonBody<{ name?: string; description?: string; badge?: string; config?: Partial<EncoderConfig> }>(request);
+      const name = String(body.name || '').trim().slice(0, 60);
+      if (!name) return errorJson('Preset name is required');
+      const id = randomId('preset');
+      const ts = nowIso();
+      const cfg: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
+      await env.DB.prepare(
+        'INSERT INTO presets (id, name, description, badge, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+        .bind(id, name, String(body.description || '').slice(0, 200), String(body.badge || 'Custom').slice(0, 24), JSON.stringify(cfg), ts, ts)
+        .run();
+      return withCookie(
+        json({ ok: true, preset: { id, name, description: body.description || '', badge: body.badge || 'Custom', estLabel: 'Custom', builtIn: false, config: cfg } }),
+        slidingCookie,
+      );
+    }
+    const mPreset = path.match(/^\/api\/presets\/([A-Za-z0-9_-]+)$/);
+    if (mPreset && request.method === 'PUT') {
+      const body = await readJsonBody<{ name?: string; description?: string; badge?: string; config?: Partial<EncoderConfig> }>(request);
+      const cfg: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
+      await env.DB.prepare(
+        'UPDATE presets SET name = COALESCE(?, name), description = COALESCE(?, description), badge = COALESCE(?, badge), config_json = ?, updated_at = ? WHERE id = ?',
+      )
+        .bind(body.name?.trim().slice(0, 60) || null, body.description?.slice(0, 200) ?? null, body.badge?.slice(0, 24) ?? null, JSON.stringify(cfg), nowIso(), mPreset[1])
+        .run();
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (mPreset && request.method === 'DELETE') {
+      await env.DB.prepare('DELETE FROM presets WHERE id = ?').bind(mPreset[1]).run();
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
+    // 7. Instant Free Cloudflare Worker Pre-Flight
+    if (path === '/api/preflight' && request.method === 'POST') {
+      const body = await readJsonBody<{
+        urls?: string[];
+        referer?: string;
+        userAgent?: string;
+        cookie?: string;
+        sourceOverride?: SourceType;
+      }>(request);
+      const urls = (body.urls || []).map((u) => String(u).trim()).filter(Boolean).slice(0, 25);
+      if (!urls.length) return errorJson('Provide at least one URL');
+
+      const [bunkrHealth, items] = await Promise.all([
+        bunkrCheck(env),
+        Promise.all(
+          urls.map((u) =>
+            runPreflightForUrl(env, u, {
+              referer: body.referer,
+              userAgent: body.userAgent,
+              cookie: body.cookie,
+              sourceOverride: body.sourceOverride,
+            }),
+          ),
+        ),
+      ]);
+      return withCookie(json({ ok: true, bunkrHealth, items }), slidingCookie);
+    }
+
+    // 8. Instant Local .torrent Upload & Parse (0 GitHub Actions minutes!)
+    if (path === '/api/inspect/torrent-upload' && request.method === 'POST') {
+      const ct = (request.headers.get('Content-Type') || '').toLowerCase();
+      let bytes: Uint8Array;
+      let fileName = 'uploaded.torrent';
+      if (ct.includes('multipart/form-data')) {
+        const fd = await request.formData();
+        const f = fd.get('file') as unknown;
+        if (!f || typeof f !== 'object' || !('arrayBuffer' in f)) return errorJson('Missing .torrent file');
+        const fileObj = f as File;
+        fileName = fileObj.name || fileName;
+        bytes = new Uint8Array(await fileObj.arrayBuffer());
+      } else {
+        const body = await readJsonBody<{ name?: string; dataB64?: string }>(request);
+        if (!body.dataB64) return errorJson('Missing torrent base64 data');
+        fileName = body.name || fileName;
+        bytes = fromBase64(body.dataB64);
+      }
+      if (bytes.byteLength > 2_000_000) return errorJson('.torrent file must be under 2 MB');
+      const parsed = parseTorrentBytes(bytes);
+      const id = randomId('insp');
+      const ts = nowIso();
+      await env.DB.prepare(
+        `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
+         VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`,
+      )
+        .bind(id, `torrent://${fileName}`, parsed.name, JSON.stringify(parsed.files), toBase64(bytes), parsed.totalSizeBytes, ts, ts)
+        .run();
+      return withCookie(
+        json({
+          ok: true,
+          inspection: {
+            id,
+            source_url: `torrent://${fileName}`,
+            source_type: 'torrent',
+            title: parsed.name,
+            status: 'ready',
+            total_size_bytes: parsed.totalSizeBytes,
+            files: parsed.files,
+          },
+        }),
+        slidingCookie,
+      );
+    }
+
+    // 9. Remote Metadata Inspection (magnet DHT / yt-dlp playlist — 0 idle minutes!)
+    if (path === '/api/inspect/remote' && request.method === 'POST') {
+      const body = await readJsonBody<{
+        url?: string;
+        sourceType?: SourceType;
+        referer?: string;
+        userAgent?: string;
+        cookies?: string;
+      }>(request);
+      const targetUrl = String(body.url || '').trim();
+      if (!targetUrl) return errorJson('URL is required');
+      const stype = classifySourceUrl(targetUrl, body.sourceType || 'auto');
+      const id = randomId('insp');
+      const ts = nowIso();
+      await env.DB.prepare(
+        `INSERT INTO inspections (id, source_url, source_type, title, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
+      )
+        .bind(id, targetUrl, stype, filenameFromUrl(targetUrl), ts, ts)
+        .run();
+
+      const enc = await encryptPayloadAesGcm(
+        {
+          source_url: targetUrl,
+          source_type: stype,
+          config: { referer: body.referer || '', userAgent: body.userAgent || '', sourceOverride: body.sourceType || 'auto' },
+          cookies: body.cookies || null,
+        },
+        env.PAYLOAD_SECRET,
+      );
+      await env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
+        .bind(id, 'inspect', enc, ts)
+        .run();
+
+      try {
+        await dispatchInspectWorkflow(env, id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to dispatch inspect workflow';
+        await env.DB.prepare("UPDATE inspections SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?")
+          .bind(msg, nowIso(), id)
+          .run();
+        await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(id).run();
+        return errorJson(msg, 502);
+      }
+      return withCookie(json({ ok: true, id, status: 'queued' }), slidingCookie);
+    }
+
+    const mInsp = path.match(/^\/api\/inspect\/([A-Za-z0-9_-]+)$/);
+    if (mInsp && request.method === 'GET') {
+      const row = await env.DB.prepare(
+        'SELECT id, source_url, source_type, title, status, gh_run_id, files_json, total_size_bytes, error_message, created_at, updated_at FROM inspections WHERE id = ?',
+      )
+        .bind(mInsp[1])
+        .first<Record<string, unknown>>();
+      if (!row) return errorJson('Inspection not found', 404);
+      if (row.status === 'queued' || row.status === 'running') {
+        const ageMs = Date.now() - new Date(String(row.created_at)).getTime();
+        if (ageMs > 11 * 60_000) {
+          await env.DB.prepare("UPDATE inspections SET status = 'failed', error_message = 'Inspection timed out after 11 minutes.', updated_at = ? WHERE id = ?")
+            .bind(nowIso(), mInsp[1])
+            .run();
+          row.status = 'failed';
+          row.error_message = 'Inspection timed out after 11 minutes.';
+        }
+      }
+      return withCookie(
+        json({
+          ok: true,
+          inspection: {
+            id: row.id,
+            source_url: row.source_url,
+            source_type: row.source_type,
+            title: row.title,
+            status: row.status,
+            total_size_bytes: row.total_size_bytes,
+            error_message: row.error_message,
+            files: safeJsonParse(row.files_json as string, []),
+            created_at: row.created_at,
+          },
+        }),
+        slidingCookie,
+      );
+    }
+
+    // 10. Jobs (List + Reconcile, Create Single/Batch, Cancel, Retry, Delete, Release cleanup)
+    if (path === '/api/jobs' && request.method === 'GET') {
+      if (url.searchParams.get('reconcile') !== '0') {
+        await reconcileActiveJobs(env).catch(() => {});
+      }
+      const statusFilter = (url.searchParams.get('status') || 'all').toLowerCase();
+      const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 80)));
+
+      const where: string[] = [];
+      const binds: unknown[] = [];
+      if (statusFilter === 'active') {
+        where.push("status NOT IN ('completed','failed','cancelled')");
+      } else if (statusFilter === 'completed' || statusFilter === 'failed' || statusFilter === 'cancelled') {
+        where.push('status = ?');
+        binds.push(statusFilter);
+      }
+      if (q) {
+        where.push('(LOWER(title) LIKE ? OR LOWER(source_url) LIKE ? OR LOWER(COALESCE(album_name, \'\')) LIKE ?)');
+        binds.push(`%${q}%`, `%${q}%`, `%${q}%`);
+      }
+      const sql = `SELECT * FROM jobs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT ?`;
+      binds.push(limit);
+
+      const { results: jobRows } = await env.DB.prepare(sql).bind(...binds).all<Record<string, unknown>>();
+      const ids = (jobRows || []).map((r) => String(r.id));
+      const filesByJob = new Map<string, JobFileRecord[]>();
+      if (ids.length > 0) {
+        // Chunk IN() queries safely (D1 bind limit)
+        for (let i = 0; i < ids.length; i += 40) {
+          const slice = ids.slice(i, i + 40);
+          const placeholders = slice.map(() => '?').join(',');
+          const { results: fRows } = await env.DB.prepare(
+            `SELECT * FROM job_files WHERE job_id IN (${placeholders}) ORDER BY part_index ASC, created_at ASC`,
+          )
+            .bind(...slice)
+            .all<JobFileRecord>();
+          for (const fr of fRows || []) {
+            const list = filesByJob.get(fr.job_id) || [];
+            list.push(fr);
+            filesByJob.set(fr.job_id, list);
+          }
+        }
+      }
+      const jobs = (jobRows || []).map((r) => hydrateJobRow(r, filesByJob.get(String(r.id)) || []));
+      const appSettings = await getAppSettings(env);
+      const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
+      return withCookie(json({ ok: true, jobs, stats }), slidingCookie);
+    }
+
+    if (path === '/api/jobs' && request.method === 'POST') {
+      const body = await readJsonBody<{
+        items?: Array<{
+          url: string;
+          title?: string;
+          sourceType?: SourceType;
+          selectedFiles?: string;
+          inspectionId?: string;
+          knownSizeBytes?: number | null;
+        }>;
+        presetId?: string;
+        presetName?: string;
+        config?: Partial<EncoderConfig>;
+        cookies?: string;
+        albumMode?: 'none' | 'existing' | 'create_new' | 'auto_per_batch';
+        albumId?: string;
+        albumName?: string;
+        albumUrl?: string;
+        newAlbumName?: string;
+        newAlbumPublic?: boolean;
+        maxParallel?: number;
+      }>(request);
+
+      const items = (body.items || []).filter((it) => it && String(it.url || '').trim()).slice(0, 25);
+      if (!items.length) return errorJson('Provide at least one source URL or torrent');
+
+      const appSettings = await getAppSettings(env);
+      const config: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
+      const customPresets = await listCustomPresets(env);
+      const presetId = body.presetId || 'custom';
+      const presetObj = BUILTIN_PRESETS.find((p) => p.id === presetId) || customPresets.find((p) => p.id === presetId);
+      const presetName = body.presetName || presetObj?.name || 'Custom';
+
+      // Handle Bunkr album resolution ONCE for the entire batch
+      let albumId: string | null = null;
+      let albumName: string | null = null;
+      let albumUrl: string | null = null;
+      const mode = body.albumMode || 'none';
+      if (mode === 'existing' && body.albumId) {
+        albumId = String(body.albumId);
+        albumName = body.albumName || null;
+        albumUrl = body.albumUrl || null;
+      } else if (mode === 'create_new' || mode === 'auto_per_batch') {
+        const autoTitle =
+          mode === 'create_new' && body.newAlbumName?.trim()
+            ? body.newAlbumName.trim()
+            : `Batch · ${items[0].title || filenameFromUrl(items[0].url)}`.slice(0, 80);
+        try {
+          const created = await bunkrCreateAlbum(env, autoTitle, 'Created by Squash Video Compressor', Boolean(body.newAlbumPublic));
+          albumId = String(created.id);
+          albumName = created.name;
+          albumUrl = created.url;
+        } catch (err) {
+          if (!config.fallbackToRelease) {
+            return errorJson(`Could not create Bunkr album: ${err instanceof Error ? err.message : 'error'}`, 502);
+          }
+        }
+      }
+
+      const batchId = items.length > 1 ? randomId('batch') : null;
+      const maxParallel = Math.max(1, Math.min(10, Number(body.maxParallel || 3)));
+      const ts = nowIso();
+      const createdJobIds: string[] = [];
+
+      for (const item of items) {
+        const srcUrl = String(item.url).trim();
+        const stype = item.sourceType && item.sourceType !== 'auto'
+          ? item.sourceType
+          : classifySourceUrl(srcUrl, config.sourceOverride || 'auto');
+        const title = (item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
+        const jobId = randomId('j');
+        const urlHash = await sha256Hex(srcUrl);
+
+        await env.DB.prepare(
+          `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
+           progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
+           selected_files, inspection_id, input_size_bytes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+          .bind(
+            jobId,
+            batchId,
+            title,
+            srcUrl,
+            urlHash,
+            stype,
+            presetId,
+            presetName,
+            JSON.stringify(config),
+            albumId,
+            albumName,
+            albumUrl,
+            item.selectedFiles || null,
+            item.inspectionId || null,
+            item.knownSizeBytes ?? null,
+            ts,
+            ts,
+          )
+          .run();
+
+        const enc = await encryptPayloadAesGcm(
+          {
+            job_id: jobId,
+            title,
+            source_url: srcUrl,
+            source_type: stype,
+            config,
+            cookies: body.cookies?.trim() || null,
+            selected_files: item.selectedFiles || null,
+            inspection_id: item.inspectionId || null,
+            known_size_bytes: item.knownSizeBytes ?? null,
+            album_id: albumId,
+            album_name: albumName,
+            album_url: albumUrl,
+            bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+          },
+          env.PAYLOAD_SECRET,
+        );
+
+        await env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
+          .bind(jobId, 'job', enc, ts)
+          .run();
+
+        createdJobIds.push(jobId);
+      }
+
+      try {
+        await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
+        for (const jid of createdJobIds) {
+          await env.DB.prepare(
+            "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+          )
+            .bind(msg, nowIso(), nowIso(), jid)
+            .run();
+          await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
+        }
+        return errorJson(msg, 502);
+      }
+
+      return withCookie(
+        json({
+          ok: true,
+          batchId,
+          jobIds: createdJobIds,
+          album: albumId ? { id: albumId, name: albumName, url: albumUrl } : null,
+        }),
+        slidingCookie,
+      );
+    }
+
+    const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
+    if (mCancel && request.method === 'POST') {
+      const row = await env.DB.prepare('SELECT id, gh_run_id, status FROM jobs WHERE id = ?')
+        .bind(mCancel[1])
+        .first<{ id: string; gh_run_id: number | null; status: string }>();
+      if (!row) return errorJson('Job not found', 404);
+      let ghCancelled = false;
+      if (row.gh_run_id) {
+        ghCancelled = await cancelWorkflowRun(env, row.gh_run_id).catch(() => false);
+      }
+      await env.DB.prepare(
+        "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?",
+      )
+        .bind(nowIso(), nowIso(), row.id)
+        .run();
+      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(row.id).run();
+      return withCookie(json({ ok: true, ghCancelled }), slidingCookie);
+    }
+
+    const mRetry = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry$/);
+    if (mRetry && request.method === 'POST') {
+      const orig = await env.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(mRetry[1]).first<Record<string, unknown>>();
+      if (!orig) return errorJson('Job not found', 404);
+      const body = (await request.json().catch(() => ({}))) as {
+        config?: Partial<EncoderConfig>;
+        cookies?: string;
+        presetId?: string;
+        presetName?: string;
+      };
+      const origCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(orig.config_json as string, {}) };
+      const nextCfg: EncoderConfig = { ...origCfg, ...(body.config || {}) };
+      const appSettings = await getAppSettings(env);
+      const newId = randomId('j');
+      const ts = nowIso();
+
+      await env.DB.prepare(
+        `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
+         progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
+         selected_files, inspection_id, input_size_bytes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          newId,
+          String(orig.title),
+          String(orig.source_url),
+          String(orig.source_url_hash),
+          String(orig.source_type),
+          body.presetId || String(orig.preset_id),
+          body.presetName || String(orig.preset_name),
+          JSON.stringify(nextCfg),
+          orig.album_id ?? null,
+          orig.album_name ?? null,
+          orig.album_url ?? null,
+          orig.selected_files ?? null,
+          orig.inspection_id ?? null,
+          orig.input_size_bytes ?? null,
+          ts,
+          ts,
+        )
+        .run();
+
+      const enc = await encryptPayloadAesGcm(
+        {
+          job_id: newId,
+          title: String(orig.title),
+          source_url: String(orig.source_url),
+          source_type: String(orig.source_type),
+          config: nextCfg,
+          cookies: body.cookies?.trim() || null,
+          selected_files: orig.selected_files ?? null,
+          inspection_id: orig.inspection_id ?? null,
+          known_size_bytes: orig.input_size_bytes ?? null,
+          album_id: orig.album_id ?? null,
+          album_name: orig.album_name ?? null,
+          album_url: orig.album_url ?? null,
+          bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+        },
+        env.PAYLOAD_SECRET,
+      );
+      await env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
+        .bind(newId, 'job', enc, ts)
+        .run();
+
+      await dispatchCompressWorkflow(env, [newId], 1);
+      return withCookie(json({ ok: true, jobId: newId }), slidingCookie);
+    }
+
+    const mDelRel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/release$/);
+    if (mDelRel && request.method === 'DELETE') {
+      const row = await env.DB.prepare('SELECT release_tag FROM jobs WHERE id = ?')
+        .bind(mDelRel[1])
+        .first<{ release_tag: string | null }>();
+      if (row?.release_tag) {
+        await deleteReleaseByTag(env, row.release_tag);
+        await env.DB.prepare('UPDATE jobs SET release_tag = NULL, updated_at = ? WHERE id = ?')
+          .bind(nowIso(), mDelRel[1])
+          .run();
+      }
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
+    const mJob = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)$/);
+    if (mJob && request.method === 'DELETE') {
+      if (url.searchParams.get('deleteRelease') === '1') {
+        const row = await env.DB.prepare('SELECT release_tag FROM jobs WHERE id = ?')
+          .bind(mJob[1])
+          .first<{ release_tag: string | null }>();
+        if (row?.release_tag) {
+          await deleteReleaseByTag(env, row.release_tag).catch(() => {});
+        }
+      }
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(mJob[1]),
+        env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(mJob[1]),
+        env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(mJob[1]),
+      ]);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
+    // 11. Bunkr Proxy Endpoints
+    if (path === '/api/bunkr/health' && request.method === 'GET') {
+      return withCookie(json({ ok: true, health: await bunkrCheck(env) }), slidingCookie);
+    }
+    if (path === '/api/bunkr/albums' && request.method === 'GET') {
+      return withCookie(json({ ok: true, albums: await bunkrListAlbums(env) }), slidingCookie);
+    }
+    if (path === '/api/bunkr/albums' && request.method === 'POST') {
+      const body = await readJsonBody<{ name?: string; description?: string; public?: boolean }>(request);
+      if (!body.name?.trim()) return errorJson('Album name is required');
+      const album = await bunkrCreateAlbum(env, body.name, body.description || '', Boolean(body.public));
+      return withCookie(json({ ok: true, album }), slidingCookie);
+    }
+    if (path === '/api/bunkr/uploads' && request.method === 'GET') {
+      const page = Math.max(0, Number(url.searchParams.get('page') || 0) || 0);
+      const data = await bunkrListUploads(env, page);
+      return withCookie(json({ ok: true, ...data }), slidingCookie);
+    }
+    if (path === '/api/bunkr/uploads/delete' && request.method === 'POST') {
+      const body = await readJsonBody<{ id?: number }>(request);
+      if (!body.id || !Number.isInteger(body.id)) return errorJson('Valid file ID is required');
+      await bunkrDeleteFile(env, body.id);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
+    // 12. System Health
+    if (path === '/api/health/system' && request.method === 'GET') {
+      const [bunkrHealth, repoInfo, recentRuns, appSettings] = await Promise.all([
+        bunkrCheck(env),
+        getRepoInfo(env),
+        listRecentRuns(env, 8),
+        getAppSettings(env),
+      ]);
+      const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
+      return withCookie(json({ ok: true, bunkrHealth, repoInfo, recentRuns, stats }), slidingCookie);
+    }
+
+    return errorJson('API endpoint not found', 404);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Internal server error';
+    return errorJson(msg, 500);
+  }
+};
