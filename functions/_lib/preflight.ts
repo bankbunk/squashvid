@@ -16,9 +16,8 @@ const YTDLP_HOSTS = [
   'twitter.com', 'x.com', 'reddit.com', 'v.redd.it', 'tiktok.com',
   'instagram.com', 'facebook.com', 'fb.watch', 'bilibili.com',
   'nicovideo.jp', 'soundcloud.com', 'bandcamp.com', 'rumble.com',
-  'odysee.com', 'kick.com', 'streamable.com', 'pornhub.com', 'xvideos.com',
-  'xhamster.com', 'spankbang.com', 'eporner.com', 'patreon.com', 'loom.com',
-  'vk.com', 'ok.ru', 'iwara.tv', 'missav.', 'hanime.', 'kemono.',
+  'odysee.com', 'kick.com', 'streamable.com', 'patreon.com', 'loom.com',
+  'vk.com', 'ok.ru',
 ];
 
 function getExt(pathStr: string): string {
