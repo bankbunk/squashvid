@@ -44,6 +44,7 @@ function isActiveStatus(s: JobStatus): boolean {
 interface JobsViewProps {
   jobs: JobRecord[];
   stats: DashboardStats;
+  isPrivateRepo: boolean;
   loading: boolean;
   statusFilter: string;
   onStatusFilterChange: (s: string) => void;
@@ -57,6 +58,7 @@ interface JobsViewProps {
 export function JobsView({
   jobs,
   stats,
+  isPrivateRepo,
   loading,
   statusFilter,
   onStatusFilterChange,
@@ -177,18 +179,28 @@ export function JobsView({
 
         <div className="kpi-card">
           <div className="kpi-label">
-            <span>Private Quota (Month)</span>
+            <span>{isPrivateRepo ? 'Private Quota (Month)' : 'Runner Usage (Month)'}</span>
             <Clock size={13} style={{ color: 'var(--text-3)' }} />
           </div>
           <div className="kpi-val">
-            {stats.monthMinutesUsed}
-            <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--text-3)' }}>
-              {' '}/ {stats.monthMinuteBudget}m
-            </span>
+            {stats.monthMinutesUsed}m
+            {isPrivateRepo ? (
+              <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--text-3)' }}>
+                {' '}/ {stats.monthMinuteBudget}m
+              </span>
+            ) : (
+              <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--accent-bright)', marginLeft: 6 }}>
+                unlimited
+              </span>
+            )}
           </div>
-          <div className="bar-track" style={{ marginTop: 2 }}>
-            <div className={`bar-fill ${quotaClass}`} style={{ width: `${quotaPct}%` }} />
-          </div>
+          {isPrivateRepo ? (
+            <div className="bar-track" style={{ marginTop: 2 }}>
+              <div className={`bar-fill ${quotaClass}`} style={{ width: `${quotaPct}%` }} />
+            </div>
+          ) : (
+            <div className="kpi-sub">Public repo · 4 vCPU / 16 GB</div>
+          )}
         </div>
       </div>
 

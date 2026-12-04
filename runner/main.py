@@ -30,7 +30,7 @@ from downloader import (
 from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
 from webhook import WebhookClient
 
-MAX_JOB_BUDGET_SEC = 305 * 60  # Leave ~40m margin inside 345m timeout for upload & cleanup
+MAX_JOB_BUDGET_SEC = 280 * 60  # Leave ~65m cushion inside 345m timeout for upload & variance
 
 
 def _upload_to_github_release(
@@ -119,10 +119,14 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         job_title: str = payload.get("title") or "Video"
         known_size: int | None = payload.get("known_size_bytes")
 
-        # Mask sensitive inputs from logs
+        # Mask sensitive inputs from logs (safe on public repos)
         mask_value(url)
         mask_value(cookies_text)
         mask_value(config.get("referer"))
+        mask_value(job_title)
+        mask_value(album_name)
+        mask_value(album_url)
+        mask_value(config.get("customName"))
 
         source_type = detect_source_type(url, config.get("sourceOverride") or payload.get("source_type") or "auto")
         print(f"[job] id={job_id} type={source_type} cores={cores}", flush=True)
@@ -258,6 +262,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         # 5. Process each item sequentially (deleting raw -> encoded immediately after upload!)
         for idx, (src_path, should_encode) in enumerate(work_queue, start=1):
             orig_name = os.path.basename(src_path)
+            mask_value(orig_name)
             in_size = os.path.getsize(src_path)
             item_base = (
                 custom_name if (custom_name and total_items == 1)
@@ -405,6 +410,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 up_size = os.path.getsize(up_path)
                 total_output_bytes += up_size
                 up_name = sanitize_filename(os.path.basename(up_path))
+                mask_value(up_name)
                 up_base_pct = item_start_pct + item_span * (0.80 + 0.19 * ((p_idx - 1) / part_total))
 
                 def _up_progress(done_b: int, tot_b: int, c_idx: int, c_tot: int, mbps: float) -> None:
@@ -517,8 +523,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
     except Exception as exc:
         err = str(exc).strip() or exc.__class__.__name__
-        print(f"[error] {err}", flush=True)
-        traceback.print_exc()
+        is_priv = os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() != "false"
+        if is_priv:
+            print(f"[error] {err}", flush=True)
+            traceback.print_exc()
+        else:
+            print(f"[error] job failed ({exc.__class__.__name__}); details sent to dashboard.", flush=True)
         client.complete({
             "status": "failed",
             "stage_label": "Failed",

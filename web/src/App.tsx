@@ -282,7 +282,7 @@ export function App() {
               </svg>
             </div>
             <span>{appName}</span>
-            <span className="brand-tag">{repoInfo?.isPrivate === false ? '4c' : '2c · private'}</span>
+            <span className="brand-tag">{repoInfo?.isPrivate === false ? '4c · public' : '2c · private'}</span>
           </div>
 
           <nav className="primary-nav" aria-label="Workspace navigation">
@@ -390,6 +390,7 @@ export function App() {
           <JobsView
             jobs={jobs}
             stats={stats}
+            isPrivateRepo={repoInfo?.isPrivate !== false}
             loading={jobsLoading}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}

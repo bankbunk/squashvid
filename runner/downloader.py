@@ -385,20 +385,23 @@ def _run_aria2_http(
     out_name: str | None = None,
     cookies_file: str | None = None,
     progress_cb: ProgressFn | None = None,
+    max_conn: int = 16,
+    conn_timeout: int = 60,
+    max_tries: int = 5,
 ) -> list[str]:
     _ensure_apt_tool("aria2c", "aria2")
     os.makedirs(out_dir, exist_ok=True)
     cmd = [
         "aria2c",
         "--dir", out_dir,
-        "--max-connection-per-server=16",
-        "--split=16",
+        f"--max-connection-per-server={max_conn}",
+        f"--split={max_conn}",
         "--min-split-size=2M",
         "--continue=true",
-        "--max-tries=5",
-        "--retry-wait=5",
-        "--timeout=60",
-        "--connect-timeout=30",
+        f"--max-tries={max_tries}",
+        "--retry-wait=4",
+        f"--timeout={conn_timeout}",
+        "--connect-timeout=20",
         "--content-disposition-default-utf8=true",
         "--auto-file-name-renaming=true",
         "--file-allocation=none",
@@ -799,7 +802,8 @@ def download_source(
                         progress_cb(overall, spd, eta, lbl)
                 sub = _run_aria2_http(
                     f"https://pixeldrain.com/api/file/{fm['id']}?download",
-                    raw_dir, headers, out_name=fm.get("name"), progress_cb=_pd_cb
+                    raw_dir, headers, out_name=fm.get("name"), progress_cb=_pd_cb,
+                    max_conn=4, conn_timeout=20, max_tries=2,
                 )
                 downloaded.extend(sub)
         elif m_file:
@@ -808,7 +812,8 @@ def download_source(
             out_name = info.json().get("name") if info.status_code == 200 else None
             downloaded = _run_aria2_http(
                 f"https://pixeldrain.com/api/file/{fid}?download",
-                raw_dir, headers, out_name=out_name, progress_cb=progress_cb
+                raw_dir, headers, out_name=out_name, progress_cb=progress_cb,
+                max_conn=4, conn_timeout=20, max_tries=2,
             )
         else:
             downloaded = _run_aria2_http(url, raw_dir, headers, cookies_file=cookies_file, progress_cb=progress_cb)

@@ -177,18 +177,23 @@ def _can_copy_audio(info: dict[str, Any], config: dict[str, Any], container: str
     return src_codec in compat
 
 
-def _build_video_filters(info: dict[str, Any], config: dict[str, Any]) -> tuple[list[str], bool]:
+def _build_video_filters(
+    info: dict[str, Any],
+    config: dict[str, Any],
+    fast_scale: bool = False,
+) -> tuple[list[str], bool]:
     vf: list[str] = []
     if config.get("deinterlace"):
         vf.append("bwdif=mode=send_frame:parity=auto:deint=all")
 
+    scale_flags = "bicubic" if fast_scale else "lanczos"
     max_res = str(config.get("maxResolution") or "source")
     src_w = int(info.get("width") or 0)
     src_h = int(info.get("height") or 0)
     if max_res.isdigit():
         cap_h = int(max_res)
         if src_h > cap_h:
-            vf.append(f"scale=-2:{cap_h}:flags=lanczos")
+            vf.append(f"scale=-2:{cap_h}:flags={scale_flags}")
         elif (src_w % 2 == 1) or (src_h % 2 == 1):
             vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
     elif (src_w % 2 == 1) or (src_h % 2 == 1):
@@ -362,6 +367,7 @@ def estimate_via_sample(
             "adjustedPreset": None,
             "forceTargetMaxBytes": False,
             "dropTwoPass": False,
+            "fastScale": False,
             "reason": None,
         }
 
@@ -370,44 +376,54 @@ def estimate_via_sample(
     trim_start = _parse_time_to_sec(config.get("trimStart")) or 0.0
     seek_pos = trim_start + start_at
     sample_out = os.path.join(work_dir, "_sample_probe.mkv")
-    if os.path.exists(sample_out):
-        os.remove(sample_out)
 
-    vf, force_cfr = _build_video_filters(info, config)
     br_override = None
     if config.get("rateControl") == "target_mb":
         br_override = compute_target_video_kbps(
             int(float(config.get("targetSizeMb") or 450) * 1_000_000), dur, info, config, container
         )
 
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-ss", f"{seek_pos:.2f}",
-        "-i", input_path,
-        "-t", f"{sample_len:.1f}",
-        "-map", "0:v:0", "-an", "-sn",
-    ]
-    if vf:
-        cmd.extend(["-vf", ",".join(vf)])
-    if force_cfr:
-        cmd.extend(["-fps_mode", "cfr"])
-    cmd.extend(_video_codec_args(config, "mkv", preset_override=preset, bitrate_override_kbps=br_override))
-    cmd.append(sample_out)
+    def _run_sample(test_preset: str, s_len: float, fast_sc: bool) -> tuple[float, int] | None:
+        if os.path.exists(sample_out):
+            try:
+                os.remove(sample_out)
+            except OSError:
+                pass
+        vf_s, cfr_s = _build_video_filters(info, config, fast_scale=fast_sc)
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{seek_pos:.2f}",
+            "-i", input_path,
+            "-t", f"{s_len:.1f}",
+            "-map", "0:v:0", "-an", "-sn",
+        ]
+        if vf_s:
+            cmd.extend(["-vf", ",".join(vf_s)])
+        if cfr_s:
+            cmd.extend(["-fps_mode", "cfr"])
+        cmd.extend(_video_codec_args(config, "mkv", preset_override=test_preset, bitrate_override_kbps=br_override))
+        cmd.append(sample_out)
 
-    t0 = time.monotonic()
-    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    elapsed = max(0.25, time.monotonic() - t0)
-    if res.returncode != 0 or not os.path.isfile(sample_out):
+        t0 = time.monotonic()
+        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        el = max(0.25, time.monotonic() - t0)
+        if res.returncode != 0 or not os.path.isfile(sample_out):
+            return None
+        sz = os.path.getsize(sample_out)
+        try:
+            os.remove(sample_out)
+        except OSError:
+            pass
+        return el, sz
+
+    first = _run_sample(preset, sample_len, False)
+    if first is None:
         return {
             "estTimeSec": 0, "estSizeBytes": 0, "sampleFps": 0.0, "sampleSpeed": 0.0,
-            "adjustedPreset": None, "forceTargetMaxBytes": False, "dropTwoPass": False, "reason": None,
+            "adjustedPreset": None, "forceTargetMaxBytes": False, "dropTwoPass": False,
+            "fastScale": False, "reason": None,
         }
-
-    sample_bytes = os.path.getsize(sample_out)
-    try:
-        os.remove(sample_out)
-    except OSError:
-        pass
+    elapsed, sample_bytes = first
 
     use_two_pass = (
         codec in ("libx265", "libx264")
@@ -424,26 +440,64 @@ def estimate_via_sample(
     est_audio_bytes = (audio_kbps * 1000 / 8) * dur
     est_size_bytes = int((est_video_bytes + est_audio_bytes) * 1.03)
 
+    print(
+        f"[probe] preset={preset} sample={sample_len:.0f}s in {elapsed:.1f}s ({speed:.2f}x) -> "
+        f"est_time={est_time_sec/60:.1f}m, est_size={est_size_bytes/1_000_000:.0f}MB",
+        flush=True,
+    )
+
     reasons: list[str] = []
     adjusted_preset: str | None = None
     drop_two_pass = False
     force_target_max = False
+    fast_scale = False
 
     if config.get("autoFitTimeout", True) and est_time_sec > remaining_budget_sec:
         ratio = est_time_sec / max(60.0, remaining_budget_sec)
-        if use_two_pass and ratio < 1.55:
+        if use_two_pass and (ratio <= 1.38 or ratio >= 1.65):
             drop_two_pass = True
+            use_two_pass = False
+            pass_mult = 1.0
             est_time_sec = int(est_time_sec / 1.42)
             reasons.append("Switched 2-pass → 1-pass to fit GitHub 6h runner limit")
-        else:
-            steps = 1 if ratio < 1.9 else (2 if ratio < 3.4 else 3)
-            faster = _step_preset_faster(codec, preset, steps=steps)
-            if faster != preset:
-                adjusted_preset = faster
-                reasons.append(f"Auto-stepped preset {preset} → {faster} to fit 6h limit (est {int(est_time_sec/60)}m)")
-            if use_two_pass and ratio >= 2.2:
-                drop_two_pass = True
-                reasons.append("Dropped 2-pass for time margin")
+
+        if est_time_sec > remaining_budget_sec:
+            ratio = est_time_sec / max(60.0, remaining_budget_sec)
+            orig_est_min = int(est_time_sec / 60)
+            fast_scale = True
+            steps = 1 if ratio < 1.32 else (2 if ratio < 2.25 else 3)
+            cur_p = _step_preset_faster(codec, preset, steps=steps)
+
+            # Up to 2 quick 5s confirmation samples to verify the stepped preset actually fits
+            for _ in range(2):
+                conf = _run_sample(cur_p, 5.0, True)
+                if conf is None:
+                    break
+                c_elapsed, c_bytes = conf
+                speed = 5.0 / c_elapsed
+                sample_fps = speed * out_fps
+                est_time_sec = int((dur / max(0.01, speed)) * pass_mult)
+                est_size_bytes = int(((c_bytes / 5.0) * dur + est_audio_bytes) * 1.03)
+                print(
+                    f"[probe] confirm preset={cur_p} scale=bicubic sample=5s in {c_elapsed:.1f}s "
+                    f"({speed:.2f}x) -> est_time={est_time_sec/60:.1f}m, est_size={est_size_bytes/1_000_000:.0f}MB",
+                    flush=True,
+                )
+                if est_time_sec <= remaining_budget_sec:
+                    break
+                nxt = _step_preset_faster(codec, cur_p, steps=1)
+                if nxt == cur_p:
+                    break
+                cur_p = nxt
+
+            if cur_p != preset:
+                adjusted_preset = cur_p
+                reasons.append(
+                    f"Auto-stepped preset {preset} → {cur_p} + bicubic scale to fit 6h limit "
+                    f"(was ~{orig_est_min}m, now ~{int(est_time_sec/60)}m)"
+                )
+            else:
+                reasons.append(f"Switched scale lanczos → bicubic for speed (est ~{int(est_time_sec/60)}m)")
 
     if (
         config.get("rateControl") == "crf"
@@ -451,15 +505,12 @@ def estimate_via_sample(
         and config.get("overLimitPolicy", "reencode_1900") == "reencode_1900"
     ):
         force_target_max = True
+        if codec in ("libx265", "libx264") and not drop_two_pass and est_time_sec * 1.42 > remaining_budget_sec:
+            drop_two_pass = True
         reasons.append(
             f"Sample predicted {est_size_bytes / 1_000_000:.0f} MB (> Bunkr limit); auto-capping to ~1880 MB"
         )
 
-    print(
-        f"[probe] sample={sample_len:.0f}s in {elapsed:.1f}s ({speed:.2f}x) -> "
-        f"est_time={est_time_sec/60:.1f}m, est_size={est_size_bytes/1_000_000:.0f}MB",
-        flush=True,
-    )
     return {
         "estTimeSec": est_time_sec,
         "estSizeBytes": est_size_bytes,
@@ -468,6 +519,7 @@ def estimate_via_sample(
         "adjustedPreset": adjusted_preset,
         "forceTargetMaxBytes": force_target_max,
         "dropTwoPass": drop_two_pass,
+        "fastScale": fast_scale,
         "reason": "; ".join(reasons) if reasons else None,
     }
 
@@ -579,7 +631,7 @@ def encode_video(
     if (config.get("trimEnd") or "").strip():
         trim_args.extend(["-to", str(config["trimEnd"]).strip()])
 
-    vf, force_cfr = _build_video_filters(info, config)
+    vf, force_cfr = _build_video_filters(info, config, fast_scale=bool(est.get("fastScale")))
 
     # Audio mapping & args
     audio_args: list[str] = []

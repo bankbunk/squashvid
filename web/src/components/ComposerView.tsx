@@ -873,10 +873,47 @@ export function ComposerView({
             })}
           </div>
 
-          {/* Live Pipeline Summary & Instant Size/Time Estimator */}
+          {/* Live Pipeline Summary, Quick Speed Dropdown & Instant Size/Time Estimator */}
           <div className="pipeline-strip">
             <span style={{ color: 'var(--text-1)' }}>{summarizeConfig(state.config)}</span>
             <div className="row-wrap" style={{ gap: 8 }}>
+              {state.config.videoCodec !== 'none' && state.config.videoCodec !== 'copy' ? (
+                <>
+                  <label className="row" style={{ gap: 5, fontSize: 11, color: 'var(--text-2)' }}>
+                    <span>Speed:</span>
+                    {state.config.videoCodec === 'libsvtav1' ? (
+                      <select
+                        aria-label="Encoder speed preset"
+                        className="select mono"
+                        style={{ height: 23, padding: '0 6px', fontSize: 11, width: 'auto' }}
+                        value={state.config.encoderPreset}
+                        onChange={(e) => updateConfig({ encoderPreset: e.target.value })}
+                      >
+                        {[12, 10, 8, 7, 6, 5, 4, 3, 2].map((n) => (
+                          <option key={n} value={String(n)}>
+                            P{n}{n === 6 ? ' (default)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <select
+                        aria-label="Encoder speed preset"
+                        className="select mono"
+                        style={{ height: 23, padding: '0 6px', fontSize: 11, width: 'auto' }}
+                        value={state.config.encoderPreset}
+                        onChange={(e) => updateConfig({ encoderPreset: e.target.value })}
+                      >
+                        {(['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'] as const).map((p) => (
+                          <option key={p} value={p}>
+                            {p}{p === 'medium' ? ' (default)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </label>
+                  <span>·</span>
+                </>
+              ) : null}
               <span title="Estimated compressed size for duration">
                 Est ({estLabelUnit}):{' '}
                 <strong style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>

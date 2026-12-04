@@ -291,15 +291,17 @@ export function estimateEncodeMinutes(config: EncoderConfig, durationSec: number
   if (config.videoCodec === 'none' || config.videoCodec === 'copy') {
     return Math.max(1, Math.ceil(durationSec / 600));
   }
-  // Rough realtime speed factor on 2-vCPU GitHub private runner for 1080p30
-  let speed = 1.0;
-  if (config.videoCodec === 'libx264') speed = 1.6;
-  else if (config.videoCodec === 'libx265') {
+  // Calibrated to real GitHub Linux runner measurements (1080p30/1440p60->1080p30 on 2 vCPU; scales linearly on 4c public)
+  let speed = 0.45;
+  if (config.videoCodec === 'libx264') {
     const p = config.encoderPreset;
-    speed = p === 'ultrafast' ? 3.5 : p === 'superfast' ? 2.6 : p === 'veryfast' ? 2.0 : p === 'faster' ? 1.5 : p === 'fast' ? 1.15 : p === 'medium' ? 0.85 : p === 'slow' ? 0.42 : p === 'slower' ? 0.2 : 0.1;
+    speed = p === 'ultrafast' ? 3.2 : p === 'superfast' ? 2.4 : p === 'veryfast' ? 1.8 : p === 'faster' ? 1.35 : p === 'fast' ? 1.0 : p === 'medium' ? 0.72 : p === 'slow' ? 0.35 : 0.16;
+  } else if (config.videoCodec === 'libx265') {
+    const p = config.encoderPreset;
+    speed = p === 'ultrafast' ? 2.1 : p === 'superfast' ? 1.5 : p === 'veryfast' ? 0.95 : p === 'faster' ? 0.62 : p === 'fast' ? 0.36 : p === 'medium' ? 0.25 : p === 'slow' ? 0.13 : p === 'slower' ? 0.065 : 0.035;
   } else if (config.videoCodec === 'libsvtav1') {
     const n = Number(config.encoderPreset) || 6;
-    speed = n >= 10 ? 3.0 : n >= 8 ? 1.7 : n >= 6 ? 0.8 : n >= 5 ? 0.48 : n >= 4 ? 0.28 : 0.12;
+    speed = n >= 10 ? 1.8 : n >= 8 ? 0.95 : n >= 6 ? 0.42 : n >= 5 ? 0.25 : n >= 4 ? 0.14 : 0.06;
   }
   const resFactor = config.maxResolution === '2160' ? 0.28 : config.maxResolution === '1440' ? 0.55 : config.maxResolution === '720' ? 1.9 : config.maxResolution === '480' ? 3.2 : 1.0;
   const passFactor = config.twoPass || config.rateControl === 'target_mb' ? 0.68 : 1.0;
