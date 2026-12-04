@@ -153,17 +153,23 @@ export async function bunkrListUploads(env: Env, page = 0): Promise<{
       timestamp?: number;
       albumid?: number | null;
       cdnEndpoint?: string;
+      finalurl?: string;
+      basedomain?: string;
       slug?: string;
       thumb?: string;
     }>;
   };
   const base = (data.basedomain || 'https://bunkr.cr').replace(/\/$/, '');
   const files: BunkrUploadFile[] = (data.files || []).map((f) => {
-    const fileUrl = f.slug
-      ? `${base}/f/${f.slug}`
-      : f.cdnEndpoint
-        ? `${f.cdnEndpoint.replace(/\/$/, '')}/${f.name}`
-        : `${base}/f/${f.name}`;
+    const fileUrl = f.finalurl?.startsWith('http')
+      ? f.finalurl
+      : f.slug
+        ? `https://bunkr.cr/f/${f.slug}`
+        : f.basedomain?.startsWith('http')
+          ? `${f.basedomain.replace(/\/$/, '')}/${f.name}`
+          : f.cdnEndpoint
+            ? `${f.cdnEndpoint.replace(/\/$/, '')}/${f.name}`
+            : `${base}/f/${f.name}`;
     return {
       id: f.id,
       name: f.name,
