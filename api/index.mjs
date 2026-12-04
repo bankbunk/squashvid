@@ -338,126 +338,6 @@ async function bunkrDeleteFile(env, fileId) {
   throw new Error(`Bunkr delete returned HTTP ${res.status}`);
 }
 
-// functions/_lib/github.ts
-function ghHeaders(env) {
-  return {
-    Authorization: `Bearer ${env.GITHUB_TOKEN.trim()}`,
-    Accept: "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "squash-cf-pages/1.0",
-    "Content-Type": "application/json"
-  };
-}
-function repoBase(env) {
-  return `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}`;
-}
-async function dispatchCompressWorkflow(env, jobIds, maxParallel) {
-  const clamped = Math.max(1, Math.min(10, Math.round(maxParallel || 3)));
-  const matrix = { include: jobIds.map((job_id) => ({ job_id })) };
-  const res = await fetch(`${repoBase(env)}/actions/workflows/compress.yml/dispatches`, {
-    method: "POST",
-    headers: ghHeaders(env),
-    body: JSON.stringify({
-      ref: env.GITHUB_BRANCH || "main",
-      inputs: {
-        jobs_json: JSON.stringify(matrix),
-        max_parallel: String(clamped)
-      }
-    })
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`GitHub dispatch failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
-  }
-}
-async function dispatchInspectWorkflow(env, inspectionId) {
-  const res = await fetch(`${repoBase(env)}/actions/workflows/inspect.yml/dispatches`, {
-    method: "POST",
-    headers: ghHeaders(env),
-    body: JSON.stringify({
-      ref: env.GITHUB_BRANCH || "main",
-      inputs: { inspection_id: inspectionId }
-    })
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`GitHub inspect dispatch failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
-  }
-}
-async function getWorkflowRun(env, runId) {
-  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}`, { headers: ghHeaders(env) });
-  if (!res.ok) return null;
-  return await res.json();
-}
-async function cancelWorkflowRun(env, runId) {
-  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/cancel`, {
-    method: "POST",
-    headers: ghHeaders(env)
-  });
-  return res.status === 202 || res.ok;
-}
-async function deleteWorkflowRunLogs(env, runId) {
-  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/logs`, {
-    method: "DELETE",
-    headers: ghHeaders(env)
-  });
-  return res.status === 204 || res.ok;
-}
-async function deleteReleaseByTag(env, tag) {
-  const getRes = await fetch(`${repoBase(env)}/releases/tags/${encodeURIComponent(tag)}`, {
-    headers: ghHeaders(env)
-  });
-  if (getRes.ok) {
-    const rel = await getRes.json();
-    await fetch(`${repoBase(env)}/releases/${rel.id}`, {
-      method: "DELETE",
-      headers: ghHeaders(env)
-    });
-  }
-  await fetch(`${repoBase(env)}/git/refs/tags/${encodeURIComponent(tag)}`, {
-    method: "DELETE",
-    headers: ghHeaders(env)
-  });
-}
-async function getRepoInfo(env) {
-  try {
-    const res = await fetch(repoBase(env), { headers: ghHeaders(env) });
-    if (!res.ok) {
-      return {
-        fullName: `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`,
-        isPrivate: true,
-        defaultBranch: env.GITHUB_BRANCH || "main",
-        runnerSpec: "2 vCPU \xB7 8 GB RAM",
-        ok: false,
-        error: `HTTP ${res.status}`
-      };
-    }
-    const r = await res.json();
-    return {
-      fullName: r.full_name,
-      isPrivate: Boolean(r.private),
-      defaultBranch: r.default_branch,
-      runnerSpec: r.private ? "2 vCPU \xB7 8 GB RAM (Private)" : "4 vCPU \xB7 16 GB RAM (Public)",
-      ok: true
-    };
-  } catch (err) {
-    return {
-      fullName: `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`,
-      isPrivate: true,
-      defaultBranch: env.GITHUB_BRANCH || "main",
-      runnerSpec: "2 vCPU \xB7 8 GB RAM",
-      ok: false,
-      error: err instanceof Error ? err.message : "GitHub unreachable"
-    };
-  }
-}
-async function listRecentRuns(env, perPage = 10) {
-  const res = await fetch(`${repoBase(env)}/actions/runs?per_page=${perPage}`, { headers: ghHeaders(env) });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return data.workflow_runs || [];
-}
-
 // shared/presets.ts
 var BASE_ENCODER_CONFIG = {
   videoCodec: "libx265",
@@ -663,6 +543,7 @@ var BUILTIN_PRESETS = [
     }
   }
 ];
+var MAX_PARALLEL_RUNNERS = 20;
 var DEFAULT_COMPOSER_STATE = {
   presetId: "asmr-smart-crf",
   config: { ...BUILTIN_PRESETS[0].config },
@@ -721,6 +602,126 @@ var ARCHIVE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".xz",
   ".bz2"
 ]);
+
+// functions/_lib/github.ts
+function ghHeaders(env) {
+  return {
+    Authorization: `Bearer ${env.GITHUB_TOKEN.trim()}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "squash-cf-pages/1.0",
+    "Content-Type": "application/json"
+  };
+}
+function repoBase(env) {
+  return `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}`;
+}
+async function dispatchCompressWorkflow(env, jobIds, maxParallel) {
+  const clamped = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(maxParallel || 3)));
+  const matrix = { include: jobIds.map((job_id) => ({ job_id })) };
+  const res = await fetch(`${repoBase(env)}/actions/workflows/compress.yml/dispatches`, {
+    method: "POST",
+    headers: ghHeaders(env),
+    body: JSON.stringify({
+      ref: env.GITHUB_BRANCH || "main",
+      inputs: {
+        jobs_json: JSON.stringify(matrix),
+        max_parallel: String(clamped)
+      }
+    })
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`GitHub dispatch failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
+  }
+}
+async function dispatchInspectWorkflow(env, inspectionId) {
+  const res = await fetch(`${repoBase(env)}/actions/workflows/inspect.yml/dispatches`, {
+    method: "POST",
+    headers: ghHeaders(env),
+    body: JSON.stringify({
+      ref: env.GITHUB_BRANCH || "main",
+      inputs: { inspection_id: inspectionId }
+    })
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`GitHub inspect dispatch failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
+  }
+}
+async function getWorkflowRun(env, runId) {
+  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}`, { headers: ghHeaders(env) });
+  if (!res.ok) return null;
+  return await res.json();
+}
+async function cancelWorkflowRun(env, runId) {
+  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/cancel`, {
+    method: "POST",
+    headers: ghHeaders(env)
+  });
+  return res.status === 202 || res.ok;
+}
+async function deleteWorkflowRunLogs(env, runId) {
+  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/logs`, {
+    method: "DELETE",
+    headers: ghHeaders(env)
+  });
+  return res.status === 204 || res.ok;
+}
+async function deleteReleaseByTag(env, tag) {
+  const getRes = await fetch(`${repoBase(env)}/releases/tags/${encodeURIComponent(tag)}`, {
+    headers: ghHeaders(env)
+  });
+  if (getRes.ok) {
+    const rel = await getRes.json();
+    await fetch(`${repoBase(env)}/releases/${rel.id}`, {
+      method: "DELETE",
+      headers: ghHeaders(env)
+    });
+  }
+  await fetch(`${repoBase(env)}/git/refs/tags/${encodeURIComponent(tag)}`, {
+    method: "DELETE",
+    headers: ghHeaders(env)
+  });
+}
+async function getRepoInfo(env) {
+  try {
+    const res = await fetch(repoBase(env), { headers: ghHeaders(env) });
+    if (!res.ok) {
+      return {
+        fullName: `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`,
+        isPrivate: true,
+        defaultBranch: env.GITHUB_BRANCH || "main",
+        runnerSpec: "2 vCPU \xB7 8 GB RAM",
+        ok: false,
+        error: `HTTP ${res.status}`
+      };
+    }
+    const r = await res.json();
+    return {
+      fullName: r.full_name,
+      isPrivate: Boolean(r.private),
+      defaultBranch: r.default_branch,
+      runnerSpec: r.private ? "2 vCPU \xB7 8 GB RAM (Private)" : "4 vCPU \xB7 16 GB RAM (Public)",
+      ok: true
+    };
+  } catch (err) {
+    return {
+      fullName: `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`,
+      isPrivate: true,
+      defaultBranch: env.GITHUB_BRANCH || "main",
+      runnerSpec: "2 vCPU \xB7 8 GB RAM",
+      ok: false,
+      error: err instanceof Error ? err.message : "GitHub unreachable"
+    };
+  }
+}
+async function listRecentRuns(env, perPage = 10) {
+  const res = await fetch(`${repoBase(env)}/actions/runs?per_page=${perPage}`, { headers: ghHeaders(env) });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.workflow_runs || [];
+}
 
 // functions/_lib/db.ts
 async function getSessionVersion(env) {
@@ -1938,7 +1939,7 @@ var onRequest = async (ctx) => {
         ...DEFAULT_COMPOSER_STATE,
         ...current,
         ...incoming,
-        maxParallel: Math.max(1, Math.min(10, Number(incoming.maxParallel ?? current.maxParallel) || 3)),
+        maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(incoming.maxParallel ?? current.maxParallel) || 3)),
         config: {
           ...BASE_ENCODER_CONFIG,
           ...current.config,
@@ -2178,7 +2179,7 @@ var onRequest = async (ctx) => {
         }
       }
       const batchId = items.length > 1 ? randomId("batch") : null;
-      const maxParallel = Math.max(1, Math.min(10, Number(body.maxParallel || 3)));
+      const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(body.maxParallel || 3)));
       const ts = nowIso();
       const createdJobIds = [];
       for (const item of items) {

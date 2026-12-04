@@ -1,4 +1,5 @@
 import type { Env } from './env.ts';
+import { MAX_PARALLEL_RUNNERS } from '../../shared/presets.ts';
 
 function ghHeaders(env: Env): Record<string, string> {
   return {
@@ -19,7 +20,7 @@ export async function dispatchCompressWorkflow(
   jobIds: string[],
   maxParallel: number,
 ): Promise<void> {
-  const clamped = Math.max(1, Math.min(10, Math.round(maxParallel || 3)));
+  const clamped = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(maxParallel || 3)));
   const matrix = { include: jobIds.map((job_id) => ({ job_id })) };
   const res = await fetch(`${repoBase(env)}/actions/workflows/compress.yml/dispatches`, {
     method: 'POST',

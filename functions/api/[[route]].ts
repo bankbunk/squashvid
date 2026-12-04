@@ -42,7 +42,13 @@ import {
   sendCompletionNotifications,
 } from '../_lib/db.ts';
 import { classifySourceUrl, filenameFromUrl, runPreflightForUrl } from '../_lib/preflight.ts';
-import { BASE_ENCODER_CONFIG, BUILTIN_PRESETS, DEFAULT_APP_SETTINGS, DEFAULT_COMPOSER_STATE } from '../../shared/presets.ts';
+import {
+  BASE_ENCODER_CONFIG,
+  BUILTIN_PRESETS,
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_COMPOSER_STATE,
+  MAX_PARALLEL_RUNNERS,
+} from '../../shared/presets.ts';
 import { parseTorrentBytes } from '../../shared/bencode.ts';
 import type {
   AppSettings,
@@ -527,7 +533,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         ...DEFAULT_COMPOSER_STATE,
         ...current,
         ...incoming,
-        maxParallel: Math.max(1, Math.min(10, Number(incoming.maxParallel ?? current.maxParallel) || 3)),
+        maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(incoming.maxParallel ?? current.maxParallel) || 3)),
         config: {
           ...BASE_ENCODER_CONFIG,
           ...current.config,
@@ -842,7 +848,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       }
 
       const batchId = items.length > 1 ? randomId('batch') : null;
-      const maxParallel = Math.max(1, Math.min(10, Number(body.maxParallel || 3)));
+      const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(body.maxParallel || 3)));
       const ts = nowIso();
       const createdJobIds: string[] = [];
 

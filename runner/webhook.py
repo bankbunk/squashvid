@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import time
 from typing import Any
 
@@ -20,7 +21,7 @@ class WebhookClient:
         job_id: str,
         run_id: int | None = None,
         run_url: str | None = None,
-        min_interval_sec: float = 8.0,
+        min_interval_sec: float = 12.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.webhook_secret = webhook_secret.strip()
@@ -49,7 +50,7 @@ class WebhookClient:
         path = f"/api/webhook/payload/{kind}/{self.job_id}"
         url = f"{self.base_url}{path}"
         last_err: Exception | None = None
-        for attempt in range(1, 5):
+        for attempt in range(1, 6):
             try:
                 headers = self._signed_headers("GET", path, b"")
                 resp = self._session.get(url, headers=headers, timeout=30)
@@ -62,7 +63,7 @@ class WebhookClient:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
             except Exception as exc:
                 last_err = exc
-                time.sleep(min(2 * attempt, 10))
+                time.sleep(min(1.5 * attempt, 10.0) + random.uniform(0.15, 1.25))
         raise RuntimeError(f"Failed to fetch payload for {self.job_id}: {last_err}")
 
     def fetch_torrent_bytes(self, inspection_id: str) -> bytes | None:

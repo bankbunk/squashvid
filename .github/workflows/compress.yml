@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       max_parallel:
-        description: 'Maximum concurrent runner jobs (1-10)'
+        description: 'Maximum concurrent runner jobs (1-20)'
         required: false
         default: '3'
         type: string

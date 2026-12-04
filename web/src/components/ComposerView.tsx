@@ -23,6 +23,7 @@ import {
   BUILTIN_PRESETS,
   estimateEncodeMinutes,
   estimateOutputSizeBytes,
+  MAX_PARALLEL_RUNNERS,
   packFilesIntoRunners,
 } from '@shared/presets.ts';
 import type {
@@ -1031,22 +1032,35 @@ export function ComposerView({
               </div>
             </div>
 
-            {dispatchItems.length > 1 ? (
-              <div className="field" style={{ width: 150 }}>
-                <label htmlFor="max-parallel" className="field-label">
-                  Parallel Runners
-                  <span className="mono" style={{ color: 'var(--accent-bright)' }}>{state.maxParallel}×</span>
-                </label>
-                <input
-                  id="max-parallel"
-                  type="range"
-                  min={1}
-                  max={Math.min(10, Math.max(2, dispatchItems.length))}
-                  value={state.maxParallel}
-                  onChange={(e) => onStateChange({ ...state, maxParallel: Number(e.target.value) })}
-                />
-              </div>
-            ) : null}
+            {dispatchItems.length > 1 ? (() => {
+              const sliderMax = Math.min(MAX_PARALLEL_RUNNERS, Math.max(2, dispatchItems.length));
+              const activeParallel = Math.max(1, Math.min(state.maxParallel, sliderMax));
+              return (
+                <div
+                  className="field"
+                  style={{ width: 170 }}
+                  title={`Up to ${MAX_PARALLEL_RUNNERS} concurrent Linux runners (GitHub Free limit)${state.maxParallel > sliderMax ? ` · Saved cap: ${state.maxParallel}×` : ''}`}
+                >
+                  <label htmlFor="max-parallel" className="field-label">
+                    Parallel Runners
+                    <span className="mono" style={{ color: 'var(--accent-bright)' }}>
+                      {activeParallel}×
+                      {sliderMax < MAX_PARALLEL_RUNNERS && state.maxParallel > sliderMax ? (
+                        <span style={{ color: 'var(--text-3)', fontWeight: 400 }}> / {state.maxParallel}</span>
+                      ) : null}
+                    </span>
+                  </label>
+                  <input
+                    id="max-parallel"
+                    type="range"
+                    min={1}
+                    max={sliderMax}
+                    value={activeParallel}
+                    onChange={(e) => onStateChange({ ...state, maxParallel: Number(e.target.value) })}
+                  />
+                </div>
+              );
+            })() : null}
 
             <button
               type="button"

@@ -210,6 +210,8 @@ export const BUILTIN_PRESETS: PresetDefinition[] = [
   },
 ];
 
+export const MAX_PARALLEL_RUNNERS = 20;
+
 export const DEFAULT_COMPOSER_STATE: ComposerSavedState = {
   presetId: 'asmr-smart-crf',
   config: { ...BUILTIN_PRESETS[0].config },
