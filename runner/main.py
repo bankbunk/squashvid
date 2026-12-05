@@ -120,6 +120,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         known_size: int | None = payload.get("known_size_bytes")
 
         # Mask sensitive inputs from logs (safe on public repos)
+        mask_value(os.environ.get("GOFILE_TOKEN"))
         mask_value(url)
         mask_value(cookies_text)
         mask_value(config.get("referer"))

@@ -1029,7 +1029,8 @@ function classifySourceUrl(rawUrl, override = "auto") {
   if (path.endsWith(".torrent")) return "torrent";
   if (path.endsWith(".m3u8") || path.endsWith(".mpd")) return "hls";
   if (host.includes("pixeldrain.com") || host.includes("pixeldrain.net")) return "pixeldrain";
-  if (host.includes("gofile.io")) return "gofile";
+  if ((host === "gofile.io" || host === "www.gofile.io") && path.startsWith("/d/")) return "gofile";
+  if ((host === "gofile.io" || host.endsWith(".gofile.io")) && path.startsWith("/download/")) return "direct";
   if (host.includes("drive.google.com") || host.includes("drive.usercontent.google.com")) return "gdrive";
   if (host.includes("dropbox.com") || host.includes("dropboxusercontent.com")) return "dropbox";
   if (host.includes("mediafire.com")) return "mediafire";
@@ -1186,6 +1187,21 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
   if (opts.cookie?.trim() && !opts.cookie.includes("	")) {
     reqHeaders.Cookie = opts.cookie.trim().replace(/\r?\n/g, "; ");
   }
+  const gofileToken = (env.GOFILE_TOKEN || "").trim();
+  if (gofileToken) {
+    try {
+      const pu = new URL(trimmed);
+      const ph = pu.hostname.toLowerCase();
+      if ((ph === "gofile.io" || ph.endsWith(".gofile.io")) && pu.pathname.toLowerCase().startsWith("/download/")) {
+        const curCookie = reqHeaders.Cookie || "";
+        if (!/(^|;\s*)accountToken=/i.test(curCookie)) {
+          reqHeaders.Cookie = curCookie ? `${curCookie}; accountToken=${gofileToken}` : `accountToken=${gofileToken}`;
+        }
+        if (!reqHeaders.Referer) reqHeaders.Referer = "https://gofile.io/";
+      }
+    } catch {
+    }
+  }
   try {
     if (sourceType === "torrent") {
       const res = await fetchWithTimeout(trimmed, { headers: reqHeaders }, 7e3);
@@ -1300,53 +1316,79 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
     if (sourceType === "gofile") {
       const m = trimmed.match(/gofile\.io\/d\/([A-Za-z0-9_-]+)/);
       if (m) {
-        const accRes = await fetchWithTimeout("https://api.gofile.io/accounts", { method: "POST", headers: { "User-Agent": DEFAULT_UA } });
-        if (accRes.ok) {
-          const acc = await accRes.json();
-          const token = acc.data?.token;
-          if (token) {
-            const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}?wt=4fd6sg89d7s6`, {
-              headers: { Authorization: `Bearer ${token}`, "User-Agent": DEFAULT_UA }
-            });
-            if (cRes.ok) {
-              const cj = await cRes.json();
-              if (cj.status === "error-notFound") {
-                return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Gofile folder not found or expired", duplicateJob };
-              }
-              if (cj.status === "ok" && cj.data) {
-                const entries = Object.values(cj.data.children || {}).filter((c) => c.type === "file");
-                const files = entries.map((c, i) => {
-                  const name = c.name || `file_${i + 1}`;
-                  const ext = getExt2(name);
-                  return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
-                });
-                const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
-                const df2 = diskFlags(total, false);
-                return {
-                  url: rawUrl,
-                  normalizedUrl: trimmed,
-                  sourceType,
-                  status: files.length ? "ready" : "error",
-                  httpStatus: 200,
-                  filename: cj.data.name || `Gofile ${m[1]}`,
-                  sizeBytes: total,
-                  files,
-                  ...df2,
-                  message: files.length ? `Gofile verified: ${files.length} file(s)` : "Gofile folder is empty",
-                  duplicateJob
-                };
-              }
-            }
-          }
+        const token = gofileToken;
+        if (!token) {
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: "error",
+            httpStatus: 401,
+            filename: filenameFromUrl(trimmed),
+            message: "Gofile /d/ folder API requires a Premium GOFILE_TOKEN. Paste direct *.gofile.io/download/... link(s) instead.",
+            duplicateJob
+          };
         }
+        const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}`, {
+          headers: { Authorization: `Bearer ${token}`, "User-Agent": DEFAULT_UA }
+        });
+        const cj = await cRes.json().catch(() => ({}));
+        if (cj.status === "error-notPremium" || cRes.status === 401) {
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: "error",
+            httpStatus: 401,
+            filename: filenameFromUrl(trimmed),
+            message: "Gofile /d/ folder listing requires a Premium plan (error-notPremium). Paste direct *.gofile.io/download/... file link(s) \u2014 your Gofile token is applied automatically.",
+            duplicateJob
+          };
+        }
+        if (cj.status === "error-notFound" || cRes.status === 404) {
+          return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Gofile folder not found or expired", duplicateJob };
+        }
+        if (cRes.ok && cj.status === "ok" && cj.data) {
+          const entries = Object.values(cj.data.children || {}).filter((c) => c.type === "file");
+          const files = entries.map((c, i) => {
+            const name = c.name || `file_${i + 1}`;
+            const ext = getExt2(name);
+            return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
+          });
+          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
+          const df2 = diskFlags(total, false);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: files.length ? "ready" : "error",
+            httpStatus: 200,
+            filename: cj.data.name || `Gofile ${m[1]}`,
+            sizeBytes: total,
+            files,
+            ...df2,
+            message: files.length ? `Gofile verified: ${files.length} file(s)` : "Gofile folder is empty",
+            duplicateJob
+          };
+        }
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType,
+          status: "unverified",
+          httpStatus: cRes.status,
+          filename: filenameFromUrl(trimmed),
+          message: `Gofile API returned ${cj.status || `HTTP ${cRes.status}`}.`,
+          duplicateJob
+        };
       }
       return {
         url: rawUrl,
         normalizedUrl: trimmed,
         sourceType,
-        status: "unverified",
+        status: "error",
         filename: filenameFromUrl(trimmed),
-        message: "Gofile edge check skipped; GitHub runner will resolve it.",
+        message: "Invalid Gofile folder URL (expected gofile.io/d/<code>).",
         duplicateJob
       };
     }
@@ -2513,6 +2555,7 @@ function getEnv() {
     APP_NAME: (e.APP_NAME || "Squash").trim(),
     GITHUB_TOKEN: (e.GITHUB_TOKEN || "").trim(),
     BUNKR_TOKEN: (e.BUNKR_TOKEN || "").trim(),
+    GOFILE_TOKEN: (e.GOFILE_TOKEN || "").trim() || void 0,
     PAYLOAD_SECRET: (e.PAYLOAD_SECRET || "").trim(),
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || "").trim(),
     SESSION_SECRET: (e.SESSION_SECRET || "").trim(),

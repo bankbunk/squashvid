@@ -33,6 +33,7 @@ function getEnv(): Env {
     APP_NAME: (e.APP_NAME || 'Squash').trim(),
     GITHUB_TOKEN: (e.GITHUB_TOKEN || '').trim(),
     BUNKR_TOKEN: (e.BUNKR_TOKEN || '').trim(),
+    GOFILE_TOKEN: (e.GOFILE_TOKEN || '').trim() || undefined,
     PAYLOAD_SECRET: (e.PAYLOAD_SECRET || '').trim(),
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || '').trim(),
     SESSION_SECRET: (e.SESSION_SECRET || '').trim(),

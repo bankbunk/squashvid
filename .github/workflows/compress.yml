@@ -78,6 +78,7 @@ jobs:
       - name: Run compression job
         env:
           BUNKR_TOKEN: ${{ secrets.BUNKR_TOKEN }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
           WEBHOOK_BASE_URL: ${{ secrets.WEBHOOK_BASE_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           PAYLOAD_SECRET: ${{ secrets.PAYLOAD_SECRET }}

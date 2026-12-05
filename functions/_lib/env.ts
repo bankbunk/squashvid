@@ -7,6 +7,7 @@ export interface Env {
   // Encrypted Cloudflare Pages Secrets
   GITHUB_TOKEN: string;
   BUNKR_TOKEN: string;
+  GOFILE_TOKEN?: string;
   PAYLOAD_SECRET: string;
   WEBHOOK_SECRET: string;
   SESSION_SECRET: string;

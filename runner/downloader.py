@@ -78,8 +78,10 @@ def detect_source_type(url: str, override: str = "auto") -> str:
         return "hls"
     if "pixeldrain.com" in host or "pixeldrain.net" in host:
         return "pixeldrain"
-    if "gofile.io" in host:
+    if host in ("gofile.io", "www.gofile.io") and path.startswith("/d/"):
         return "gofile"
+    if (host == "gofile.io" or host.endswith(".gofile.io")) and path.startswith("/download/"):
+        return "direct"
     if "drive.google.com" in host or "drive.usercontent.google.com" in host:
         return "gdrive"
     if "dropbox.com" in host or "dropboxusercontent.com" in host:
@@ -183,6 +185,28 @@ def _collect_files(directory: str) -> list[str]:
     return out
 
 
+def _is_gofile_download_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    return (host == "gofile.io" or host.endswith(".gofile.io")) and path.startswith("/download/")
+
+
+def _apply_gofile_auth(url: str, headers: dict[str, str]) -> dict[str, str]:
+    """Attach configured GOFILE_TOKEN cookie & Referer for official Gofile download URLs."""
+    if not _is_gofile_download_url(url):
+        return headers
+    token = (os.environ.get("GOFILE_TOKEN") or "").strip()
+    out = dict(headers)
+    if token:
+        cur_cookie = out.get("Cookie", "")
+        if not re.search(r"(^|;\s*)accountToken=", cur_cookie, re.I):
+            out["Cookie"] = f"{cur_cookie}; accountToken={token}" if cur_cookie else f"accountToken={token}"
+    if "Referer" not in out:
+        out["Referer"] = "https://gofile.io/"
+    return out
+
+
 def _http_headers(config: dict[str, Any], cookies_text: str | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
     ua = (config.get("userAgent") or "").strip() or DEFAULT_UA
     headers = {"User-Agent": ua}
@@ -234,11 +258,13 @@ def probe_remote_size(
 
         if source_type in ("direct", "archive", "dropbox"):
             target = _rewrite_dropbox(url) if source_type == "dropbox" else url
-            r = requests.head(target, headers=headers, allow_redirects=True, timeout=15)
+            probe_hdrs = _apply_gofile_auth(target, headers)
+            r = requests.head(target, headers=probe_hdrs, allow_redirects=True, timeout=15)
             cl = r.headers.get("Content-Length")
-            if cl and cl.isdigit():
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if cl and cl.isdigit() and "text/html" not in ctype:
                 return int(cl)
-            r2 = requests.get(target, headers={**headers, "Range": "bytes=0-0"}, allow_redirects=True, timeout=15, stream=True)
+            r2 = requests.get(target, headers={**probe_hdrs, "Range": "bytes=0-0"}, allow_redirects=True, timeout=15, stream=True)
             cr = r2.headers.get("Content-Range", "")
             r2.close()
             m = re.search(r"/(\d+)$", cr)
@@ -276,23 +302,30 @@ def _rewrite_dropbox(url: str) -> str:
 def _resolve_gofile(url: str, selected_files: str | None = None) -> tuple[list[tuple[str, str]], str]:
     m = re.search(r"gofile\.io/d/([A-Za-z0-9_-]+)", url)
     if not m:
-        raise RuntimeError("Invalid Gofile URL format")
+        raise RuntimeError("Invalid Gofile folder URL format (expected gofile.io/d/<code>)")
     content_id = m.group(1)
+    token = (os.environ.get("GOFILE_TOKEN") or "").strip()
+    if not token:
+        raise RuntimeError(
+            "Gofile /d/ folder API requires a Premium GOFILE_TOKEN; "
+            "paste direct *.gofile.io/download/... file link(s) instead."
+        )
     sess = requests.Session()
     sess.headers.update({"User-Agent": DEFAULT_UA})
-    acc = sess.post("https://api.gofile.io/accounts", timeout=20).json()
-    token = (acc.get("data") or {}).get("token")
-    if not token:
-        raise RuntimeError("Could not obtain Gofile guest account token")
-
     r = sess.get(
-        f"https://api.gofile.io/contents/{content_id}?wt=4fd6sg89d7s6",
+        f"https://api.gofile.io/contents/{content_id}",
         headers={"Authorization": f"Bearer {token}"},
         timeout=25,
     )
-    data = r.json()
-    if data.get("status") != "ok":
-        raise RuntimeError(f"Gofile returned status: {data.get('status')}")
+    data = r.json() if r.headers.get("Content-Type", "").lower().startswith("application/json") else {}
+    status = data.get("status")
+    if status == "error-notPremium" or r.status_code == 401:
+        raise RuntimeError(
+            "Gofile /d/ folder listing requires a Premium plan (error-notPremium). "
+            "Paste direct *.gofile.io/download/... file link(s) instead."
+        )
+    if status != "ok":
+        raise RuntimeError(f"Gofile returned status: {status or f'HTTP {r.status_code}'}")
     children = (data.get("data") or {}).get("children") or {}
     wanted = _expand_index_set(selected_files) if selected_files and selected_files != "all" else None
     wanted_ids = set(s.strip() for s in selected_files.split(",")) if selected_files and selected_files != "all" else None
@@ -859,11 +892,15 @@ def download_source(
         downloaded = _run_aria2_http(direct, raw_dir, bk_headers, progress_cb=progress_cb)
 
     else:
-        # Direct or archive; if HTML page is returned on auto-detected direct URL, retry with yt-dlp!
+        # Direct or archive; attach official GOFILE_TOKEN automatically for *.gofile.io/download/...
+        dl_headers = _apply_gofile_auth(url, headers)
+        is_gf = _is_gofile_download_url(url)
+        aria_kw = {"max_conn": 4, "conn_timeout": 30, "max_tries": 3} if is_gf else {}
+        # If HTML page is returned on auto-detected direct URL, retry with yt-dlp!
         try:
-            downloaded = _run_aria2_http(url, raw_dir, headers, cookies_file=cookies_file, progress_cb=progress_cb)
+            downloaded = _run_aria2_http(url, raw_dir, dl_headers, cookies_file=cookies_file, progress_cb=progress_cb, **aria_kw)
         except RuntimeError as exc:
-            if "HTML webpage" in str(exc) and config.get("sourceOverride", "auto") == "auto":
+            if "HTML webpage" in str(exc) and not is_gf and config.get("sourceOverride", "auto") == "auto":
                 print("[download] direct link served HTML; retrying with yt-dlp...", flush=True)
                 downloaded = _run_ytdlp(
                     url, raw_dir, config, cookies_file=cookies_file,
