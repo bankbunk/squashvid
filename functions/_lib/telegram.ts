@@ -1476,6 +1476,82 @@ async function buildRecentView(env: Env): Promise<{ text: string; keyboard: TgIn
   };
 }
 
+function panelTrackKey(chatId: string): string {
+  return `telegram_panel:${chatId}`;
+}
+
+async function clearTrackedPanel(env: Env, chatId: string): Promise<number | null> {
+  const key = panelTrackKey(chatId);
+  const row = await env.DB.prepare('SELECT value_json FROM settings WHERE key = ?')
+    .bind(key)
+    .first<{ value_json: string }>();
+  const prev = row
+    ? safeJsonParse<{ panelMessageId?: number | null }>(row.value_json, {}).panelMessageId ?? null
+    : null;
+  await env.DB.prepare('DELETE FROM settings WHERE key = ?').bind(key).run();
+  return typeof prev === 'number' && prev > 0 ? prev : null;
+}
+
+/**
+ * Atomic CAS update of the single bottom-most active Inbox panel per chat.
+ * Even when Telegram fires 10+ concurrent webhooks during a bulk forward,
+ * exactly ONE panel (the highest message_id, always at the very bottom) survives.
+ */
+async function claimLatestPanel(
+  env: Env,
+  chatId: string,
+  newPanelId: number,
+  fallbackPrevId: number | null,
+): Promise<{ kept: boolean; toDelete: number[] }> {
+  const key = panelTrackKey(chatId);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, '{"panelMessageId":0}', datetime('now'))`,
+  )
+    .bind(key)
+    .run();
+
+  const toDelete = new Set<number>();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const row = await env.DB.prepare('SELECT value_json FROM settings WHERE key = ?')
+      .bind(key)
+      .first<{ value_json: string }>();
+    const curId = Number(safeJsonParse<{ panelMessageId?: number }>(row?.value_json, {}).panelMessageId || 0);
+    if (curId >= newPanelId) {
+      return { kept: false, toDelete: [newPanelId] };
+    }
+    const upd = await env.DB.prepare(
+      `UPDATE settings SET value_json = ?, updated_at = ?
+       WHERE key = ? AND CAST(COALESCE(json_extract(value_json, '$.panelMessageId'), 0) AS INTEGER) = ?`,
+    )
+      .bind(JSON.stringify({ panelMessageId: newPanelId }), nowIso(), key, curId)
+      .run();
+    if (Number(upd.meta?.changes || 0) > 0) {
+      if (curId > 0 && curId !== newPanelId) toDelete.add(curId);
+      if (fallbackPrevId && fallbackPrevId > 0 && fallbackPrevId !== newPanelId) toDelete.add(fallbackPrevId);
+      return { kept: true, toDelete: Array.from(toDelete) };
+    }
+  }
+  return { kept: false, toDelete: [newPanelId] };
+}
+
+/**
+ * Brief settle delay for multi-file forward bursts / Telegram media groups.
+ * Returns false if a newer queued message already arrived for this chat so only
+ * the LAST message in a burst posts a single Start panel below all videos.
+ */
+async function waitIfBurstSuperseded(env: Env, chatId: string, myMessageId: number, delayMs = 550): Promise<boolean> {
+  if (delayMs > 0) {
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  const row = await env.DB.prepare(
+    "SELECT MAX(message_id) AS max_mid FROM telegram_inbox WHERE chat_id = ? AND status = 'queued'",
+  )
+    .bind(chatId)
+    .first<{ max_mid: number | null }>();
+  const maxMid = Number(row?.max_mid || 0);
+  return maxMid > myMessageId;
+}
+
 async function showOrEditPanel(
   env: Env,
   botToken: string,
@@ -1492,6 +1568,7 @@ async function showOrEditPanel(
     reply_markup: { inline_keyboard: view.keyboard },
   };
 
+  // Inline button taps edit in place so menus don't jump around
   const targetEditId = opts?.editMessageId ?? (!opts?.forceNew ? state.panelMessageId : null);
   if (targetEditId) {
     const edited = await tgApi(botToken, 'editMessageText', {
@@ -1502,19 +1579,24 @@ async function showOrEditPanel(
       state.panelMessageId = targetEditId;
       state.lastPanelAt = Date.now();
       await saveBotState(env, state);
+      await saveSettingKey(env, panelTrackKey(chatId), { panelMessageId: targetEditId }).catch(() => {});
       return;
     }
   }
 
-  // Delete stale old panel quietly when spawning a fresh one at the bottom of chat
-  const oldId = state.panelMessageId;
+  // Spawn fresh panel at the bottom of the chat and atomically delete any previous panel
+  const fallbackPrevId = state.panelMessageId;
   const sent = await tgApi<{ message_id: number }>(botToken, 'sendMessage', payloadBase);
   if (sent.ok && sent.result?.message_id) {
-    state.panelMessageId = sent.result.message_id;
-    state.lastPanelAt = Date.now();
-    await saveBotState(env, state);
-    if (oldId && oldId !== sent.result.message_id && opts?.forceNew) {
-      await tgApi(botToken, 'deleteMessage', { chat_id: chatId, message_id: oldId }).catch(() => {});
+    const newId = sent.result.message_id;
+    const claim = await claimLatestPanel(env, chatId, newId, fallbackPrevId);
+    if (claim.kept) {
+      state.panelMessageId = newId;
+      state.lastPanelAt = Date.now();
+      await saveBotState(env, state);
+    }
+    for (const delId of claim.toDelete) {
+      await tgApi(botToken, 'deleteMessage', { chat_id: chatId, message_id: delId }).catch(() => {});
     }
   }
 }
@@ -1977,9 +2059,11 @@ async function handleMessage(
         )
         .run();
 
+      if (await waitIfBurstSuperseded(env, ownerId, msg.message_id, 450)) return;
+      const freshState = await getBotState(env, ownerId, isOwner);
       const updated = await listTelegramInbox(env, ownerId);
-      const view = buildMainPanel(updated, state, allPresets, `🧲 Added torrent (${parsed.files.length} files, ${fmtSize(parsed.totalSizeBytes)})`);
-      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: updated.length === 1 });
+      const view = buildMainPanel(updated, freshState, allPresets, `🧲 Added torrent (${parsed.files.length} files, ${fmtSize(parsed.totalSizeBytes)})`);
+      await showOrEditPanel(env, botToken, ownerId, freshState, view, { forceNew: true });
       return;
     }
 
@@ -1989,7 +2073,7 @@ async function handleMessage(
     );
     if (alreadyQueued) {
       const view = buildMainPanel(currentInbox, state, allPresets, `ℹ️ Already in inbox: ${trunc(alreadyQueued.title, 32)}`);
-      await showOrEditPanel(env, botToken, ownerId, state, view);
+      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
     }
 
@@ -2066,16 +2150,24 @@ async function handleMessage(
       return;
     }
 
+    // Collapse rapid multi-select forward bursts / media groups so ONLY the last message posts one panel at the very bottom
+    if (await waitIfBurstSuperseded(env, ownerId, msg.message_id, msg.media_group_id ? 700 : 550)) {
+      return;
+    }
+
+    const freshState = await getBotState(env, ownerId, isOwner);
+    freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
     const updated = await listTelegramInbox(env, ownerId);
+    const recentBurstCount = updated.filter((it) => Date.now() - Date.parse(it.created_at) <= 4_000).length;
     const note = dup.isDup
       ? `⚠️ Note: "${trunc(mediaInfo.fileName, 26)}" was compressed before.`
       : autoCustomName
         ? `✏️ Added & renamed → ${trunc(autoCustomName, 30)}`
-        : `➕ Queued ${trunc(mediaInfo.fileName, 34)}`;
-    // Force a fresh panel at bottom only if panel is missing or older than 2 minutes (keeps rapid forwards to 1 clean message!)
-    const isStalePanel = !state.panelMessageId || (Date.now() - state.lastPanelAt > 120_000 && !msg.media_group_id);
-    const view = buildMainPanel(updated, state, allPresets, note);
-    await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: isStalePanel });
+        : recentBurstCount > 1
+          ? `➕ Queued ${recentBurstCount} files (${updated.length} total)`
+          : `➕ Queued ${trunc(mediaInfo.fileName, 34)}`;
+    const view = buildMainPanel(updated, freshState, allPresets, note);
+    await showOrEditPanel(env, botToken, ownerId, freshState, view, { forceNew: true });
     return;
   }
 
@@ -2372,6 +2464,7 @@ async function handleMessage(
         ownerId,
         state,
         buildMainPanel(items, state, allPresets, clear ? `↩ Reset name for ${trunc(target.title, 24)}` : `✏️ Renamed → ${trunc(text, 32)}`),
+        { forceNew: true },
       );
       return;
     }
@@ -2440,13 +2533,18 @@ async function handleMessage(
       return;
     }
 
+    if (addedIds.length > 0 && (await waitIfBurstSuperseded(env, ownerId, msg.message_id, 400))) {
+      return;
+    }
+    const freshState = await getBotState(env, ownerId, isOwner);
+    freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
     const updated = await listTelegramInbox(env, ownerId);
     const note =
       addedIds.length > 0
         ? `🔗 Added ${addedIds.length} link${addedIds.length === 1 ? '' : 's'}${skippedDup ? ` (${skippedDup} already queued)` : ''}`
         : 'ℹ️ Link(s) already in inbox';
-    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(updated, state, allPresets, note), {
-      forceNew: !state.panelMessageId || Date.now() - state.lastPanelAt > 120_000,
+    await showOrEditPanel(env, botToken, ownerId, freshState, buildMainPanel(updated, freshState, allPresets, note), {
+      forceNew: true,
     });
     return;
   }
@@ -2574,7 +2672,12 @@ async function triggerBotBatchStart(
     [{ text: remaining.length ? `🎬 Inbox (${remaining.length} left)` : '🎬 New Inbox Panel', callback_data: 'p:main' }],
   ];
 
-  // Keep the old panel cleared to reflect launched status; reset panelMessageId so next forward starts fresh
+  // Detach tracked panel so the "Started N job(s)!" receipt is never deleted by future forwards
+  const prevTracked = await clearTrackedPanel(env, ownerId);
+  const oldPanelToRemove = !opts?.editMessageId ? prevTracked || freshState.panelMessageId : null;
+  freshState.panelMessageId = null;
+  await saveBotState(env, freshState);
+
   if (opts?.editMessageId) {
     await tgApi(botToken, 'editMessageText', {
       chat_id: ownerId,
@@ -2584,10 +2687,6 @@ async function triggerBotBatchStart(
       disable_web_page_preview: true,
       reply_markup: { inline_keyboard: kb },
     });
-    if (remaining.length === 0) {
-      freshState.panelMessageId = null;
-      await saveBotState(env, freshState);
-    }
   } else {
     await tgApi(botToken, 'sendMessage', {
       chat_id: ownerId,
@@ -2596,9 +2695,8 @@ async function triggerBotBatchStart(
       disable_web_page_preview: true,
       reply_markup: { inline_keyboard: kb },
     });
-    if (remaining.length === 0) {
-      freshState.panelMessageId = null;
-      await saveBotState(env, freshState);
+    if (oldPanelToRemove) {
+      await tgApi(botToken, 'deleteMessage', { chat_id: ownerId, message_id: oldPanelToRemove }).catch(() => {});
     }
   }
 }
