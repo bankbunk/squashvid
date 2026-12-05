@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Activity,
   Check,
   Copy,
   ExternalLink,
   FolderOpen,
+  FolderInput,
+  CheckSquare,
   HardDrive,
   Loader2,
   PackageX,
@@ -17,10 +19,12 @@ import {
   AlertTriangle,
   Sparkles,
   Clock,
+  X,
 } from 'lucide-react';
-import type { DashboardStats, JobRecord, JobStatus } from '@shared/types.ts';
+import type { BunkrAlbum, DashboardStats, JobRecord, JobStatus } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 import { copyToClipboard, fmtBytes, fmtDuration, fmtRelativeTime, sourceLabel } from '../lib/format.ts';
+import { Modal } from './Modal.tsx';
 
 const STAGES: Array<{ key: string; label: string; statuses: JobStatus[] }> = [
   { key: 'queue', label: 'Queue', statuses: ['queued'] },
@@ -45,6 +49,9 @@ interface JobsViewProps {
   jobs: JobRecord[];
   stats: DashboardStats;
   isPrivateRepo: boolean;
+  albums: BunkrAlbum[];
+  onRefreshAlbums: () => Promise<void>;
+  onAlbumCreated?: (album: BunkrAlbum) => void;
   loading: boolean;
   statusFilter: string;
   onStatusFilterChange: (s: string) => void;
@@ -59,6 +66,9 @@ export function JobsView({
   jobs,
   stats,
   isPrivateRepo,
+  albums,
+  onRefreshAlbums,
+  onAlbumCreated,
   loading,
   statusFilter,
   onStatusFilterChange,
@@ -70,6 +80,101 @@ export function JobsView({
 }: JobsViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [albumTargetIds, setAlbumTargetIds] = useState<string[] | null>(null);
+  const [albumMode, setAlbumMode] = useState<'none' | 'existing' | 'create_new'>('existing');
+  const [albumId, setAlbumId] = useState('');
+  const [newAlbumName, setNewAlbumName] = useState('');
+  const [newAlbumPublic, setNewAlbumPublic] = useState(false);
+  const [savingAlbum, setSavingAlbum] = useState(false);
+  const [refreshingAlbums, setRefreshingAlbums] = useState(false);
+
+  const visibleActiveJobs = useMemo(() => jobs.filter((j) => isActiveStatus(j.status)), [jobs]);
+  const selectedActiveIds = useMemo(() => {
+    const activeSet = new Set(visibleActiveJobs.map((j) => j.id));
+    return Array.from(selectedIds).filter((id) => activeSet.has(id));
+  }, [selectedIds, visibleActiveJobs]);
+
+  function toggleSelectJob(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectAllActive() {
+    if (selectedActiveIds.length === visibleActiveJobs.length && visibleActiveJobs.length > 0) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(visibleActiveJobs.map((j) => j.id)));
+    }
+  }
+
+  function openAlbumPicker(ids: string[], seedJob?: JobRecord) {
+    setAlbumTargetIds(ids);
+    if (seedJob) {
+      if (seedJob.album_id) {
+        setAlbumMode('existing');
+        setAlbumId(String(seedJob.album_id));
+      } else {
+        setAlbumMode('none');
+        setAlbumId(albums[0] ? String(albums[0].id) : '');
+      }
+    } else {
+      setAlbumMode(albums.length > 0 ? 'existing' : 'create_new');
+      setAlbumId(albums[0] ? String(albums[0].id) : '');
+    }
+    setNewAlbumName('');
+    setNewAlbumPublic(false);
+  }
+
+  async function applyAlbumChange() {
+    if (!albumTargetIds?.length) return;
+    if (albumMode === 'existing' && !albumId) {
+      notify('Choose an existing Bunkr album.', 'err');
+      return;
+    }
+    if (albumMode === 'create_new' && !newAlbumName.trim()) {
+      notify('Enter a name for the new Bunkr album.', 'err');
+      return;
+    }
+    setSavingAlbum(true);
+    try {
+      const chosen = albums.find((a) => String(a.id) === String(albumId));
+      const res = await api.updateJobsAlbum({
+        jobIds: albumTargetIds,
+        albumMode,
+        albumId: albumMode === 'existing' ? albumId : undefined,
+        albumName: albumMode === 'existing' ? chosen?.name : undefined,
+        albumUrl: albumMode === 'existing' ? chosen?.url : undefined,
+        newAlbumName: albumMode === 'create_new' ? newAlbumName.trim() : undefined,
+        newAlbumPublic: albumMode === 'create_new' ? newAlbumPublic : undefined,
+      });
+      if (res.createdAlbum) {
+        onAlbumCreated?.(res.createdAlbum);
+        void onRefreshAlbums();
+      }
+      const destLabel = res.album?.name ? `"${res.album.name}"` : 'No Album';
+      const n = res.updatedIds.length;
+      if (n === 0) {
+        notify('Selected job(s) already finished; no destination updated.', 'info');
+      } else {
+        const extra = res.uploadingIds.length
+          ? ` (${res.uploadingIds.length} already uploading — applies to remaining files/parts)`
+          : '';
+        notify(`Updated Bunkr album for ${n} active job${n === 1 ? '' : 's'} → ${destLabel}${extra}`, 'ok');
+      }
+      if (albumTargetIds.length > 1) setSelectedIds(new Set());
+      setAlbumTargetIds(null);
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update album destination', 'err');
+    } finally {
+      setSavingAlbum(false);
+    }
+  }
 
   async function doCopy(key: string, text: string, label: string) {
     const ok = await copyToClipboard(text);
@@ -249,8 +354,49 @@ export function JobsView({
           >
             <RefreshCw size={13} className={loading ? 'spin' : ''} />
           </button>
+          {visibleActiveJobs.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ height: 32, whiteSpace: 'nowrap' }}
+              onClick={toggleSelectAllActive}
+              title="Select active runners to bulk-change their Bunkr album destination"
+            >
+              <CheckSquare size={12} />
+              {selectedActiveIds.length === visibleActiveJobs.length ? 'Clear' : `Select (${visibleActiveJobs.length})`}
+            </button>
+          ) : null}
         </div>
       </div>
+
+      {/* Bulk Album Reassignment Bar */}
+      {selectedActiveIds.length > 0 ? (
+        <div className="bulk-bar">
+          <div className="row-wrap" style={{ gap: 8 }}>
+            <span className="badge cyan">{selectedActiveIds.length} active selected</span>
+            <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
+              Change Bunkr upload album before these runners finish encoding
+            </span>
+          </div>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => openAlbumPicker(selectedActiveIds)}
+            >
+              <FolderInput size={13} /> Change Album ({selectedActiveIds.length})
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setSelectedIds(new Set())}
+              aria-label="Clear selection"
+            >
+              <X size={13} /> Clear
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Jobs List */}
       {jobs.length === 0 ? (
@@ -279,6 +425,8 @@ export function JobsView({
                 : 0;
             const allLinks = job.files.map((f) => f.url).filter(Boolean);
 
+            const isSelected = active && selectedIds.has(job.id);
+
             return (
               <article
                 key={job.id}
@@ -290,12 +438,22 @@ export function JobsView({
                       : job.status === 'failed'
                         ? 'is-failed'
                         : 'is-cancelled'
-                }`}
+                }${isSelected ? ' is-selected' : ''}`}
               >
                 {/* Header */}
                 <div className="row-between" style={{ alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div className="row-wrap" style={{ gap: 6, marginBottom: 4 }}>
+                      {active ? (
+                        <input
+                          type="checkbox"
+                          className="job-select-chk"
+                          checked={isSelected}
+                          onChange={() => toggleSelectJob(job.id)}
+                          aria-label={`Select runner ${job.title}`}
+                          title="Select runner for bulk album change"
+                        />
+                      ) : null}
                       {active ? (
                         <span className="badge cyan">
                           <span className="dot live" /> {job.status}
@@ -330,7 +488,32 @@ export function JobsView({
 
                   {/* Action Buttons */}
                   <div className="row-wrap" style={{ gap: 5 }}>
-                    {job.album_url ? (
+                    {active ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={isBusy}
+                          onClick={() => openAlbumPicker([job.id], job)}
+                          title="Change Bunkr album destination for this running job"
+                        >
+                          <FolderInput size={11} />
+                          {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Set Album')}
+                        </button>
+                        {job.album_url ? (
+                          <a
+                            href={job.album_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="btn btn-xs btn-ghost"
+                            title={`Open ${job.album_name || 'album'} on Bunkr`}
+                            aria-label="Open Bunkr album"
+                          >
+                            <ExternalLink size={10} />
+                          </a>
+                        ) : null}
+                      </>
+                    ) : job.album_url ? (
                       <a href={job.album_url} target="_blank" rel="noreferrer" className="btn btn-xs">
                         <FolderOpen size={11} />
                         {job.album_name || 'Album'}
@@ -533,6 +716,121 @@ export function JobsView({
           })}
         </div>
       )}
+
+      {/* Single / Bulk Active Job Album Modal */}
+      <Modal
+        open={Boolean(albumTargetIds && albumTargetIds.length > 0)}
+        onClose={() => { if (!savingAlbum) setAlbumTargetIds(null); }}
+        title={
+          albumTargetIds && albumTargetIds.length > 1
+            ? `Change Bunkr Album (${albumTargetIds.length} runners)`
+            : 'Change Bunkr Album Destination'
+        }
+        footer={
+          <>
+            <button type="button" className="btn" disabled={savingAlbum} onClick={() => setAlbumTargetIds(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={savingAlbum || (albumMode === 'existing' && !albumId) || (albumMode === 'create_new' && !newAlbumName.trim())}
+              onClick={() => void applyAlbumChange()}
+            >
+              {savingAlbum ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+              {savingAlbum ? 'Saving…' : 'Apply Destination'}
+            </button>
+          </>
+        }
+      >
+        <div className="stack-md">
+          <div className="row-between">
+            <div className="segmented">
+              {(
+                [
+                  ['none', 'No Album'],
+                  ['existing', 'Existing'],
+                  ['create_new', 'New Album'],
+                ] as const
+              ).map(([m, lbl]) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`seg-btn accent ${albumMode === m ? 'active' : ''}`}
+                  onClick={() => setAlbumMode(m)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              disabled={refreshingAlbums}
+              onClick={async () => {
+                setRefreshingAlbums(true);
+                try { await onRefreshAlbums(); } finally { setRefreshingAlbums(false); }
+              }}
+            >
+              <RefreshCw size={11} className={refreshingAlbums ? 'spin' : ''} /> Refresh
+            </button>
+          </div>
+
+          {albumMode === 'existing' ? (
+            <div className="field">
+              <label htmlFor="job-album-select" className="field-label">Target Bunkr Album</label>
+              <select
+                id="job-album-select"
+                className="select"
+                value={albumId}
+                onChange={(e) => setAlbumId(e.target.value)}
+              >
+                <option value="">Select album…</option>
+                {albums.map((a) => (
+                  <option key={a.id} value={String(a.id)}>
+                    {a.name} ({a.uploads ?? 0} files)
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+
+          {albumMode === 'create_new' ? (
+            <div className="stack-sm">
+              <div className="field">
+                <label htmlFor="job-album-new-name" className="field-label">New Album Name</label>
+                <input
+                  id="job-album-new-name"
+                  type="text"
+                  className="input"
+                  placeholder="e.g. ASMR Favorites"
+                  value={newAlbumName}
+                  autoFocus
+                  onChange={(e) => setNewAlbumName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newAlbumName.trim() && !savingAlbum) {
+                      e.preventDefault();
+                      void applyAlbumChange();
+                    }
+                  }}
+                />
+              </div>
+              <label className="check-row" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={newAlbumPublic}
+                  onChange={(e) => setNewAlbumPublic(e.target.checked)}
+                />
+                <span>Make new album public on Bunkr</span>
+              </label>
+            </div>
+          ) : null}
+
+          <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+            Runners automatically re-check their assigned album right before uploading to Bunkr (takes effect on all queued, downloading, probing, and encoding jobs started on this version).
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -18,6 +18,10 @@ import {
   HardDrive,
   FileVideo,
   Radar,
+  Pencil,
+  Check,
+  X,
+  RotateCcw,
 } from 'lucide-react';
 import {
   BUILTIN_PRESETS,
@@ -57,6 +61,7 @@ interface ComposerViewProps {
   onDeletePreset: (id: string) => Promise<void>;
   albums: BunkrAlbum[];
   onRefreshAlbums: () => Promise<void>;
+  onAlbumCreated?: (album: BunkrAlbum) => void;
   bunkrHealth: BunkrHealth | null;
   runnerCores: number;
   prefillUrl?: string | null;
@@ -73,6 +78,7 @@ export function ComposerView({
   onDeletePreset,
   albums,
   onRefreshAlbums,
+  onAlbumCreated,
   bunkrHealth,
   runnerCores,
   prefillUrl,
@@ -88,6 +94,9 @@ export function ComposerView({
   const [preflights, setPreflights] = useState<Array<PreflightItemResult & { inspectionId?: string }>>([]);
   const [overrideErrors, setOverrideErrors] = useState<Record<string, boolean>>({});
   const [selectedByUrl, setSelectedByUrl] = useState<Record<string, Set<string>>>({});
+  const [customNameByUrl, setCustomNameByUrl] = useState<Record<string, string>>({});
+  const [customFileNames, setCustomFileNames] = useState<Record<string, Record<string, string>>>({});
+  const [editingNameKey, setEditingNameKey] = useState<string | null>(null);
   const [remoteInspections, setRemoteInspections] = useState<Record<string, InspectionResponse>>({});
   const [localTorrents, setLocalTorrents] = useState<LocalTorrentEntry[]>([]);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -328,6 +337,49 @@ export function ComposerView({
     );
   }
 
+  function setFileCustomName(scopeKey: string, fileId: string, rawVal: string) {
+    setCustomFileNames((prev) => {
+      const cur = { ...(prev[scopeKey] || {}) };
+      if (rawVal) {
+        cur[fileId] = rawVal;
+      } else {
+        delete cur[fileId];
+      }
+      if (Object.keys(cur).length === 0) {
+        const next = { ...prev };
+        delete next[scopeKey];
+        return next;
+      }
+      return { ...prev, [scopeKey]: cur };
+    });
+  }
+
+  function resetScopeFileNames(scopeKey: string) {
+    setCustomFileNames((prev) => {
+      if (!prev[scopeKey]) return prev;
+      const next = { ...prev };
+      delete next[scopeKey];
+      return next;
+    });
+  }
+
+  function defaultStemForRename(name: string): string {
+    const trimmed = name.trim();
+    const dot = trimmed.lastIndexOf('.');
+    if (dot > 0) {
+      const ext = trimmed.slice(dot).toLowerCase();
+      if (/^\.(mp4|m4v|mkv|webm|mov|avi|wmv|flv|ts|m2ts|mts|mpg|mpeg|m4a|opus|ogg|flac|mp3|wav|aac|zip|7z|rar)$/.test(ext)) {
+        return trimmed.slice(0, dot);
+      }
+    }
+    return trimmed;
+  }
+
+  function formatOutputPreview(custom: string, fallbackExt: string): string {
+    const stem = defaultStemForRename(custom);
+    return `${stem}.${fallbackExt}`;
+  }
+
   // Build final dispatch items
   const dispatchItems = useMemo(() => {
     const out: Array<{
@@ -337,6 +389,8 @@ export function ComposerView({
       selectedFiles?: string;
       inspectionId?: string;
       knownSizeBytes?: number | null;
+      customName?: string;
+      fileNames?: Record<string, string>;
     }> = [];
 
     const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
@@ -360,6 +414,7 @@ export function ComposerView({
       const baseTitle = (rem?.status === 'ready' ? rem.title : pf?.filename) || 'Video';
       const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
       const inspId = rem?.status === 'ready' ? rem.id : pf?.inspectionId;
+      const scopedRenames = customFileNames[url] || {};
 
       if (files?.length && sel) {
         if (sel.size === 0) continue;
@@ -367,28 +422,40 @@ export function ComposerView({
         for (const grp of groups) {
           if (grp.files.length === 1) {
             const f = grp.files[0];
+            const renamed = (scopedRenames[f.id] || '').trim();
             if (f.directUrl) {
               out.push({
                 url: f.directUrl,
-                title: f.name,
+                title: renamed || f.name,
                 sourceType: baseType,
                 knownSizeBytes: f.sizeBytes ?? null,
+                customName: renamed || undefined,
               });
             } else {
               out.push({
                 url,
-                title: f.name,
+                title: renamed || f.name,
                 sourceType: baseType,
                 selectedFiles: files.length === 1 ? undefined : f.id,
                 inspectionId: inspId,
                 knownSizeBytes: f.sizeBytes ?? null,
+                customName: renamed || undefined,
               });
             }
           } else {
+            const grpRenames: Record<string, string> = {};
+            for (const gf of grp.files) {
+              const rn = (scopedRenames[gf.id] || '').trim();
+              if (rn) {
+                grpRenames[gf.name] = rn;
+                if (gf.path && gf.path !== gf.name) grpRenames[gf.path] = rn;
+              }
+            }
+            const firstLabel = (scopedRenames[grp.files[0].id] || '').trim() || grp.files[0].name;
             const label =
               grp.groupedSmallCount === grp.files.length
                 ? `${baseTitle} (${grp.files.length} small files)`
-                : `${grp.files[0].name} (+${grp.files.length - 1} small)`;
+                : `${firstLabel} (+${grp.files.length - 1} small)`;
             out.push({
               url,
               title: label,
@@ -396,43 +463,69 @@ export function ComposerView({
               selectedFiles: grp.files.length < files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
               inspectionId: inspId,
               knownSizeBytes: grp.totalBytes,
+              fileNames: Object.keys(grpRenames).length > 0 ? grpRenames : undefined,
             });
           }
         }
         continue;
       }
 
+      const singleRename = (customNameByUrl[url] || '').trim();
       out.push({
         url,
-        title: baseTitle,
+        title: singleRename || baseTitle,
         sourceType: baseType,
         inspectionId: inspId,
         knownSizeBytes: pf?.sizeBytes ?? rem?.total_size_bytes ?? null,
+        customName: singleRename || undefined,
       });
     }
 
     for (const lt of localTorrents) {
       if (lt.selectedIds.size === 0) continue;
+      const ltRenames = customFileNames[lt.id] || {};
       const { groups } = packFilesIntoRunners(lt.files, lt.selectedIds);
       for (const grp of groups) {
-        const label =
-          grp.files.length === 1
-            ? grp.files[0].name
-            : grp.groupedSmallCount === grp.files.length
+        if (grp.files.length === 1) {
+          const f = grp.files[0];
+          const renamed = (ltRenames[f.id] || '').trim();
+          out.push({
+            url: lt.sourceUrl,
+            title: renamed || f.name,
+            sourceType: 'torrent',
+            selectedFiles: lt.files.length > 1 ? f.id : 'all',
+            inspectionId: lt.id,
+            knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
+            customName: renamed || undefined,
+          });
+        } else {
+          const grpRenames: Record<string, string> = {};
+          for (const gf of grp.files) {
+            const rn = (ltRenames[gf.id] || '').trim();
+            if (rn) {
+              grpRenames[gf.name] = rn;
+              if (gf.path && gf.path !== gf.name) grpRenames[gf.path] = rn;
+            }
+          }
+          const firstLabel = (ltRenames[grp.files[0].id] || '').trim() || grp.files[0].name;
+          const label =
+            grp.groupedSmallCount === grp.files.length
               ? `${lt.title} (${grp.files.length} small files)`
-              : `${grp.files[0].name} (+${grp.files.length - 1} small)`;
-        out.push({
-          url: lt.sourceUrl,
-          title: label,
-          sourceType: 'torrent',
-          selectedFiles: grp.files.length < lt.files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
-          inspectionId: lt.id,
-          knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
-        });
+              : `${firstLabel} (+${grp.files.length - 1} small)`;
+          out.push({
+            url: lt.sourceUrl,
+            title: label,
+            sourceType: 'torrent',
+            selectedFiles: grp.files.length < lt.files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
+            inspectionId: lt.id,
+            knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
+            fileNames: Object.keys(grpRenames).length > 0 ? grpRenames : undefined,
+          });
+        }
       }
     }
     return out;
-  }, [parsedUrls, preflights, overrideErrors, remoteInspections, selectedByUrl, localTorrents]);
+  }, [parsedUrls, preflights, overrideErrors, remoteInspections, selectedByUrl, localTorrents, customNameByUrl, customFileNames]);
 
   async function handleDispatch() {
     if (!dispatchItems.length) {
@@ -460,12 +553,36 @@ export function ComposerView({
         newAlbumPublic: state.newAlbumPublic,
         maxParallel: state.maxParallel,
       });
+      if (res.createdAlbum) {
+        onAlbumCreated?.(res.createdAlbum);
+      } else if (state.albumMode === 'create_new' && res.album?.id) {
+        onAlbumCreated?.({
+          id: Number(res.album.id) || 0,
+          name: res.album.name || state.newAlbumName.trim(),
+          identifier: '',
+          url: res.album.url || 'https://dash.bunkr.cr/dashboard',
+          public: state.newAlbumPublic,
+          uploads: 0,
+          size: 0,
+        });
+      }
       if (res.album) void onRefreshAlbums();
+      if (state.albumMode === 'create_new' && res.album?.id) {
+        onStateChange({
+          ...state,
+          albumMode: 'existing',
+          albumId: String(res.album.id),
+          newAlbumName: '',
+        });
+      }
       setUrlsText('');
       setPreflights([]);
       setLocalTorrents([]);
       setRemoteInspections({});
       setSelectedByUrl({});
+      setCustomNameByUrl({});
+      setCustomFileNames({});
+      setEditingNameKey(null);
       setOverrideErrors({});
       setCookies('');
       notify(`Dispatched ${res.jobIds.length} compression job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
@@ -609,13 +726,71 @@ export function ComposerView({
                           <HelpCircle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
                         )}
                         <span className="badge">{sourceLabel(pf.sourceType)}</span>
-                        <span
-                          className="mono"
-                          style={{ fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 420 }}
-                          title={pf.filename || pf.normalizedUrl}
-                        >
-                          {rem?.status === 'ready' ? rem.title : pf.filename || pf.normalizedUrl}
-                        </span>
+                        {!(pickerFiles && pickerFiles.length > 0) && editingNameKey === `url::${pf.normalizedUrl}` ? (
+                          <div className="row" style={{ gap: 4, flex: '1 1 220px', maxWidth: 440 }}>
+                            <input
+                              type="text"
+                              className="input mono file-rename-input"
+                              aria-label="Custom output filename"
+                              placeholder={defaultStemForRename(pf.filename || 'video')}
+                              value={customNameByUrl[pf.normalizedUrl] ?? ''}
+                              autoFocus
+                              onChange={(e) =>
+                                setCustomNameByUrl((prev) => ({ ...prev, [pf.normalizedUrl]: e.target.value }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingNameKey(null);
+                                }
+                              }}
+                              onBlur={() => setEditingNameKey(null)}
+                            />
+                            <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                              .{state.config.container}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost file-rename-btn"
+                              title="Done renaming"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => setEditingNameKey(null)}
+                            >
+                              <Check size={11} />
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 600,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                maxWidth: 420,
+                                color: !(pickerFiles && pickerFiles.length > 0) && customNameByUrl[pf.normalizedUrl]?.trim()
+                                  ? 'var(--accent-bright)'
+                                  : undefined,
+                              }}
+                              title={
+                                !(pickerFiles && pickerFiles.length > 0) && customNameByUrl[pf.normalizedUrl]?.trim()
+                                  ? `Output: ${formatOutputPreview(customNameByUrl[pf.normalizedUrl], state.config.container)} (original: ${pf.filename || pf.normalizedUrl})`
+                                  : pf.filename || pf.normalizedUrl
+                              }
+                            >
+                              {!(pickerFiles && pickerFiles.length > 0) && customNameByUrl[pf.normalizedUrl]?.trim()
+                                ? formatOutputPreview(customNameByUrl[pf.normalizedUrl], state.config.container)
+                                : rem?.status === 'ready'
+                                  ? rem.title
+                                  : pf.filename || pf.normalizedUrl}
+                            </span>
+                            {!(pickerFiles && pickerFiles.length > 0) && customNameByUrl[pf.normalizedUrl]?.trim() ? (
+                              <span className="badge green">renamed</span>
+                            ) : null}
+                          </>
+                        )}
                         {pf.sizeBytes ? <span className="badge cyan">{fmtBytes(pf.sizeBytes)}</span> : null}
                         {pf.durationSec ? <span className="badge">{fmtDuration(pf.durationSec)}</span> : null}
                         {pf.needsDiskCleanup ? (
@@ -626,6 +801,42 @@ export function ComposerView({
                       </div>
 
                       <div className="row" style={{ gap: 6 }}>
+                        {!(pickerFiles && pickerFiles.length > 0) && (pf.status !== 'error' || overrideErrors[pf.normalizedUrl]) ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              title="Rename output file"
+                              onClick={() => {
+                                if (!customNameByUrl[pf.normalizedUrl] && pf.filename) {
+                                  setCustomNameByUrl((prev) => ({
+                                    ...prev,
+                                    [pf.normalizedUrl]: defaultStemForRename(pf.filename || ''),
+                                  }));
+                                }
+                                setEditingNameKey(`url::${pf.normalizedUrl}`);
+                              }}
+                            >
+                              <Pencil size={11} /> Rename
+                            </button>
+                            {customNameByUrl[pf.normalizedUrl]?.trim() ? (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                title="Reset to original filename"
+                                onClick={() =>
+                                  setCustomNameByUrl((prev) => {
+                                    const next = { ...prev };
+                                    delete next[pf.normalizedUrl];
+                                    return next;
+                                  })
+                                }
+                              >
+                                <RotateCcw size={10} />
+                              </button>
+                            ) : null}
+                          </>
+                        ) : null}
                         {pf.needsRemoteInspect && rem?.status !== 'ready' ? (
                           <button
                             type="button"
@@ -682,6 +893,8 @@ export function ComposerView({
 
                     {pickerFiles && pickerFiles.length > 0 ? (() => {
                       const packed = selSet ? packFilesIntoRunners(pickerFiles, selSet) : { groups: [], smallGroupedTotal: 0 };
+                      const scopeMap = customFileNames[pf.normalizedUrl] || {};
+                      const renamedCount = Object.values(scopeMap).filter((v) => v.trim()).length;
                       return (
                       <div className="file-picker-box">
                         <div className="file-picker-bar">
@@ -694,8 +907,16 @@ export function ComposerView({
                                 {packed.smallGroupedTotal > 0 ? ` (${packed.smallGroupedTotal} <200MB grouped)` : ''}
                               </span>
                             ) : null}
+                            {renamedCount > 0 ? (
+                              <span style={{ color: 'var(--cyan)' }}>{` · ${renamedCount} renamed`}</span>
+                            ) : null}
                           </span>
                           <div className="row" style={{ gap: 4 }}>
+                            {renamedCount > 0 ? (
+                              <button type="button" className="btn btn-xs btn-ghost" onClick={() => resetScopeFileNames(pf.normalizedUrl)}>
+                                <RotateCcw size={10} /> Reset names
+                              </button>
+                            ) : null}
                             <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'videos')}>
                               Videos only
                             </button>
@@ -708,22 +929,99 @@ export function ComposerView({
                           </div>
                         </div>
                         <div className="file-picker-list">
-                          {pickerFiles.map((f) => (
-                            <label key={f.id} className="file-picker-row">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(selSet?.has(f.id))}
-                                onChange={() => toggleUrlFile(pf.normalizedUrl, f.id)}
-                              />
-                              <span className="file-picker-name" title={f.path}>{f.path}</span>
-                              {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
-                              {f.resolution ? <span className="badge">{f.resolution}</span> : null}
-                              {f.durationSec ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtDuration(f.durationSec)}</span> : null}
-                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
-                                {fmtBytes(f.sizeBytes)}
-                              </span>
-                            </label>
-                          ))}
+                          {pickerFiles.map((f) => {
+                            const rowKey = `file::${pf.normalizedUrl}::${f.id}`;
+                            const isEd = editingNameKey === rowKey;
+                            const customVal = (scopeMap[f.id] || '').trim();
+                            return (
+                              <div key={f.id} className="file-picker-row">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(selSet?.has(f.id))}
+                                  onChange={() => toggleUrlFile(pf.normalizedUrl, f.id)}
+                                  aria-label={`Select ${f.name}`}
+                                />
+                                {isEd ? (
+                                  <div className="row" style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                                    <input
+                                      type="text"
+                                      className="input mono file-rename-input"
+                                      aria-label={`Rename ${f.name}`}
+                                      placeholder={defaultStemForRename(f.name)}
+                                      value={scopeMap[f.id] ?? ''}
+                                      autoFocus
+                                      onChange={(e) => setFileCustomName(pf.normalizedUrl, f.id, e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === 'Escape') {
+                                          e.preventDefault();
+                                          setEditingNameKey(null);
+                                        }
+                                      }}
+                                      onBlur={() => setEditingNameKey(null)}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-xs file-rename-btn"
+                                      title="Done"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => setEditingNameKey(null)}
+                                    >
+                                      <Check size={11} />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span
+                                    className="file-picker-name"
+                                    style={{ color: customVal ? 'var(--accent-bright)' : undefined }}
+                                    title={customVal ? `Output: ${customVal} (original: ${f.path})` : f.path}
+                                    onClick={() => toggleUrlFile(pf.normalizedUrl, f.id)}
+                                  >
+                                    {customVal || f.path}
+                                    {customVal ? (
+                                      <span style={{ color: 'var(--text-3)', marginLeft: 6, fontSize: 10.5 }}>
+                                        (was {f.name})
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                )}
+                                {!isEd ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-xs file-rename-btn"
+                                      title="Rename output file"
+                                      aria-label={`Rename ${f.name}`}
+                                      onClick={() => {
+                                        if (!scopeMap[f.id]) {
+                                          setFileCustomName(pf.normalizedUrl, f.id, defaultStemForRename(f.name));
+                                        }
+                                        setEditingNameKey(rowKey);
+                                      }}
+                                    >
+                                      <Pencil size={10} />
+                                    </button>
+                                    {customVal ? (
+                                      <button
+                                        type="button"
+                                        className="btn btn-ghost btn-xs file-rename-btn"
+                                        title="Revert filename"
+                                        aria-label={`Revert ${f.name}`}
+                                        onClick={() => setFileCustomName(pf.normalizedUrl, f.id, '')}
+                                      >
+                                        <X size={10} />
+                                      </button>
+                                    ) : null}
+                                  </>
+                                ) : null}
+                                {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
+                                {f.resolution ? <span className="badge">{f.resolution}</span> : null}
+                                {f.durationSec ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtDuration(f.durationSec)}</span> : null}
+                                <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
+                                  {fmtBytes(f.sizeBytes)}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                       );
@@ -738,6 +1036,8 @@ export function ComposerView({
           {localTorrents.map((lt) => {
             const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
             const ltPacked = packFilesIntoRunners(lt.files, lt.selectedIds);
+            const ltScope = customFileNames[lt.id] || {};
+            const ltRenamedCount = Object.values(ltScope).filter((v) => v.trim()).length;
             return (
               <div key={lt.id} className="pf-item ready">
                 <div className="row-between">
@@ -750,7 +1050,10 @@ export function ComposerView({
                   <button
                     type="button"
                     className="btn btn-ghost btn-xs"
-                    onClick={() => setLocalTorrents((prev) => prev.filter((x) => x.id !== lt.id))}
+                    onClick={() => {
+                      setLocalTorrents((prev) => prev.filter((x) => x.id !== lt.id));
+                      resetScopeFileNames(lt.id);
+                    }}
                     aria-label="Remove torrent"
                   >
                     <Trash2 size={12} /> Remove
@@ -766,28 +1069,113 @@ export function ComposerView({
                           {ltPacked.smallGroupedTotal > 0 ? ` (${ltPacked.smallGroupedTotal} <200MB grouped)` : ''}
                         </span>
                       ) : null}
+                      {ltRenamedCount > 0 ? (
+                        <span style={{ color: 'var(--cyan)' }}>{` · ${ltRenamedCount} renamed`}</span>
+                      ) : null}
                     </span>
                     <div className="row" style={{ gap: 4 }}>
+                      {ltRenamedCount > 0 ? (
+                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => resetScopeFileNames(lt.id)}>
+                          <RotateCcw size={10} /> Reset names
+                        </button>
+                      ) : null}
                       <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'videos')}>Videos only</button>
                       <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'all')}>All</button>
                       <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'none')}>None</button>
                     </div>
                   </div>
                   <div className="file-picker-list">
-                    {lt.files.map((f) => (
-                      <label key={f.id} className="file-picker-row">
-                        <input
-                          type="checkbox"
-                          checked={lt.selectedIds.has(f.id)}
-                          onChange={() => toggleLocalTorrentFile(lt.id, f.id)}
-                        />
-                        <span className="file-picker-name" title={f.path}>{f.path}</span>
-                        {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
-                          {fmtBytes(f.sizeBytes)}
-                        </span>
-                      </label>
-                    ))}
+                    {lt.files.map((f) => {
+                      const rowKey = `file::${lt.id}::${f.id}`;
+                      const isEd = editingNameKey === rowKey;
+                      const customVal = (ltScope[f.id] || '').trim();
+                      return (
+                        <div key={f.id} className="file-picker-row">
+                          <input
+                            type="checkbox"
+                            checked={lt.selectedIds.has(f.id)}
+                            onChange={() => toggleLocalTorrentFile(lt.id, f.id)}
+                            aria-label={`Select ${f.name}`}
+                          />
+                          {isEd ? (
+                            <div className="row" style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                              <input
+                                type="text"
+                                className="input mono file-rename-input"
+                                aria-label={`Rename ${f.name}`}
+                                placeholder={defaultStemForRename(f.name)}
+                                value={ltScope[f.id] ?? ''}
+                                autoFocus
+                                onChange={(e) => setFileCustomName(lt.id, f.id, e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === 'Escape') {
+                                    e.preventDefault();
+                                    setEditingNameKey(null);
+                                  }
+                                }}
+                                onBlur={() => setEditingNameKey(null)}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs file-rename-btn"
+                                title="Done"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => setEditingNameKey(null)}
+                              >
+                                <Check size={11} />
+                              </button>
+                            </div>
+                          ) : (
+                            <span
+                              className="file-picker-name"
+                              style={{ color: customVal ? 'var(--accent-bright)' : undefined }}
+                              title={customVal ? `Output: ${customVal} (original: ${f.path})` : f.path}
+                              onClick={() => toggleLocalTorrentFile(lt.id, f.id)}
+                            >
+                              {customVal || f.path}
+                              {customVal ? (
+                                <span style={{ color: 'var(--text-3)', marginLeft: 6, fontSize: 10.5 }}>
+                                  (was {f.name})
+                                </span>
+                              ) : null}
+                            </span>
+                          )}
+                          {!isEd ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs file-rename-btn"
+                                title="Rename output file"
+                                aria-label={`Rename ${f.name}`}
+                                onClick={() => {
+                                  if (!ltScope[f.id]) {
+                                    setFileCustomName(lt.id, f.id, defaultStemForRename(f.name));
+                                  }
+                                  setEditingNameKey(rowKey);
+                                }}
+                              >
+                                <Pencil size={10} />
+                              </button>
+                              {customVal ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-xs file-rename-btn"
+                                  title="Revert filename"
+                                  aria-label={`Revert ${f.name}`}
+                                  onClick={() => setFileCustomName(lt.id, f.id, '')}
+                                >
+                                  <X size={10} />
+                                </button>
+                              ) : null}
+                            </>
+                          ) : null}
+                          {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
+                            {fmtBytes(f.sizeBytes)}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>

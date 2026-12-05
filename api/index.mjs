@@ -124,6 +124,21 @@ async function encryptPayloadAesGcm(obj, secretB64) {
   combined.set(ct, 12);
   return toBase64Url(combined);
 }
+async function decryptPayloadAesGcm(token, secretB64) {
+  const keyBytes = fromBase64(secretB64);
+  if (keyBytes.length !== 32) {
+    throw new Error("PAYLOAD_SECRET must be 32 bytes base64");
+  }
+  const combined = fromBase64Url(token);
+  if (combined.length < 28) {
+    throw new Error("Encrypted payload truncated");
+  }
+  const iv = combined.slice(0, 12);
+  const ct = combined.slice(12);
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
+  const ptBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+  return JSON.parse(td.decode(new Uint8Array(ptBuf)));
+}
 var SESSION_COOKIE_NAME = "squash_session";
 var COOKIE_MAX_AGE_SEC = 400 * 24 * 60 * 60;
 var TOKEN_TTL_SEC = 10 * 365 * 24 * 60 * 60;
@@ -1664,6 +1679,18 @@ async function handleWebhook(ctx, path) {
     await env.DB.prepare("UPDATE job_payloads SET fetch_count = fetch_count + 1 WHERE id = ?").bind(id).run();
     return json({ ok: true, payload: row.payload_enc });
   }
+  const mDest = path.match(/^\/api\/webhook\/destination\/([A-Za-z0-9_-]+)$/);
+  if (request.method === "GET" && mDest) {
+    const row = await env.DB.prepare("SELECT album_id, album_name, album_url, status FROM jobs WHERE id = ?").bind(mDest[1]).first();
+    if (!row) return errorJson("Job not found", 404);
+    return json({
+      ok: true,
+      album_id: row.album_id ?? null,
+      album_name: row.album_name ?? null,
+      album_url: row.album_url ?? null,
+      status: row.status
+    });
+  }
   const mTor = path.match(/^\/api\/webhook\/torrent\/([A-Za-z0-9_-]+)$/);
   if (request.method === "GET" && mTor) {
     const row = await env.DB.prepare("SELECT torrent_b64 FROM inspections WHERE id = ?").bind(mTor[1]).first();
@@ -1714,6 +1741,7 @@ async function handleWebhook(ctx, path) {
     const status = d.status === "completed" ? "completed" : "failed";
     const ts = nowIso();
     const files = Array.isArray(d.files) ? d.files : [];
+    const albumSynced = d.album_synced === true;
     await env.DB.prepare(
       `UPDATE jobs SET
         status = ?,
@@ -1731,9 +1759,9 @@ async function handleWebhook(ctx, path) {
         probe_est_json = COALESCE(?, probe_est_json),
         destination = COALESCE(?, destination),
         release_tag = COALESCE(?, release_tag),
-        album_id = COALESCE(?, album_id),
-        album_name = COALESCE(?, album_name),
-        album_url = COALESCE(?, album_url),
+        album_id = CASE WHEN ? = 1 THEN ? ELSE COALESCE(?, album_id) END,
+        album_name = CASE WHEN ? = 1 THEN ? ELSE COALESCE(?, album_name) END,
+        album_url = CASE WHEN ? = 1 THEN ? ELSE COALESCE(?, album_url) END,
         gh_run_id = COALESCE(?, gh_run_id),
         gh_run_url = COALESCE(?, gh_run_url),
         gh_duration_sec = COALESCE(?, gh_duration_sec),
@@ -1756,8 +1784,14 @@ async function handleWebhook(ctx, path) {
       d.probe_est ? JSON.stringify(d.probe_est) : null,
       typeof d.destination === "string" ? d.destination : null,
       typeof d.release_tag === "string" ? d.release_tag : null,
+      albumSynced ? 1 : 0,
       d.album_id ? String(d.album_id) : null,
+      d.album_id ? String(d.album_id) : null,
+      albumSynced ? 1 : 0,
       d.album_name ? String(d.album_name) : null,
+      d.album_name ? String(d.album_name) : null,
+      albumSynced ? 1 : 0,
+      d.album_url ? String(d.album_url) : null,
       d.album_url ? String(d.album_url) : null,
       typeof d.gh_run_id === "number" ? d.gh_run_id : null,
       typeof d.gh_run_url === "string" ? d.gh_run_url : null,
@@ -2202,6 +2236,7 @@ var onRequest = async (ctx) => {
       let albumId = null;
       let albumName = null;
       let albumUrl = null;
+      let createdAlbum = null;
       const mode = body.albumMode || "none";
       if (mode === "existing" && body.albumId) {
         albumId = String(body.albumId);
@@ -2211,6 +2246,7 @@ var onRequest = async (ctx) => {
         const autoTitle = mode === "create_new" && body.newAlbumName?.trim() ? body.newAlbumName.trim() : `Batch \xB7 ${items[0].title || filenameFromUrl(items[0].url)}`.slice(0, 80);
         try {
           const created = await bunkrCreateAlbum(env, autoTitle, "Created by Squash Video Compressor", Boolean(body.newAlbumPublic));
+          createdAlbum = created;
           albumId = String(created.id);
           albumName = created.name;
           albumUrl = created.url;
@@ -2227,7 +2263,22 @@ var onRequest = async (ctx) => {
       for (const item of items) {
         const srcUrl = String(item.url).trim();
         const stype = item.sourceType && item.sourceType !== "auto" ? item.sourceType : classifySourceUrl(srcUrl, config.sourceOverride || "auto");
-        const title = (item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
+        const itemCustomName = typeof item.customName === "string" ? item.customName.trim().slice(0, 180) : "";
+        const cleanFileNames = {};
+        if (item.fileNames && typeof item.fileNames === "object") {
+          for (const [k, v] of Object.entries(item.fileNames)) {
+            const ck = String(k || "").trim().slice(0, 240);
+            const cv = typeof v === "string" ? v.trim().slice(0, 180) : "";
+            if (ck && cv) cleanFileNames[ck] = cv;
+          }
+        }
+        const hasFileNames = Object.keys(cleanFileNames).length > 0;
+        const itemConfig = {
+          ...config,
+          ...itemCustomName ? { customName: itemCustomName } : {},
+          ...hasFileNames ? { fileNames: cleanFileNames } : {}
+        };
+        const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId("j");
         const urlHash = await sha256Hex(srcUrl);
         await env.DB.prepare(
@@ -2244,7 +2295,7 @@ var onRequest = async (ctx) => {
           stype,
           presetId,
           presetName,
-          JSON.stringify(config),
+          JSON.stringify(itemConfig),
           albumId,
           albumName,
           albumUrl,
@@ -2260,7 +2311,8 @@ var onRequest = async (ctx) => {
             title,
             source_url: srcUrl,
             source_type: stype,
-            config,
+            config: itemConfig,
+            file_names: hasFileNames ? cleanFileNames : null,
             cookies: body.cookies?.trim() || null,
             selected_files: item.selectedFiles || null,
             inspection_id: item.inspectionId || null,
@@ -2292,7 +2344,86 @@ var onRequest = async (ctx) => {
           ok: true,
           batchId,
           jobIds: createdJobIds,
-          album: albumId ? { id: albumId, name: albumName, url: albumUrl } : null
+          album: albumId ? { id: albumId, name: albumName, url: albumUrl } : null,
+          createdAlbum
+        }),
+        slidingCookie
+      );
+    }
+    if (path === "/api/jobs/album" && request.method === "PATCH") {
+      const body = await readJsonBody(request);
+      const jobIds = Array.from(
+        new Set((body.jobIds || []).map((id) => String(id || "").trim()).filter((id) => /^[A-Za-z0-9_-]{4,64}$/.test(id)))
+      ).slice(0, 100);
+      if (!jobIds.length) return errorJson("Select at least one active job");
+      const mode = body.albumMode || "none";
+      let albumId = null;
+      let albumName = null;
+      let albumUrl = null;
+      let createdAlbum = null;
+      if (mode === "existing") {
+        const rawId = String(body.albumId || "").trim();
+        if (!rawId) return errorJson("Select a target Bunkr album");
+        albumId = rawId;
+        albumName = body.albumName?.trim() || null;
+        albumUrl = body.albumUrl?.trim() || null;
+        if (!albumName || !albumUrl) {
+          const allAlbums = await bunkrListAlbums(env).catch(() => []);
+          const found = allAlbums.find((a) => String(a.id) === rawId);
+          if (found) {
+            albumName = albumName || found.name;
+            albumUrl = albumUrl || found.url;
+          }
+        }
+      } else if (mode === "create_new") {
+        const name = (body.newAlbumName || "").trim();
+        if (!name) return errorJson("Enter a name for the new Bunkr album");
+        try {
+          createdAlbum = await bunkrCreateAlbum(env, name, "Created by Squash Video Compressor", Boolean(body.newAlbumPublic));
+          albumId = String(createdAlbum.id);
+          albumName = createdAlbum.name;
+          albumUrl = createdAlbum.url;
+        } catch (err) {
+          return errorJson(`Could not create Bunkr album: ${err instanceof Error ? err.message : "error"}`, 502);
+        }
+      }
+      const ts = nowIso();
+      const updatedIds = [];
+      const uploadingIds = [];
+      const skippedIds = [];
+      for (const jid of jobIds) {
+        const row = await env.DB.prepare("SELECT id, status FROM jobs WHERE id = ?").bind(jid).first();
+        if (!row || ["completed", "failed", "cancelled"].includes(row.status)) {
+          skippedIds.push(jid);
+          continue;
+        }
+        await env.DB.prepare(
+          `UPDATE jobs SET album_id = ?, album_name = ?, album_url = ?, updated_at = ?
+           WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`
+        ).bind(albumId, albumName, albumUrl, ts, jid).run();
+        updatedIds.push(jid);
+        if (row.status === "uploading") uploadingIds.push(jid);
+        const pRow = await env.DB.prepare("SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = ?").bind(jid, "job").first();
+        if (pRow?.payload_enc) {
+          try {
+            const dec = await decryptPayloadAesGcm(pRow.payload_enc, env.PAYLOAD_SECRET);
+            dec.album_id = albumId;
+            dec.album_name = albumName;
+            dec.album_url = albumUrl;
+            const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+            await env.DB.prepare("UPDATE job_payloads SET payload_enc = ? WHERE id = ?").bind(reEnc, jid).run();
+          } catch {
+          }
+        }
+      }
+      return withCookie(
+        json({
+          ok: true,
+          updatedIds,
+          uploadingIds,
+          skippedIds,
+          album: albumId ? { id: albumId, name: albumName, url: albumUrl } : null,
+          createdAlbum
         }),
         slidingCookie
       );
@@ -2351,6 +2482,7 @@ var onRequest = async (ctx) => {
           source_url: String(orig.source_url),
           source_type: String(orig.source_type),
           config: nextCfg,
+          file_names: nextCfg.fileNames || null,
           cookies: body.cookies?.trim() || null,
           selected_files: orig.selected_files ?? null,
           inspection_id: orig.inspection_id ?? null,

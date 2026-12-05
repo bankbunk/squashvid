@@ -654,6 +654,22 @@ def _run_ffmpeg_with_progress(
         raise RuntimeError(f"FFmpeg failed (exit {rc}): {stderr_text.strip()[-400:]}")
 
 
+KNOWN_MEDIA_EXTS = {
+    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts",
+    ".mts", ".mpg", ".mpeg", ".vob", ".ogv", ".3gp", ".divx", ".rmvb", ".asf", ".f4v",
+    ".m4a", ".opus", ".ogg", ".flac", ".mp3", ".wav", ".aac", ".wma", ".alac",
+    ".zip", ".7z", ".rar", ".tar", ".gz",
+}
+
+
+def strip_known_media_ext(name: str) -> str:
+    """Strip extension only when it is a known media/archive suffix so names like 'Pt. 2 v1.5' stay intact."""
+    stem, ext = os.path.splitext(name.strip())
+    if stem and ext.lower() in KNOWN_MEDIA_EXTS:
+        return stem
+    return name.strip()
+
+
 def encode_video(
     input_path: str,
     out_dir: str,
@@ -669,7 +685,7 @@ def encode_video(
     container = resolve_container(config)
     vcodec = config.get("videoCodec", "libx265")
     dur = effective_duration(info, config)
-    safe_stem = sanitize_filename(os.path.splitext(base_name)[0])
+    safe_stem = sanitize_filename(strip_known_media_ext(base_name))
     out_path = os.path.join(out_dir, f"{safe_stem}.{container}")
     if os.path.abspath(out_path) == os.path.abspath(input_path):
         out_path = os.path.join(out_dir, f"{safe_stem}_compressed.{container}")

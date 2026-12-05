@@ -33,6 +33,40 @@ from webhook import WebhookClient
 MAX_JOB_BUDGET_SEC = 280 * 60  # Leave ~65m cushion inside 345m timeout for upload & variance
 
 
+def _lookup_custom_file_name(file_names: dict[str, str], orig_name: str) -> str | None:
+    """Match a downloaded file basename against user-supplied per-file rename mapping."""
+    if not file_names:
+        return None
+    san = sanitize_filename(orig_name)
+    stem = os.path.splitext(orig_name)[0]
+    san_stem = os.path.splitext(san)[0]
+    candidates = [orig_name, san, orig_name.lower(), san.lower(), stem.lower(), san_stem.lower()]
+    norm_map: dict[str, str] = {}
+    for k, v in file_names.items():
+        val = str(v or "").strip()
+        if not val:
+            continue
+        ks = str(k or "").strip()
+        if not ks:
+            continue
+        norm_map[ks] = val
+        norm_map[ks.lower()] = val
+        sks = sanitize_filename(ks)
+        norm_map.setdefault(sks, val)
+        norm_map.setdefault(sks.lower(), val)
+        kb = os.path.basename(ks.replace("\\", "/"))
+        if kb:
+            norm_map.setdefault(kb, val)
+            norm_map.setdefault(kb.lower(), val)
+            skb = sanitize_filename(kb)
+            norm_map.setdefault(skb, val)
+            norm_map.setdefault(skb.lower(), val)
+    for c in candidates:
+        if c in norm_map:
+            return norm_map[c]
+    return None
+
+
 def _upload_to_github_release(
     file_paths: list[str],
     job_id: str,
@@ -118,6 +152,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         chunk_mb: int = int(payload.get("bunkr_chunk_mb") or 50)
         job_title: str = payload.get("title") or "Video"
         known_size: int | None = payload.get("known_size_bytes")
+        raw_fn_map = payload.get("file_names") or config.get("fileNames") or {}
+        file_names_map: dict[str, str] = raw_fn_map if isinstance(raw_fn_map, dict) else {}
 
         # Mask sensitive inputs from logs (safe on public repos)
         mask_value(os.environ.get("GOFILE_TOKEN"))
@@ -128,6 +164,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         mask_value(album_name)
         mask_value(album_url)
         mask_value(config.get("customName"))
+        for _fk, _fv in file_names_map.items():
+            mask_value(str(_fk))
+            mask_value(str(_fv))
 
         source_type = detect_source_type(url, config.get("sourceOverride") or payload.get("source_type") or "auto")
         print(f"[job] id={job_id} type={source_type} cores={cores}", flush=True)
@@ -265,10 +304,16 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             orig_name = os.path.basename(src_path)
             mask_value(orig_name)
             in_size = os.path.getsize(src_path)
-            item_base = (
-                custom_name if (custom_name and total_items == 1)
-                else (f"{custom_name}_{idx:02d}{os.path.splitext(orig_name)[1]}" if custom_name else orig_name)
-            )
+            mapped_name = _lookup_custom_file_name(file_names_map, orig_name)
+            if mapped_name:
+                mask_value(mapped_name)
+                item_base = mapped_name
+            elif custom_name and total_items == 1:
+                item_base = custom_name
+            elif custom_name:
+                item_base = f"{custom_name}_{idx:02d}{os.path.splitext(orig_name)[1]}"
+            else:
+                item_base = orig_name
             item_out_dir = os.path.join(work_dir, f"out_{idx}")
             os.makedirs(item_out_dir, exist_ok=True)
             item_span = 68.0 / total_items  # 30% -> 98% across all files
@@ -410,7 +455,14 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             for p_idx, up_path in enumerate(files_to_upload, start=1):
                 up_size = os.path.getsize(up_path)
                 total_output_bytes += up_size
-                up_name = sanitize_filename(os.path.basename(up_path))
+                if not should_encode and (mapped_name or custom_name):
+                    orig_ext = os.path.splitext(orig_name)[1]
+                    chosen = mapped_name or (custom_name if total_items == 1 else f"{custom_name}_{idx:02d}")
+                    if orig_ext and not chosen.lower().endswith(orig_ext.lower()):
+                        chosen = f"{chosen}{orig_ext}"
+                    up_name = sanitize_filename(chosen)
+                else:
+                    up_name = sanitize_filename(os.path.basename(up_path))
                 mask_value(up_name)
                 up_base_pct = item_start_pct + item_span * (0.80 + 0.19 * ((p_idx - 1) / part_total))
 
@@ -437,6 +489,18 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     total_files_count=total_items,
                     force=True,
                 )
+
+                # Refresh Bunkr album destination from D1 in case user reassigned it mid-run
+                latest_dest = client.fetch_destination()
+                if latest_dest is not None:
+                    new_aid = latest_dest.get("album_id")
+                    if new_aid != album_id:
+                        album_id = new_aid
+                        album_name = latest_dest.get("album_name")
+                        album_url = latest_dest.get("album_url")
+                        mask_value(album_name)
+                        mask_value(album_url)
+                        print(f"[bunkr] destination updated before upload (album_set={bool(album_id)})", flush=True)
 
                 up_result: dict[str, Any] | None = None
                 dest_used = "bunkr"
@@ -516,6 +580,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             "album_id": album_id,
             "album_name": album_name,
             "album_url": album_url,
+            "album_synced": True,
             "gh_duration_sec": duration_wall,
             "warnings": warnings,
             "files": uploaded_records,

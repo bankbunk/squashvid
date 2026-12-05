@@ -94,6 +94,22 @@ export async function encryptPayloadAesGcm(obj: unknown, secretB64: string): Pro
   return toBase64Url(combined);
 }
 
+export async function decryptPayloadAesGcm<T = Record<string, unknown>>(token: string, secretB64: string): Promise<T> {
+  const keyBytes = fromBase64(secretB64);
+  if (keyBytes.length !== 32) {
+    throw new Error('PAYLOAD_SECRET must be 32 bytes base64');
+  }
+  const combined = fromBase64Url(token);
+  if (combined.length < 28) {
+    throw new Error('Encrypted payload truncated');
+  }
+  const iv = combined.slice(0, 12);
+  const ct = combined.slice(12);
+  const key = await crypto.subtle.importKey('raw', keyBytes as BufferSource, { name: 'AES-GCM' }, false, ['decrypt']);
+  const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+  return JSON.parse(td.decode(new Uint8Array(ptBuf))) as T;
+}
+
 // Persistent session token (400-day Chromium cookie max-age, sliding-renewed on every request)
 export const SESSION_COOKIE_NAME = 'squash_session';
 export const COOKIE_MAX_AGE_SEC = 400 * 24 * 60 * 60; // 34,560,000s (Chromium max)

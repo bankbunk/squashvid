@@ -66,6 +66,26 @@ class WebhookClient:
                 time.sleep(min(1.5 * attempt, 10.0) + random.uniform(0.15, 1.25))
         raise RuntimeError(f"Failed to fetch payload for {self.job_id}: {last_err}")
 
+    def fetch_destination(self) -> dict[str, Any] | None:
+        """Fetch latest Bunkr album destination from D1 right before upload (supports live reassignment)."""
+        path = f"/api/webhook/destination/{self.job_id}"
+        url = f"{self.base_url}{path}"
+        for attempt in range(1, 3):
+            try:
+                headers = self._signed_headers("GET", path, b"")
+                resp = self._session.get(url, headers=headers, timeout=15)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("ok"):
+                        return {
+                            "album_id": str(data["album_id"]).strip() if data.get("album_id") not in (None, "") else None,
+                            "album_name": str(data["album_name"]) if data.get("album_name") else None,
+                            "album_url": str(data["album_url"]) if data.get("album_url") else None,
+                        }
+            except Exception:
+                time.sleep(1.5 * attempt)
+        return None
+
     def fetch_torrent_bytes(self, inspection_id: str) -> bytes | None:
         """Download cached .torrent file bytes stored in Cloudflare D1."""
         path = f"/api/webhook/torrent/{inspection_id}"

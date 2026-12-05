@@ -203,6 +203,10 @@ export function App() {
     }
   }, [notify]);
 
+  const handleAlbumCreated = useCallback((album: BunkrAlbum) => {
+    setAlbums((prev) => (prev.some((a) => String(a.id) === String(album.id)) ? prev : [album, ...prev]));
+  }, []);
+
   const handleCreatePreset = useCallback(
     async (name: string, description: string, config: EncoderConfig) => {
       const res = await api.createPreset({ name, description, config });
@@ -375,6 +379,7 @@ export function App() {
             onDeletePreset={handleDeletePreset}
             albums={albums}
             onRefreshAlbums={refreshAlbums}
+            onAlbumCreated={handleAlbumCreated}
             bunkrHealth={bunkrHealth}
             runnerCores={runnerCores}
             prefillUrl={prefillUrl}
@@ -391,6 +396,9 @@ export function App() {
             jobs={jobs}
             stats={stats}
             isPrivateRepo={repoInfo?.isPrivate !== false}
+            albums={albums}
+            onRefreshAlbums={refreshAlbums}
+            onAlbumCreated={handleAlbumCreated}
             loading={jobsLoading}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}

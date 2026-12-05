@@ -168,6 +168,8 @@ export const api = {
       selectedFiles?: string;
       inspectionId?: string;
       knownSizeBytes?: number | null;
+      customName?: string;
+      fileNames?: Record<string, string>;
     }>;
     presetId: string;
     presetName: string;
@@ -186,7 +188,26 @@ export const api = {
       batchId: string | null;
       jobIds: string[];
       album: { id: string; name: string; url: string } | null;
+      createdAlbum?: BunkrAlbum | null;
     }>('/api/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateJobsAlbum: (payload: {
+    jobIds: string[];
+    albumMode: 'none' | 'existing' | 'create_new';
+    albumId?: string;
+    albumName?: string;
+    albumUrl?: string;
+    newAlbumName?: string;
+    newAlbumPublic?: boolean;
+  }) =>
+    req<{
+      ok: boolean;
+      updatedIds: string[];
+      uploadingIds: string[];
+      skippedIds: string[];
+      album: { id: string; name: string | null; url: string | null } | null;
+      createdAlbum?: BunkrAlbum | null;
+    }>('/api/jobs/album', { method: 'PATCH', body: JSON.stringify(payload) }),
 
   cancelJob: (id: string) =>
     req<{ ok: boolean; ghCancelled: boolean }>(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
