@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import time
+import urllib.parse
 import uuid
 from typing import Any, Callable
 
@@ -14,6 +15,11 @@ import requests
 
 BUNKR_API_BASE = "https://dash.bunkr.cr/api"
 BUNKR_SAFE_MAX_BYTES = 1_950_000_000  # 50 MB buffer below 2000MB hard limit
+RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530}
+
+
+def _node_host(url: str) -> str:
+    return urllib.parse.urlparse(url).netloc or url
 
 MIME_FALLBACK = {
     ".mp4": "video/mp4",
@@ -122,10 +128,26 @@ class BunkrClient:
         self.default_chunk_bytes = max(5_000_000, def_chunk_mb * 1_000_000)
         return data
 
-    def get_upload_node(self) -> str:
-        """Fetch an active storage node upload endpoint."""
+    def probe_node(self, upload_url: str) -> tuple[bool, str]:
+        """Lightweight HEAD probe to catch dead/502 storage nodes before uploading chunks."""
+        try:
+            resp = self.session.head(upload_url, timeout=(6, 8), allow_redirects=False)
+            if resp.status_code in RETRYABLE_HTTP_CODES:
+                return False, f"HTTP {resp.status_code}"
+            # Healthy POST-only upload endpoints normally respond 404/405/401/200
+            return True, f"HTTP {resp.status_code}"
+        except requests.RequestException as exc:
+            return False, exc.__class__.__name__
+
+    def get_upload_node(
+        self,
+        exclude: set[str] | None = None,
+        verify_health: bool = True,
+    ) -> str:
+        """Fetch an active, healthy storage node upload endpoint (skipping dead/excluded nodes)."""
         last_err = ""
-        for attempt in range(1, 5):
+        fallback_url: str | None = None
+        for attempt in range(1, 13):
             try:
                 resp = self.session.get(
                     f"{BUNKR_API_BASE}/node",
@@ -134,15 +156,33 @@ class BunkrClient:
                 )
                 if resp.status_code == 200:
                     data = resp.json()
-                    url = (data.get("url") or "").strip()
+                    url = (data.get("url") or "").strip().rstrip("/")
                     if data.get("success") and url:
-                        return url.rstrip("/")
+                        fallback_url = url
+                        if exclude and url in exclude:
+                            time.sleep(0.25)
+                            continue
+                        if verify_health:
+                            ok, reason = self.probe_node(url)
+                            if not ok:
+                                print(
+                                    f"[bunkr] skipping unhealthy node {_node_host(url)} ({reason})",
+                                    flush=True,
+                                )
+                                if exclude is not None:
+                                    exclude.add(url)
+                                last_err = f"{_node_host(url)}: {reason}"
+                                time.sleep(0.3)
+                                continue
+                        return url
                     last_err = f"Unexpected /api/node body: {data}"
                 else:
                     last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
             except Exception as exc:
                 last_err = str(exc)
-            time.sleep(3 * attempt)
+            time.sleep(min(8, 2 * attempt))
+        if fallback_url:
+            return fallback_url
         raise RuntimeError(f"Failed to acquire Bunkr upload node: {last_err}")
 
     def create_album(
@@ -192,21 +232,37 @@ class BunkrClient:
         chunk_bytes = max(10_000_000, min(int(chunk_mb) * 1_000_000, self.max_chunk_bytes))
         album_str = str(album_id).strip() if album_id not in (None, "", "0") else ""
 
-        upload_url = self.get_upload_node()
+        bad_nodes: set[str] = set()
+        upload_url = self.get_upload_node(exclude=bad_nodes, verify_health=True)
         print(
-            f"[bunkr] uploading {file_size / 1_000_000:.1f} MB "
+            f"[bunkr] uploading {file_size / 1_000_000:.1f} MB via {_node_host(upload_url)} "
             f"(chunk={chunk_bytes // 1_000_000} MB, mode={'single' if file_size <= chunk_bytes else 'chunked'})",
             flush=True,
         )
 
         if file_size <= chunk_bytes:
-            url = self._upload_single(file_path, file_name, mime_type, file_size, album_str, upload_url, progress_cb)
+            url = self._upload_single(
+                file_path, file_name, mime_type, file_size, album_str, upload_url, bad_nodes, progress_cb
+            )
         else:
             url = self._upload_chunked(
-                file_path, file_name, mime_type, file_size, chunk_bytes, album_str, upload_url, progress_cb
+                file_path, file_name, mime_type, file_size, chunk_bytes, album_str, upload_url, bad_nodes, progress_cb
             )
 
         return {"url": url, "name": file_name, "size": file_size}
+
+    def _next_node(self, prev_url: str, bad_nodes: set[str], round_idx: int) -> tuple[str, bool]:
+        """Mark prev_url unhealthy and select another node. Returns (url, pool_was_reset)."""
+        bad_nodes.add(prev_url)
+        candidate = self.get_upload_node(exclude=bad_nodes, verify_health=True)
+        if candidate not in bad_nodes:
+            return candidate, False
+        # Every rotated node failed; reset pool so we can retry after outage backoff
+        bad_nodes.clear()
+        wait_s = min(90, 15 * round_idx)
+        print(f"[bunkr] all upload nodes unhealthy; waiting {wait_s}s before retrying pool...", flush=True)
+        time.sleep(wait_s)
+        return self.get_upload_node(exclude=bad_nodes, verify_health=True), True
 
     def _upload_single(
         self,
@@ -216,16 +272,13 @@ class BunkrClient:
         file_size: int,
         album_str: str,
         upload_url: str,
+        bad_nodes: set[str],
         progress_cb: Callable[[int, int, int, int, float], None] | None,
     ) -> str:
         last_err = ""
         current_url = upload_url
-        for attempt in range(1, 5):
-            if attempt >= 3:
-                try:
-                    current_url = self.get_upload_node()
-                except Exception:
-                    pass
+        max_attempts = 6
+        for attempt in range(1, max_attempts + 1):
             t0 = time.monotonic()
             extra = {"albumid": album_str} if album_str else None
             try:
@@ -246,18 +299,30 @@ class BunkrClient:
                             progress_cb(file_size, file_size, 1, 1, (file_size / 1_000_000) / elapsed)
                         return url
                     last_err = f"Missing URL in Bunkr response: {resp.text[:250]}"
-                elif resp.status_code in (429, 500, 502, 503, 504):
-                    last_err = f"Rate-limit/server HTTP {resp.status_code}: {resp.text[:200]}"
+                elif resp.status_code in RETRYABLE_HTTP_CODES:
+                    last_err = f"HTTP {resp.status_code} on {_node_host(current_url)}: {resp.text[:180]}"
                 else:
                     raise RuntimeError(f"Bunkr rejected upload (HTTP {resp.status_code}): {resp.text[:250]}")
             except RuntimeError:
                 raise
             except Exception as exc:
-                last_err = str(exc)
-            wait_s = min(60, 4 * (2 ** (attempt - 1)))
-            print(f"[bunkr] single upload retry {attempt}/4 in {wait_s}s ({last_err})", flush=True)
-            time.sleep(wait_s)
-        raise RuntimeError(f"Bunkr single upload failed after retries: {last_err}")
+                last_err = f"{_node_host(current_url)}: {exc}"
+
+            if attempt < max_attempts:
+                prev = current_url
+                try:
+                    current_url, pool_reset = self._next_node(prev, bad_nodes, attempt)
+                except Exception:
+                    pool_reset = False
+                if not pool_reset:
+                    wait_s = 2 if current_url != prev else min(45, 4 * attempt)
+                    print(
+                        f"[bunkr] single retry {attempt}/{max_attempts - 1} -> {_node_host(current_url)} "
+                        f"in {wait_s}s ({last_err})",
+                        flush=True,
+                    )
+                    time.sleep(wait_s)
+        raise RuntimeError(f"Bunkr single upload failed after {max_attempts} attempts: {last_err}")
 
     def _upload_chunked(
         self,
@@ -268,109 +333,163 @@ class BunkrClient:
         chunk_bytes: int,
         album_str: str,
         upload_url: str,
+        bad_nodes: set[str],
         progress_cb: Callable[[int, int, int, int, float], None] | None,
     ) -> str:
-        total_chunks = math.ceil(file_size / chunk_bytes)
-        dz_uuid = str(uuid.uuid4())
-        uploaded_bytes = 0
-        overall_start = time.monotonic()
+        current_url = upload_url
+        cur_chunk_bytes = chunk_bytes
+        max_rounds = 6
+        last_round_err = ""
 
-        with open(file_path, "rb") as fh:
-            for idx in range(total_chunks):
-                offset = idx * chunk_bytes
-                fh.seek(offset)
-                chunk_data = fh.read(chunk_bytes)
-                if not chunk_data:
-                    break
+        for round_idx in range(1, max_rounds + 1):
+            if round_idx >= 5 and cur_chunk_bytes > 15_000_000:
+                cur_chunk_bytes = 15_000_000
+            elif round_idx >= 3 and cur_chunk_bytes > self.default_chunk_bytes:
+                cur_chunk_bytes = self.default_chunk_bytes
 
-                form_fields = {
-                    "dzuuid": dz_uuid,
-                    "dzchunkindex": str(idx),
-                    "dztotalfilesize": str(file_size),
-                    "dzchunksize": str(chunk_bytes),
-                    "dztotalchunkcount": str(total_chunks),
-                    "dzchunkbyteoffset": str(offset),
-                }
+            total_chunks = math.ceil(file_size / cur_chunk_bytes)
+            dz_uuid = str(uuid.uuid4())
+            uploaded_bytes = 0
+            overall_start = time.monotonic()
+            node_failed = False
 
-                chunk_ok = False
-                last_err = ""
-                for attempt in range(1, 6):
+            if round_idx > 1:
+                print(
+                    f"[bunkr] failover round {round_idx}/{max_rounds} via {_node_host(current_url)} "
+                    f"(chunk={cur_chunk_bytes // 1_000_000} MB, chunks={total_chunks})",
+                    flush=True,
+                )
+
+            with open(file_path, "rb") as fh:
+                for idx in range(total_chunks):
+                    offset = idx * cur_chunk_bytes
+                    fh.seek(offset)
+                    chunk_data = fh.read(cur_chunk_bytes)
+                    if not chunk_data:
+                        break
+
+                    form_fields = {
+                        "dzuuid": dz_uuid,
+                        "dzchunkindex": str(idx),
+                        "dztotalfilesize": str(file_size),
+                        "dzchunksize": str(cur_chunk_bytes),
+                        "dztotalchunkcount": str(total_chunks),
+                        "dzchunkbyteoffset": str(offset),
+                    }
+
+                    # Fail fast on chunk 1 so a dead node swaps immediately without stalling
+                    max_chunk_tries = 2 if idx == 0 else 3
+                    chunk_ok = False
+                    last_err = ""
+                    shrink_chunk = False
+                    for attempt in range(1, max_chunk_tries + 1):
+                        try:
+                            resp = self.session.post(
+                                current_url,
+                                headers=self._auth_headers(),
+                                data=form_fields,
+                                files={"files[]": (file_name, chunk_data, mime_type)},
+                                timeout=(30, 600),
+                            )
+                            if 200 <= resp.status_code < 300:
+                                chunk_ok = True
+                                break
+                            if resp.status_code == 413 and cur_chunk_bytes > 15_000_000:
+                                last_err = f"HTTP 413 (chunk too large at {cur_chunk_bytes // 1_000_000} MB)"
+                                shrink_chunk = True
+                                break
+                            if resp.status_code in RETRYABLE_HTTP_CODES:
+                                last_err = f"HTTP {resp.status_code} on {_node_host(current_url)}: {resp.text[:160]}"
+                            else:
+                                raise RuntimeError(
+                                    f"Bunkr chunk {idx + 1}/{total_chunks} rejected "
+                                    f"(HTTP {resp.status_code}): {resp.text[:200]}"
+                                )
+                        except RuntimeError:
+                            raise
+                        except Exception as exc:
+                            last_err = f"{_node_host(current_url)}: {exc}"
+
+                        if attempt < max_chunk_tries:
+                            wait_s = min(30, 3 * (2 ** (attempt - 1)))
+                            print(
+                                f"[bunkr] chunk {idx + 1}/{total_chunks} retry {attempt}/{max_chunk_tries - 1} "
+                                f"in {wait_s}s ({last_err})",
+                                flush=True,
+                            )
+                            time.sleep(wait_s)
+
+                    if not chunk_ok:
+                        last_round_err = f"Chunk {idx + 1}/{total_chunks} failed: {last_err}"
+                        if shrink_chunk:
+                            cur_chunk_bytes = max(10_000_000, cur_chunk_bytes // 2)
+                        node_failed = True
+                        break
+
+                    uploaded_bytes += len(chunk_data)
+                    elapsed = max(0.05, time.monotonic() - overall_start)
+                    mbps = (uploaded_bytes / 1_000_000) / elapsed
+                    if progress_cb:
+                        progress_cb(uploaded_bytes, file_size, idx + 1, total_chunks, mbps)
+
+            if not node_failed:
+                # Finalize chunks on the same storage node
+                finish_url = f"{current_url}/finishchunks"
+                fin_err = ""
+                fin_retryable = False
+                for attempt in range(1, 5):
+                    # Support both JSON null and string "null" (as seen in DebNation/bunkr-uploader)
+                    null_val: Any = None if attempt in (1, 3) else "null"
+                    file_entry: dict[str, Any] = {
+                        "uuid": dz_uuid,
+                        "original": file_name,
+                        "type": mime_type,
+                        "age": null_val,
+                        "filelength": null_val,
+                    }
+                    if album_str:
+                        file_entry["albumid"] = album_str
                     try:
                         resp = self.session.post(
-                            upload_url,
+                            finish_url,
                             headers=self._auth_headers(),
-                            data=form_fields,
-                            files={"files[]": (file_name, chunk_data, mime_type)},
-                            timeout=(30, 600),
+                            json={"files": [file_entry]},
+                            timeout=(30, 300),
                         )
                         if 200 <= resp.status_code < 300:
-                            chunk_ok = True
-                            break
-                        if resp.status_code in (429, 500, 502, 503, 504):
-                            last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
+                            data = resp.json()
+                            url = self._extract_url(data)
+                            if url:
+                                return url
+                            fin_err = f"finishchunks missing URL: {resp.text[:250]}"
+                            fin_retryable = True
+                        elif resp.status_code in RETRYABLE_HTTP_CODES:
+                            fin_err = f"finishchunks HTTP {resp.status_code} on {_node_host(current_url)}: {resp.text[:200]}"
+                            fin_retryable = True
                         else:
-                            raise RuntimeError(
-                                f"Bunkr chunk {idx + 1}/{total_chunks} rejected "
-                                f"(HTTP {resp.status_code}): {resp.text[:200]}"
-                            )
-                    except RuntimeError:
-                        raise
+                            fin_err = f"finishchunks HTTP {resp.status_code}: {resp.text[:250]}"
                     except Exception as exc:
-                        last_err = str(exc)
-
-                    wait_s = min(60, 3 * (2 ** (attempt - 1)))
-                    print(
-                        f"[bunkr] chunk {idx + 1}/{total_chunks} retry {attempt}/5 in {wait_s}s ({last_err})",
-                        flush=True,
-                    )
+                        fin_err = f"finishchunks {_node_host(current_url)}: {exc}"
+                        fin_retryable = True
+                    wait_s = min(35, 4 * attempt)
+                    print(f"[bunkr] finishchunks retry {attempt}/4 in {wait_s}s ({fin_err})", flush=True)
                     time.sleep(wait_s)
 
-                if not chunk_ok:
-                    raise RuntimeError(f"Chunk {idx + 1}/{total_chunks} failed after 5 retries: {last_err}")
+                last_round_err = f"Bunkr finishchunks failed: {fin_err}"
+                if not fin_retryable:
+                    raise RuntimeError(last_round_err)
 
-                uploaded_bytes += len(chunk_data)
-                elapsed = max(0.05, time.monotonic() - overall_start)
-                mbps = (uploaded_bytes / 1_000_000) / elapsed
-                if progress_cb:
-                    progress_cb(uploaded_bytes, file_size, idx + 1, total_chunks, mbps)
+            if round_idx < max_rounds:
+                prev = current_url
+                print(f"[bunkr] rotating off {_node_host(prev)} ({last_round_err})", flush=True)
+                try:
+                    current_url, pool_reset = self._next_node(prev, bad_nodes, round_idx)
+                except Exception:
+                    pool_reset = False
+                if not pool_reset:
+                    time.sleep(2 if current_url != prev else min(45, 10 * round_idx))
 
-        # Finalize chunks on storage node
-        finish_url = f"{upload_url}/finishchunks"
-        last_err = ""
-        for attempt in range(1, 5):
-            # Support both JSON null and string "null" (as seen in DebNation/bunkr-uploader)
-            null_val: Any = None if attempt in (1, 3) else "null"
-            file_entry: dict[str, Any] = {
-                "uuid": dz_uuid,
-                "original": file_name,
-                "type": mime_type,
-                "age": null_val,
-                "filelength": null_val,
-            }
-            if album_str:
-                file_entry["albumid"] = album_str
-            try:
-                resp = self.session.post(
-                    finish_url,
-                    headers=self._auth_headers(),
-                    json={"files": [file_entry]},
-                    timeout=(30, 300),
-                )
-                if 200 <= resp.status_code < 300:
-                    data = resp.json()
-                    url = self._extract_url(data)
-                    if url:
-                        return url
-                    last_err = f"finishchunks missing URL: {resp.text[:250]}"
-                else:
-                    last_err = f"finishchunks HTTP {resp.status_code}: {resp.text[:250]}"
-            except Exception as exc:
-                last_err = str(exc)
-            wait_s = min(45, 5 * attempt)
-            print(f"[bunkr] finishchunks retry {attempt}/4 in {wait_s}s ({last_err})", flush=True)
-            time.sleep(wait_s)
-
-        raise RuntimeError(f"Bunkr finishchunks failed: {last_err}")
+        raise RuntimeError(f"{last_round_err} (exhausted {max_rounds} node rounds)")
 
     @staticmethod
     def _extract_url(data: dict[str, Any]) -> str | None:
