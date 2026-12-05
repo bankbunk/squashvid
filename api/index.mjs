@@ -1623,19 +1623,40 @@ async function listCustomPresets(env) {
 async function reconcileActiveJobs(env) {
   const staleCutoff = new Date(Date.now() - 45e3).toISOString();
   const { results } = await env.DB.prepare(
-    `SELECT id, status, gh_run_id, created_at, updated_at
+    `SELECT id, batch_id, status, gh_run_id, created_at, updated_at
      FROM jobs
      WHERE status NOT IN ('completed','failed','cancelled') AND updated_at < ?
-     ORDER BY created_at DESC LIMIT 8`
+     ORDER BY created_at DESC LIMIT 30`
   ).bind(staleCutoff).all();
   if (!results?.length) return;
   const checkedRuns = /* @__PURE__ */ new Map();
+  const batchRunCache = /* @__PURE__ */ new Map();
+  let anyActiveGhRun = null;
   for (const job of results) {
-    if (job.gh_run_id) {
-      let run = checkedRuns.get(job.gh_run_id);
+    let runId = job.gh_run_id;
+    if (!runId && job.batch_id) {
+      let sib = batchRunCache.get(job.batch_id);
+      if (sib === void 0) {
+        const row = await env.DB.prepare(
+          "SELECT gh_run_id, gh_run_url FROM jobs WHERE batch_id = ? AND gh_run_id IS NOT NULL LIMIT 1"
+        ).bind(job.batch_id).first();
+        sib = row?.gh_run_id ? { gh_run_id: row.gh_run_id, gh_run_url: row.gh_run_url ?? null } : null;
+        batchRunCache.set(job.batch_id, sib);
+      }
+      if (sib) {
+        runId = sib.gh_run_id;
+        await env.DB.prepare(
+          `UPDATE jobs SET gh_run_id = ?, gh_run_url = COALESCE(gh_run_url, ?),
+           stage_label = CASE WHEN status = 'queued' THEN 'Waiting for open runner slot...' ELSE stage_label END
+           WHERE id = ? AND gh_run_id IS NULL`
+        ).bind(sib.gh_run_id, sib.gh_run_url, job.id).run();
+      }
+    }
+    if (runId) {
+      let run = checkedRuns.get(runId);
       if (run === void 0) {
-        run = await getWorkflowRun(env, job.gh_run_id);
-        checkedRuns.set(job.gh_run_id, run);
+        run = await getWorkflowRun(env, runId);
+        checkedRuns.set(runId, run);
       }
       if (run && run.status === "completed") {
         const finalStatus = run.conclusion === "cancelled" ? "cancelled" : "failed";
@@ -1653,14 +1674,20 @@ async function reconcileActiveJobs(env) {
       }
     } else {
       const ageMs = Date.now() - new Date(job.created_at).getTime();
-      if (ageMs > 12 * 6e4) {
-        await env.DB.prepare(
-          `UPDATE jobs SET status = 'failed', stage_label = 'Failed',
-           error_message = 'Runner did not start or check in within 12 minutes. Verify GitHub Actions quota/logs.',
-           updated_at = ?, completed_at = ?
-           WHERE id = ? AND status = 'queued'`
-        ).bind(nowIso(), nowIso(), job.id).run();
-        await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(job.id).run();
+      if (ageMs > 15 * 6e4) {
+        if (anyActiveGhRun === null) {
+          const recent = await listRecentRuns(env, 15).catch(() => null);
+          anyActiveGhRun = recent === null ? true : recent.some((r) => ["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status));
+        }
+        if (!anyActiveGhRun) {
+          await env.DB.prepare(
+            `UPDATE jobs SET status = 'failed', stage_label = 'Failed',
+             error_message = 'Runner did not start or check in within 15 minutes (no active GitHub Actions run found).',
+             updated_at = ?, completed_at = ?
+             WHERE id = ? AND status = 'queued'`
+          ).bind(nowIso(), nowIso(), job.id).run();
+          await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(job.id).run();
+        }
       }
     }
   }
