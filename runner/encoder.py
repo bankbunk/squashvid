@@ -110,7 +110,17 @@ def probe_media(file_path: str) -> dict[str, Any]:
             "pixFmt": v_stream.get("pix_fmt"),
         })
     if a_stream:
-        abr = int(float(a_stream.get("bit_rate") or 0) / 1000) if a_stream.get("bit_rate") else 0
+        raw_abr = a_stream.get("bit_rate")
+        if not raw_abr:
+            a_tags = a_stream.get("tags") or {}
+            raw_abr = next(
+                (v for k, v in a_tags.items() if k.upper() == "BPS" or k.upper().startswith("BPS-")),
+                None,
+            )
+        try:
+            abr = int(round(float(raw_abr) / 1000.0)) if raw_abr else 0
+        except (TypeError, ValueError):
+            abr = 0
         info.update({
             "audioCodec": a_stream.get("codec_name"),
             "audioChannels": int(a_stream.get("channels") or 2),
@@ -129,9 +139,54 @@ def effective_duration(info: dict[str, Any], config: dict[str, Any]) -> float:
     return max(0.1, end - start) if end > start else max(0.0, dur)
 
 
+CONTAINER_AUDIO_COMPAT: dict[str, set[str]] = {
+    "mp4": {"aac", "mp3", "opus"},
+    "m4a": {"aac", "alac"},
+    "mkv": {
+        "aac", "opus", "vorbis", "flac", "mp3", "ac3", "eac3", "dts", "alac",
+        "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_s16be", "pcm_s24be",
+        "truehd", "mlp",
+    },
+    "webm": {"opus", "vorbis"},
+    "opus": {"opus"},
+    "flac": {"flac"},
+}
+
+LOSSLESS_AUDIO_CODECS = {"flac", "alac", "wavpack", "ape", "tta", "truehd", "mlp"}
+
+
+def _is_lossless_audio(src_codec: str) -> bool:
+    c = (src_codec or "").lower()
+    return c in LOSSLESS_AUDIO_CODECS or c.startswith("pcm_")
+
+
+def _match_source_audio_bitrate_kbps(info: dict[str, Any], target_codec: str) -> int:
+    """Return exact source audio bitrate when supported, or closest valid bitrate."""
+    src_codec = (info.get("audioCodec") or "").lower()
+    src_br = int(info.get("audioBitrateKbps") or 0)
+    channels = max(1, int(info.get("audioChannels") or 2))
+    lossless = _is_lossless_audio(src_codec)
+
+    if target_codec == "flac":
+        return src_br if src_br > 0 else 850
+    if target_codec == "libopus":
+        max_br = min(510, 256 * channels)
+        if src_br > 0:
+            return max(32, min(max_br, src_br))
+        return min(max_br, 256 if lossless else (192 if channels <= 2 else 320))
+
+    # AAC (native FFmpeg encoder): 320k cap for mono/stereo (universal player support), up to 640k surround
+    max_br = 320 if channels <= 2 else min(640, 128 * channels)
+    if src_br > 0:
+        return max(64, min(max_br, src_br))
+    if lossless:
+        return max_br
+    return min(max_br, 256 if channels <= 2 else 384)
+
+
 def resolve_container(config: dict[str, Any]) -> str:
     vcodec = config.get("videoCodec", "libx265")
-    acodec = config.get("audioCodec", "aac")
+    acodec = config.get("audioCodec", "copy")
     cont = (config.get("container") or "mp4").lower()
 
     if vcodec == "none":
@@ -147,34 +202,59 @@ def resolve_container(config: dict[str, Any]) -> str:
     return cont
 
 
-def _can_copy_audio(info: dict[str, Any], config: dict[str, Any], container: str) -> bool:
-    if not info.get("hasAudio"):
-        return False
-    if config.get("audioCodec") == "copy":
-        return True
-    if not config.get("audioCopyIfSmaller", True):
-        return False
-    if config.get("audioNormalize"):
-        return False
-    sr_req = config.get("audioSampleRate", "source")
-    if sr_req != "source" and str(info.get("audioSampleRate", "")) != str(sr_req):
-        return False
+def _resolve_audio_plan(
+    info: dict[str, Any],
+    config: dict[str, Any],
+    container: str,
+) -> tuple[str, int, str | None]:
+    """Decide (encoder_name, bitrate_kbps, adjustment_note) preserving original audio by default."""
+    acodec = config.get("audioCodec", "copy")
+    if acodec == "none" or not info.get("hasAudio"):
+        return "none", 0, None
 
     src_codec = (info.get("audioCodec") or "").lower()
     src_br = int(info.get("audioBitrateKbps") or 0)
-    target_br = int(config.get("audioBitrateKbps") or 192)
-    if src_br <= 0 or src_br > int(target_br * 1.15):
-        return False
+    compat = CONTAINER_AUDIO_COMPAT.get(container, set())
 
-    compat = {
-        "mp4": {"aac", "mp3", "opus"},
-        "m4a": {"aac"},
-        "mkv": {"aac", "opus", "vorbis", "flac", "mp3", "ac3", "eac3"},
-        "webm": {"opus", "vorbis"},
-        "opus": {"opus"},
-        "flac": {"flac"},
-    }.get(container, set())
-    return src_codec in compat
+    if acodec == "copy":
+        if not src_codec or src_codec in compat:
+            return "copy", (src_br if src_br > 0 else 192), None
+        # Incompatible audio codec for target container -> convert at exact/closest source bitrate
+        if container == "flac":
+            return "flac", (src_br if src_br > 0 else 850), (
+                f"Converted incompatible audio {src_codec} → flac for .{container}"
+            )
+        fallback_enc = "libopus" if container in ("webm", "opus") else "aac"
+        matched_br = _match_source_audio_bitrate_kbps(info, fallback_enc)
+        src_desc = f"{src_br}k" if src_br > 0 else "unknown bitrate"
+        note = (
+            f"Audio {src_codec} ({src_desc}) incompatible with .{container}; "
+            f"converted to {fallback_enc.replace('lib', '').upper()} {matched_br}k"
+        )
+        return fallback_enc, matched_br, note
+
+    # Explicit user audio codec: still smart-copy if enabled and already <= target bitrate
+    if (
+        config.get("audioCopyIfSmaller", True)
+        and not config.get("audioNormalize")
+        and src_codec in compat
+    ):
+        sr_req = config.get("audioSampleRate", "source")
+        if sr_req == "source" or str(info.get("audioSampleRate", "")) == str(sr_req):
+            target_br = int(config.get("audioBitrateKbps") or 192)
+            if 0 < src_br <= int(target_br * 1.15):
+                return "copy", src_br, None
+
+    if acodec == "flac":
+        return "flac", 850, None
+    if acodec == "libopus":
+        return "libopus", int(config.get("audioBitrateKbps") or 160), None
+    return "aac", int(config.get("audioBitrateKbps") or 192), None
+
+
+def _can_copy_audio(info: dict[str, Any], config: dict[str, Any], container: str) -> bool:
+    enc, _, _ = _resolve_audio_plan(info, config, container)
+    return enc == "copy"
 
 
 def _build_video_filters(
@@ -244,15 +324,7 @@ def compute_target_video_kbps(
 ) -> int:
     if duration_sec <= 0:
         return int(config.get("bitrateKbps") or 950)
-    acodec = config.get("audioCodec", "aac")
-    if acodec == "none" or not info.get("hasAudio"):
-        audio_kbps = 0
-    elif _can_copy_audio(info, config, container):
-        audio_kbps = int(info.get("audioBitrateKbps") or 192)
-    elif acodec == "flac":
-        audio_kbps = 850
-    else:
-        audio_kbps = int(config.get("audioBitrateKbps") or 192)
+    _, audio_kbps, _ = _resolve_audio_plan(info, config, container)
 
     usable_bits = target_bytes * 8 * 0.965  # 3.5% muxing & rate-control headroom
     total_kbps = usable_bits / duration_sec / 1000.0
@@ -435,7 +507,7 @@ def estimate_via_sample(
     pass_mult = 1.42 if use_two_pass else 1.0
     est_time_sec = int((dur / max(0.01, speed)) * pass_mult)
 
-    audio_kbps = 0 if (config.get("audioCodec") == "none" or not info.get("hasAudio")) else int(config.get("audioBitrateKbps") or 192)
+    _, audio_kbps, _ = _resolve_audio_plan(info, config, container)
     est_video_bytes = (sample_bytes / sample_len) * dur
     est_audio_bytes = (audio_kbps * 1000 / 8) * dur
     est_size_bytes = int((est_video_bytes + est_audio_bytes) * 1.03)
@@ -633,28 +705,31 @@ def encode_video(
 
     vf, force_cfr = _build_video_filters(info, config, fast_scale=bool(est.get("fastScale")))
 
-    # Audio mapping & args
+    # Audio mapping & args (copies original audio bit-exact by default; auto-converts at matched bitrate if incompatible)
     audio_args: list[str] = []
-    acodec = config.get("audioCodec", "aac")
-    if acodec == "none" or not info.get("hasAudio"):
+    audio_enc, audio_br, audio_note = _resolve_audio_plan(info, config, container)
+    if audio_enc == "none":
         audio_args.append("-an")
     else:
         audio_args.extend(["-map", "0:a:0?"])
-        if _can_copy_audio(info, config, container):
+        if audio_enc == "copy":
             audio_args.extend(["-c:a", "copy"])
-        elif acodec == "flac":
+        elif audio_enc == "flac":
             audio_args.extend(["-c:a", "flac", "-compression_level", "8"])
-        elif acodec == "libopus":
-            audio_args.extend(["-c:a", "libopus", "-b:a", f"{int(config.get('audioBitrateKbps') or 160)}k", "-vbr", "on"])
+        elif audio_enc == "libopus":
+            audio_args.extend(["-c:a", "libopus", "-b:a", f"{audio_br}k", "-vbr", "on"])
             if container == "mp4":
                 audio_args.extend(["-strict", "-2"])
         else:
-            audio_args.extend(["-c:a", "aac", "-b:a", f"{int(config.get('audioBitrateKbps') or 192)}k"])
-        sr = str(config.get("audioSampleRate") or "source")
-        if sr in ("48000", "44100") and "-c:a" in audio_args and audio_args[audio_args.index("-c:a") + 1] != "copy":
-            audio_args.extend(["-ar", sr])
-        if config.get("audioNormalize") and "-c:a" in audio_args and audio_args[audio_args.index("-c:a") + 1] != "copy":
-            audio_args.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
+            audio_args.extend(["-c:a", "aac", "-b:a", f"{audio_br}k"])
+        if audio_note:
+            print(f"[audio] {audio_note}", flush=True)
+        if config.get("audioCodec", "copy") != "copy":
+            sr = str(config.get("audioSampleRate") or "source")
+            if sr in ("48000", "44100") and audio_enc != "copy":
+                audio_args.extend(["-ar", sr])
+            if config.get("audioNormalize") and audio_enc != "copy":
+                audio_args.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
 
     # Subtitles (safely skip PGS/bitmap subtitles in MP4 to avoid mux crashes)
     sub_args: list[str] = []
@@ -747,8 +822,9 @@ def encode_video(
 
     out_info = probe_media(out_path)
     out_info["encoderPresetUsed"] = preset_used
-    if est.get("reason"):
-        out_info["autoAdjustedReason"] = est["reason"]
+    notes = [x for x in (est.get("reason"), audio_note) if x]
+    if notes:
+        out_info["autoAdjustedReason"] = "; ".join(notes)
     out_info["uploadedOriginal"] = False
     return out_path, out_info, False
 

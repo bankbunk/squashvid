@@ -361,7 +361,7 @@ var BASE_ENCODER_CONFIG = {
   deinterlace: false,
   trimStart: "",
   trimEnd: "",
-  audioCodec: "aac",
+  audioCodec: "copy",
   audioBitrateKbps: 192,
   audioCopyIfSmaller: true,
   audioSampleRate: "source",
@@ -404,7 +404,7 @@ var BUILTIN_PRESETS = [
       maxResolution: "1080",
       maxFps: "30",
       fpsMode: "peak",
-      audioCodec: "aac",
+      audioCodec: "copy",
       audioBitrateKbps: 192,
       container: "mp4"
     }
@@ -428,7 +428,7 @@ var BUILTIN_PRESETS = [
       maxResolution: "1080",
       maxFps: "30",
       fpsMode: "peak",
-      audioCodec: "aac",
+      audioCodec: "copy",
       audioBitrateKbps: 192,
       container: "mp4"
     }
@@ -436,7 +436,7 @@ var BUILTIN_PRESETS = [
   {
     id: "asmr-ultra-av1",
     name: "ASMR Ultra Squeeze",
-    description: "10-bit SVT-AV1 CRF 35 + Opus 160k stereo. Maximum compression for static low-motion videos.",
+    description: "10-bit SVT-AV1 CRF 35 with untouched original audio copy. Maximum compression for static low-motion videos.",
     badge: "Smallest",
     estLabel: "~220\u2013360 MB/hr",
     builtIn: true,
@@ -451,7 +451,7 @@ var BUILTIN_PRESETS = [
       maxResolution: "1080",
       maxFps: "30",
       fpsMode: "peak",
-      audioCodec: "libopus",
+      audioCodec: "copy",
       audioBitrateKbps: 160,
       container: "mp4"
     }
@@ -474,7 +474,7 @@ var BUILTIN_PRESETS = [
       maxResolution: "1080",
       maxFps: "30",
       fpsMode: "peak",
-      audioCodec: "aac",
+      audioCodec: "copy",
       audioBitrateKbps: 192,
       container: "mp4"
     }
@@ -497,7 +497,7 @@ var BUILTIN_PRESETS = [
       maxResolution: "source",
       maxFps: "source",
       fpsMode: "peak",
-      audioCodec: "aac",
+      audioCodec: "copy",
       audioBitrateKbps: 256,
       container: "mp4"
     }
@@ -520,7 +520,7 @@ var BUILTIN_PRESETS = [
       maxResolution: "720",
       maxFps: "30",
       fpsMode: "peak",
-      audioCodec: "aac",
+      audioCodec: "copy",
       audioBitrateKbps: 160,
       container: "mp4"
     }
@@ -536,7 +536,7 @@ var BUILTIN_PRESETS = [
       ...BASE_ENCODER_CONFIG,
       videoCodec: "none",
       container: "m4a",
-      audioCodec: "aac",
+      audioCodec: "copy",
       audioBitrateKbps: 192,
       audioCopyIfSmaller: true,
       keepSubtitles: false

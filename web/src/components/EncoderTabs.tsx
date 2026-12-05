@@ -613,12 +613,17 @@ export function EncoderTabs({
                     onChange(patch);
                   }}
                 >
-                  <option value="aac">AAC Stereo (Best compatibility)</option>
-                  <option value="libopus">Opus Stereo (Highest efficiency)</option>
-                  <option value="copy">Passthrough / Copy untouched</option>
+                  <option value="copy">Copy original (default · lossless)</option>
+                  <option value="aac">AAC Stereo (Re-encode)</option>
+                  <option value="libopus">Opus Stereo (Re-encode)</option>
                   <option value="flac">FLAC Lossless (Auto-MKV/FLAC)</option>
                   <option value="none">Strip Audio (Mute)</option>
                 </select>
+                {config.audioCodec === 'copy' ? (
+                  <span style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 2 }}>
+                    Bit-exact passthrough; incompatible codecs auto-convert at matching source bitrate.
+                  </span>
+                ) : null}
               </div>
 
               <div className="field">
