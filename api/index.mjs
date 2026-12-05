@@ -2112,7 +2112,7 @@ async function getBotState(env, chatId, isOwner = true) {
       albumUrl: "",
       newAlbumName: "",
       newAlbumPublic: false,
-      delivery: "bunkr",
+      delivery: "both",
       maxParallel: 4,
       autoStart: false,
       awaitingInput: null,
@@ -2690,7 +2690,7 @@ function buildDeliveryMenu(state) {
   return {
     text: lines.join("\n"),
     keyboard: [
-      [{ text: `${state.delivery === "bunkr" ? "\u2713 " : ""}\u2601\uFE0F Bunkr only (default)`, callback_data: "p:dset:bunkr" }],
+      [{ text: `${state.delivery === "bunkr" ? "\u2713 " : ""}\u2601\uFE0F Bunkr only`, callback_data: "p:dset:bunkr" }],
       [{ text: `${state.delivery === "telegram" ? "\u2713 " : ""}\u{1F4E8} Telegram only (\u22642 GB)`, callback_data: "p:dset:telegram" }],
       [{ text: `${state.delivery === "both" ? "\u2713 " : ""}\u2601\uFE0F+\u{1F4E8} Both Bunkr & Telegram`, callback_data: "p:dset:both" }],
       [{ text: "\u2B05 Back to Inbox", callback_data: "p:main" }]
