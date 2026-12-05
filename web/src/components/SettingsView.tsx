@@ -9,6 +9,7 @@ import {
   Save,
   Server,
   Shield,
+  Trash2,
 } from 'lucide-react';
 import type { AppSettings, BunkrAlbum, PresetDefinition } from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
@@ -24,6 +25,7 @@ interface SettingsViewProps {
   repoInfo: RepoInfo | null;
   onLogout: () => Promise<void>;
   onLogoutAll: (includeCurrent: boolean) => Promise<void>;
+  onRunsPurged?: () => void;
   notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
 }
 
@@ -36,6 +38,7 @@ export function SettingsView({
   repoInfo: initialRepo,
   onLogout,
   onLogoutAll,
+  onRunsPurged,
   notify,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -44,6 +47,7 @@ export function SettingsView({
   const [repo, setRepo] = useState<RepoInfo | null>(initialRepo);
   const [runs, setRuns] = useState<Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
+  const [purgingRuns, setPurgingRuns] = useState(false);
 
   useEffect(() => {
     setDraft(settings);
@@ -89,6 +93,34 @@ export function SettingsView({
       }
     }
     setDraft((d) => ({ ...d, browserNotifications: enabled }));
+  }
+
+  async function handlePurgeRuns() {
+    if (!window.confirm('Delete all finished GitHub Actions runs and logs now? Your job history and Bunkr links in Squash are kept.')) {
+      return;
+    }
+    setPurgingRuns(true);
+    try {
+      const res = await api.purgeActionsRuns(0);
+      if (res.deleted === 0) {
+        notify('No finished GitHub Actions runs to delete', 'info');
+      } else {
+        const extra = [
+          res.remaining > 0 ? `${res.remaining} more remaining — click again` : '',
+          res.failed > 0 ? `${res.failed} failed` : '',
+        ].filter(Boolean).join(', ');
+        notify(
+          `Deleted ${res.deleted} finished GitHub Actions run${res.deleted === 1 ? '' : 's'}${extra ? ` (${extra})` : ''}`,
+          res.failed > 0 ? 'info' : 'ok',
+        );
+      }
+      await loadHealth();
+      onRunsPurged?.();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to clean workflow runs', 'err');
+    } finally {
+      setPurgingRuns(false);
+    }
   }
 
   const allPresets = [...BUILTIN_PRESETS, ...customPresets];
@@ -222,8 +254,8 @@ export function SettingsView({
                 onChange={(e) => setDraft({ ...draft, autoPurgeLogs: e.target.checked })}
               />
               <span>
-                Auto-delete GitHub Actions logs after completion
-                <span className="check-sub">Calls GitHub API to wipe workflow run logs once a job finishes</span>
+                Auto-delete finished GitHub Actions runs after 48 hours
+                <span className="check-sub">Removes completed, failed, and cancelled workflow runs &amp; logs after 48h; job history &amp; links stay in Squash</span>
               </span>
             </label>
           </div>
@@ -300,9 +332,21 @@ export function SettingsView({
             <Server size={14} />
             System Health &amp; Recent Runners
           </h2>
-          <button type="button" className="btn btn-sm" disabled={checkingHealth} onClick={() => void loadHealth()}>
-            <RefreshCw size={12} className={checkingHealth ? 'spin' : ''} /> Re-check
-          </button>
+          <div className="row-wrap" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={purgingRuns || checkingHealth}
+              onClick={() => void handlePurgeRuns()}
+              title="Delete all finished GitHub Actions workflow runs and logs immediately"
+            >
+              {purgingRuns ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+              {purgingRuns ? 'Cleaning…' : 'Clean finished runs'}
+            </button>
+            <button type="button" className="btn btn-sm" disabled={checkingHealth || purgingRuns} onClick={() => void loadHealth()}>
+              <RefreshCw size={12} className={checkingHealth ? 'spin' : ''} /> Re-check
+            </button>
+          </div>
         </div>
         <div className="panel-body stack-md">
           <div className="form-grid-2">
@@ -380,7 +424,11 @@ export function SettingsView({
                 </tbody>
               </table>
             </div>
-          ) : null}
+          ) : (
+            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+              No workflow runs currently stored on GitHub Actions.
+            </div>
+          )}
         </div>
       </section>
 

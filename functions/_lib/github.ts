@@ -82,12 +82,12 @@ export async function cancelWorkflowRun(env: Env, runId: number): Promise<boolea
   return res.status === 202 || res.ok;
 }
 
-export async function deleteWorkflowRunLogs(env: Env, runId: number): Promise<boolean> {
-  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/logs`, {
+export async function deleteWorkflowRun(env: Env, runId: number): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}`, {
     method: 'DELETE',
     headers: ghHeaders(env),
   });
-  return res.status === 204 || res.ok;
+  return { ok: res.status === 204 || res.status === 404 || res.ok, status: res.status };
 }
 
 export async function deleteReleaseByTag(env: Env, tag: string): Promise<void> {
@@ -147,13 +147,26 @@ export async function getRepoInfo(env: Env): Promise<{
   }
 }
 
-export async function listRecentRuns(env: Env, perPage = 10): Promise<
-  Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>
-> {
-  const res = await fetch(`${repoBase(env)}/actions/runs?per_page=${perPage}`, { headers: ghHeaders(env) });
+export interface WorkflowRunSummary {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listRecentRuns(
+  env: Env,
+  perPage = 10,
+  status?: string,
+): Promise<WorkflowRunSummary[]> {
+  const capped = Math.max(1, Math.min(100, Math.round(perPage || 10)));
+  const qs = new URLSearchParams({ per_page: String(capped) });
+  if (status) qs.set('status', status);
+  const res = await fetch(`${repoBase(env)}/actions/runs?${qs.toString()}`, { headers: ghHeaders(env) });
   if (!res.ok) return [];
-  const data = (await res.json()) as {
-    workflow_runs?: Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>;
-  };
+  const data = (await res.json()) as { workflow_runs?: WorkflowRunSummary[] };
   return data.workflow_runs || [];
 }

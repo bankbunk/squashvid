@@ -476,7 +476,6 @@ export function JobsView({
                       {job.destination === 'github_release' ? (
                         <span className="badge amber">GitHub Release fallback</span>
                       ) : null}
-                      {job.log_purged ? <span className="badge">logs purged</span> : null}
                       <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
                         {fmtRelativeTime(job.created_at)}
                         {job.gh_duration_sec ? ` · ran ${fmtDuration(job.gh_duration_sec)}` : ''}
@@ -529,7 +528,7 @@ export function JobsView({
                         {allLinks.length > 1 ? `Copy All (${allLinks.length})` : 'Copy Link'}
                       </button>
                     ) : null}
-                    {job.gh_run_url ? (
+                    {job.gh_run_url && !job.log_purged ? (
                       <a href={job.gh_run_url} target="_blank" rel="noreferrer" className="btn btn-xs" title="Open GitHub Actions run">
                         Run <ExternalLink size={10} />
                       </a>

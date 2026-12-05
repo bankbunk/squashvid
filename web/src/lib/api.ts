@@ -270,7 +270,13 @@ export const api = {
       ok: boolean;
       bunkrHealth: BunkrHealth;
       repoInfo: RepoInfo;
-      recentRuns: Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>;
+      recentRuns: Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string; updated_at?: string }>;
       stats: DashboardStats;
     }>('/api/health/system'),
+
+  purgeActionsRuns: (maxAgeHours = 0) =>
+    req<{ ok: boolean; deleted: number; failed: number; kept: number; remaining: number }>(
+      '/api/actions/purge',
+      { method: 'POST', body: JSON.stringify({ maxAgeHours }) },
+    ),
 };

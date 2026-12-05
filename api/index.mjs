@@ -702,12 +702,12 @@ async function cancelWorkflowRun(env, runId) {
   });
   return res.status === 202 || res.ok;
 }
-async function deleteWorkflowRunLogs(env, runId) {
-  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/logs`, {
+async function deleteWorkflowRun(env, runId) {
+  const res = await fetch(`${repoBase(env)}/actions/runs/${runId}`, {
     method: "DELETE",
     headers: ghHeaders(env)
   });
-  return res.status === 204 || res.ok;
+  return { ok: res.status === 204 || res.status === 404 || res.ok, status: res.status };
 }
 async function deleteReleaseByTag(env, tag) {
   const getRes = await fetch(`${repoBase(env)}/releases/tags/${encodeURIComponent(tag)}`, {
@@ -757,8 +757,11 @@ async function getRepoInfo(env) {
     };
   }
 }
-async function listRecentRuns(env, perPage = 10) {
-  const res = await fetch(`${repoBase(env)}/actions/runs?per_page=${perPage}`, { headers: ghHeaders(env) });
+async function listRecentRuns(env, perPage = 10, status) {
+  const capped = Math.max(1, Math.min(100, Math.round(perPage || 10)));
+  const qs = new URLSearchParams({ per_page: String(capped) });
+  if (status) qs.set("status", status);
+  const res = await fetch(`${repoBase(env)}/actions/runs?${qs.toString()}`, { headers: ghHeaders(env) });
   if (!res.ok) return [];
   const data = await res.json();
   return data.workflow_runs || [];
@@ -1718,6 +1721,77 @@ async function reconcileActiveJobs(env) {
     }
   }
 }
+var RUN_RETENTION_HOURS = 48;
+var RUN_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1e3;
+var RUN_SWEEP_MEM_COOLDOWN_MS = 10 * 60 * 1e3;
+var lastRunSweepMemMs = 0;
+async function purgeCompletedWorkflowRuns(env, opts) {
+  const runs = await listRecentRuns(env, 100, "completed");
+  const maxAgeMs = Math.max(0, opts.maxAgeHours) * 36e5;
+  const cutoffMs = Date.now() - maxAgeMs;
+  const eligible = runs.filter((r) => {
+    if (r.status !== "completed") return false;
+    const finishedMs = Date.parse(r.updated_at || r.created_at);
+    return Number.isFinite(finishedMs) && finishedMs <= cutoffMs;
+  }).sort((a, b) => Date.parse(a.updated_at || a.created_at) - Date.parse(b.updated_at || b.created_at));
+  const kept = Math.max(0, runs.length - eligible.length);
+  const batch = eligible.slice(0, Math.max(1, opts.limit));
+  const remaining = Math.max(0, eligible.length - batch.length);
+  const deletedRunIds = [];
+  let failed = 0;
+  let firstErrorStatus = null;
+  for (let i = 0; i < batch.length; i += 5) {
+    const chunk = batch.slice(i, i + 5);
+    const results = await Promise.all(
+      chunk.map(async (r) => ({ id: r.id, res: await deleteWorkflowRun(env, r.id).catch(() => ({ ok: false, status: 0 })) }))
+    );
+    for (const item of results) {
+      if (item.res.ok) {
+        deletedRunIds.push(item.id);
+      } else {
+        failed += 1;
+        if (firstErrorStatus === null && item.res.status) firstErrorStatus = item.res.status;
+      }
+    }
+  }
+  if (deletedRunIds.length > 0) {
+    const stmts = deletedRunIds.map(
+      (rid) => env.DB.prepare("UPDATE jobs SET log_purged = 1, gh_run_url = NULL WHERE gh_run_id = ?").bind(rid)
+    );
+    await env.DB.batch(stmts);
+  }
+  if (opts.maxAgeHours === 0 && remaining === 0 && failed === 0 && runs.length < 100) {
+    await env.DB.prepare(
+      `UPDATE jobs
+       SET log_purged = 1, gh_run_url = NULL
+       WHERE status IN ('completed','failed','cancelled')
+         AND gh_run_id IS NOT NULL
+         AND (gh_run_url IS NOT NULL OR COALESCE(log_purged, 0) = 0)
+         AND gh_run_id NOT IN (
+           SELECT gh_run_id FROM jobs
+           WHERE gh_run_id IS NOT NULL AND status NOT IN ('completed','failed','cancelled')
+         )`
+    ).run();
+  }
+  return { deleted: deletedRunIds.length, failed, kept, remaining, firstErrorStatus };
+}
+async function maybeAutoPurgeOldRuns(env) {
+  const now = Date.now();
+  if (now - lastRunSweepMemMs < RUN_SWEEP_MEM_COOLDOWN_MS) return;
+  lastRunSweepMemMs = now;
+  const settings = await getAppSettings(env);
+  if (!settings.autoPurgeLogs) return;
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'last_run_purge_at'").first();
+  const lastIso = row ? safeJsonParse(row.value_json, "") : "";
+  const lastMs = lastIso ? Date.parse(lastIso) : 0;
+  if (Number.isFinite(lastMs) && lastMs > 0 && now - lastMs < RUN_SWEEP_INTERVAL_MS) return;
+  const res = await purgeCompletedWorkflowRuns(env, { maxAgeHours: RUN_RETENTION_HOURS, limit: 25 });
+  if (res.remaining === 0 || res.deleted === 0) {
+    await saveSettingKey(env, "last_run_purge_at", nowIso());
+  } else {
+    lastRunSweepMemMs = 0;
+  }
+}
 async function handleWebhook(ctx, path) {
   const { request, env } = ctx;
   const { valid, bodyBytes } = await verifyWebhookRequest(request, env.WEBHOOK_SECRET);
@@ -1897,16 +1971,6 @@ async function handleWebhook(ctx, path) {
           error: d.error_message ? String(d.error_message) : null,
           fileCount: files.length
         });
-        if (settings.autoPurgeLogs && jobRow?.gh_run_id) {
-          await new Promise((r) => setTimeout(r, 8e3));
-          const run = await getWorkflowRun(env, jobRow.gh_run_id);
-          if (run?.status === "completed") {
-            const ok = await deleteWorkflowRunLogs(env, jobRow.gh_run_id);
-            if (ok) {
-              await env.DB.prepare("UPDATE jobs SET log_purged = 1 WHERE gh_run_id = ?").bind(jobRow.gh_run_id).run();
-            }
-          }
-        }
       })()
     );
     return json({ ok: true });
@@ -2235,6 +2299,8 @@ var onRequest = async (ctx) => {
     if (path === "/api/jobs" && request.method === "GET") {
       if (url.searchParams.get("reconcile") !== "0") {
         await reconcileActiveJobs(env).catch(() => {
+        });
+        await maybeAutoPurgeOldRuns(env).catch(() => {
         });
       }
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
@@ -2599,7 +2665,27 @@ var onRequest = async (ctx) => {
       await bunkrDeleteFile(env, body.id);
       return withCookie(json({ ok: true }), slidingCookie);
     }
+    if (path === "/api/actions/purge" && request.method === "POST") {
+      const raw = await request.text().catch(() => "");
+      const parsed = raw.trim() ? safeJsonParse(raw, {}) : {};
+      const maxAgeHours = typeof parsed.maxAgeHours === "number" && Number.isFinite(parsed.maxAgeHours) && parsed.maxAgeHours >= 0 ? Math.min(24 * 365, parsed.maxAgeHours) : 0;
+      const result = await purgeCompletedWorkflowRuns(env, { maxAgeHours, limit: 50 });
+      if (result.deleted === 0 && result.failed > 0) {
+        return errorJson(
+          `GitHub rejected deleting workflow runs (HTTP ${result.firstErrorStatus || "error"}). Check GITHUB_TOKEN Actions write permission.`,
+          502
+        );
+      }
+      if (result.remaining === 0) {
+        await saveSettingKey(env, "last_run_purge_at", nowIso()).catch(() => {
+        });
+        lastRunSweepMemMs = Date.now();
+      }
+      return withCookie(json({ ok: true, ...result }), slidingCookie);
+    }
     if (path === "/api/health/system" && request.method === "GET") {
+      await maybeAutoPurgeOldRuns(env).catch(() => {
+      });
       const [bunkrHealth, repoInfo, recentRuns, appSettings] = await Promise.all([
         bunkrCheck(env),
         getRepoInfo(env),

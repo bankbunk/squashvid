@@ -503,6 +503,7 @@ export function App() {
                 notify('Revoked all other device sessions', 'ok');
               }
             }}
+            onRunsPurged={() => void loadJobs({ silent: true, reconcile: false })}
             notify={notify}
           />
         )}
