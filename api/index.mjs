@@ -2087,7 +2087,7 @@ async function getBotState(env, chatId, isOwner = true) {
       newAlbumName: String(p.newAlbumName || ""),
       newAlbumPublic: Boolean(p.newAlbumPublic),
       delivery: p.delivery === "telegram" || p.delivery === "both" ? p.delivery : "bunkr",
-      maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(p.maxParallel || 6))),
+      maxParallel: MAX_PARALLEL_RUNNERS,
       autoStart: Boolean(p.autoStart),
       awaitingInput: p.awaitingInput || null,
       panelMessageId: typeof p.panelMessageId === "number" ? p.panelMessageId : null,
@@ -2113,7 +2113,7 @@ async function getBotState(env, chatId, isOwner = true) {
       newAlbumName: "",
       newAlbumPublic: false,
       delivery: "both",
-      maxParallel: 4,
+      maxParallel: MAX_PARALLEL_RUNNERS,
       autoStart: false,
       awaitingInput: null,
       panelMessageId: null,
@@ -2163,7 +2163,7 @@ async function getBotState(env, chatId, isOwner = true) {
     newAlbumName: comp.newAlbumName || "",
     newAlbumPublic: Boolean(comp.newAlbumPublic),
     delivery: comp.config.delivery || "bunkr",
-    maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, comp.maxParallel || 6)),
+    maxParallel: MAX_PARALLEL_RUNNERS,
     autoStart: false,
     awaitingInput: null,
     panelMessageId: null,
@@ -2314,7 +2314,7 @@ async function dispatchTelegramInbox(env, opts) {
   }
   const appSettings = await getAppSettings(env);
   const batchId = items.length > 1 ? randomId("batch") : null;
-  const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(opts.maxParallel || 4)));
+  const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(opts.maxParallel || MAX_PARALLEL_RUNNERS)));
   const ts = nowIso();
   const createdJobIds = [];
   const titles = [];
@@ -2482,7 +2482,7 @@ function buildMainPanel(items, state, allPresets, notice) {
     if (totalBytes > 0) totParts.push(`In: <b>${fmtSize(totalBytes)}</b>`);
     if (haveEstCount > 0 && totalEstOut > 0) {
       totParts.push(`Est out: <b>~${fmtSize(totalEstOut)}</b>`);
-      const effPar = Math.min(state.maxParallel, items.length);
+      const effPar = Math.min(MAX_PARALLEL_RUNNERS, items.length);
       const wallEst = Math.max(1, Math.ceil(totalEstMin / Math.max(1, effPar)));
       totParts.push(`~${wallEst}m wall`);
     }
@@ -2493,8 +2493,9 @@ function buildMainPanel(items, state, allPresets, notice) {
   lines.push(`\u{1F39B} <b>${escHtml(preset.name)}</b>${tuned ? " <i>(tuned)</i>" : ""}`);
   lines.push(`<code>${escHtml(summarizeShortConfig(config))}</code>`);
   lines.push(`\u{1F5C2} Album: ${albumSummaryText(state)}`);
+  const overflowCount = Math.max(0, items.length - MAX_PARALLEL_RUNNERS);
   lines.push(
-    `\u{1F4E4} Dest: <b>${deliveryBadge(state.delivery)}</b> \xB7 \u26A1 <b>${state.maxParallel}</b> runners${state.autoStart ? " \xB7 \u{1F680} <b>Auto-start ON</b>" : ""}`
+    `\u{1F4E4} Dest: <b>${deliveryBadge(state.delivery)}</b> \xB7 \u26A1 <b>Max (${MAX_PARALLEL_RUNNERS}) runners</b>${overflowCount > 0 ? ` <i>(+${overflowCount} auto-queued)</i>` : ""}${state.autoStart ? " \xB7 \u{1F680} <b>Auto-start ON</b>" : ""}`
   );
   const kb = [];
   if (items.length > 0) {
@@ -2623,7 +2624,7 @@ function buildTuneMenu(state, allPresets) {
     `Base preset: <b>${escHtml(preset.name)}</b>${tuned ? " <i>(overrides active)</i>" : ""}`,
     `<code>${escHtml(summarizeShortConfig(config))}</code>`,
     "",
-    `\u26A1 Parallel runners: <b>${state.maxParallel}</b> / ${MAX_PARALLEL_RUNNERS}`,
+    `\u26A1 Parallel runners: <b>Max 100% (${MAX_PARALLEL_RUNNERS})</b> <i>(overflow auto-queued)</i>`,
     `\u{1F680} Auto-start single sends: <b>${state.autoStart ? "ON" : "OFF"}</b>`,
     "<i>Lower CRF = sharper & bigger. Higher CRF = smaller.</i>"
   ];
@@ -2664,13 +2665,6 @@ function buildTuneMenu(state, allPresets) {
       }))
     );
   }
-  kb.push([
-    { text: "\u22122", callback_data: "p:tpar:-2" },
-    { text: "\u22121", callback_data: "p:tpar:-1" },
-    { text: `\u26A1 ${state.maxParallel} runners`, callback_data: "p:tpar:0" },
-    { text: "+1", callback_data: "p:tpar:1" },
-    { text: "+2", callback_data: "p:tpar:2" }
-  ]);
   kb.push([
     { text: `\u{1F680} Auto-start: ${state.autoStart ? "ON" : "OFF"}`, callback_data: "p:tauto" },
     ...tuned ? [{ text: "\u21A9 Reset overrides", callback_data: "p:trst" }] : []
@@ -3358,7 +3352,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
         albumUrl: state.albumUrl || null,
         newAlbumName: state.newAlbumName || null,
         newAlbumPublic: state.newAlbumPublic,
-        maxParallel: state.maxParallel,
+        maxParallel: MAX_PARALLEL_RUNNERS,
         rememberCreatedAlbumInBot: true,
         replyToMessageId: msg.message_id,
         chatId: ownerId,
@@ -3695,7 +3689,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
         albumUrl: state.albumUrl || null,
         newAlbumName: state.newAlbumName || null,
         newAlbumPublic: state.newAlbumPublic,
-        maxParallel: state.maxParallel,
+        maxParallel: MAX_PARALLEL_RUNNERS,
         rememberCreatedAlbumInBot: true,
         replyToMessageId: msg.message_id,
         chatId: ownerId,
@@ -3742,7 +3736,7 @@ async function syncStateFromWebComposer(env, state) {
   state.albumId = String(comp.albumId || "");
   state.newAlbumName = comp.newAlbumName || "";
   state.newAlbumPublic = Boolean(comp.newAlbumPublic);
-  state.maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, comp.maxParallel || 6));
+  state.maxParallel = MAX_PARALLEL_RUNNERS;
   if (comp.config.delivery) state.delivery = comp.config.delivery;
   if (state.albumMode === "existing" && state.albumId) {
     const albums = await getAlbumsCached(env, state, true).catch(() => state.albumCache);
@@ -3795,7 +3789,7 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
     albumUrl: state.albumUrl || null,
     newAlbumName: state.newAlbumName || null,
     newAlbumPublic: state.newAlbumPublic,
-    maxParallel: state.maxParallel,
+    maxParallel: MAX_PARALLEL_RUNNERS,
     rememberCreatedAlbumInBot: true,
     replyToMessageId: state.lastMessageId,
     chatId: ownerId,
@@ -3807,7 +3801,7 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
     `\u{1F680} <b>Started ${launched.jobIds.length} job${launched.jobIds.length === 1 ? "" : "s"}!</b>`,
     `\u{1F39B} <b>${escHtml(preset.name)}</b> \xB7 <code>${escHtml(summarizeShortConfig(config))}</code>`,
     launched.album ? `\u{1F4C1} Album: <b>${escHtml(launched.album.name)}</b>${launched.createdAlbum ? " <i>(created & saved)</i>" : ""}` : needsBunkr ? "\u{1F4C1} Album: <i>No album (root)</i>" : "\u{1F4E4} Dest: <b>Telegram DM only</b>",
-    `\u{1F4E4} Delivery: <b>${deliveryBadge(state.delivery)}</b> \xB7 \u26A1 Up to <b>${Math.min(state.maxParallel, launched.jobIds.length)}</b> parallel`,
+    `\u{1F4E4} Delivery: <b>${deliveryBadge(state.delivery)}</b> \xB7 \u26A1 <b>${Math.min(MAX_PARALLEL_RUNNERS, launched.jobIds.length)}</b> parallel (max ${MAX_PARALLEL_RUNNERS})${launched.jobIds.length > MAX_PARALLEL_RUNNERS ? ` \xB7 <b>${launched.jobIds.length - MAX_PARALLEL_RUNNERS}</b> queued` : ""}`,
     launched.jobIds.length > 1 ? "<i>Note: Telegram files download one at a time via fast MTProto to avoid rate-limits, then encode in parallel.</i>" : ""
   ].filter(Boolean).join("\n");
   const kb = [
@@ -4049,13 +4043,10 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     return;
   }
   if (data.startsWith("p:tpar:")) {
-    const delta = Number(data.slice(7)) || 0;
-    if (delta !== 0) {
-      state.maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, state.maxParallel + delta));
-      await saveBotState(env, state);
-      await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
-    }
-    await answer(`Max parallel: ${state.maxParallel}`);
+    state.maxParallel = MAX_PARALLEL_RUNNERS;
+    await saveBotState(env, state);
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer(`Always uses max (${MAX_PARALLEL_RUNNERS}) runners \xB7 overflow auto-queued`);
     return;
   }
   if (data === "p:tauto") {
@@ -4445,7 +4436,7 @@ async function reconcileActiveJobs(env) {
     `SELECT id, batch_id, status, gh_run_id, created_at, updated_at
      FROM jobs
      WHERE status NOT IN ('completed','failed','cancelled') AND updated_at < ?
-     ORDER BY created_at DESC LIMIT 30`
+     ORDER BY created_at DESC LIMIT 60`
   ).bind(staleCutoff).all();
   if (!results?.length) return;
   const checkedRuns = /* @__PURE__ */ new Map();

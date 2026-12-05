@@ -112,7 +112,7 @@ async function reconcileActiveJobs(env: Env): Promise<void> {
     `SELECT id, batch_id, status, gh_run_id, created_at, updated_at
      FROM jobs
      WHERE status NOT IN ('completed','failed','cancelled') AND updated_at < ?
-     ORDER BY created_at DESC LIMIT 30`,
+     ORDER BY created_at DESC LIMIT 60`,
   )
     .bind(staleCutoff)
     .all<{
