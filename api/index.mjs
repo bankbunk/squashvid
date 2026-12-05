@@ -355,15 +355,16 @@ async function bunkrDeleteFile(env, fileId) {
 
 // shared/presets.ts
 var BASE_ENCODER_CONFIG = {
-  videoCodec: "libx265",
+  videoCodec: "libsvtav1",
   bitDepth: 10,
   rateControl: "crf",
-  crf: 28,
-  bitrateKbps: 950,
+  crf: 46,
+  bitrateKbps: 500,
   twoPass: false,
   targetSizeMb: 450,
-  encoderPreset: "medium",
-  aqDarkBias: true,
+  encoderPreset: "6",
+  aqDarkBias: false,
+  av1FilmGrain: 0,
   encoderProfile: "auto",
   encoderLevel: "auto",
   container: "mp4",
@@ -402,11 +403,59 @@ var BASE_ENCODER_CONFIG = {
 };
 var BUILTIN_PRESETS = [
   {
-    id: "asmr-smart-crf",
-    name: "ASMR Smart CRF",
-    description: "10-bit HEVC with dark-scene bias (aq-mode=3), single-pass CRF 28. Beats NVEnc 950k while saving ~35% Actions minutes.",
+    id: "asmr-av1-essential",
+    name: "ASMR AV1 Essential",
+    description: "SVT-AV1-Essential 10-bit CRF 46 \xB7 P6 (tune=0) + untouched audio copy. ~22% smaller, cleaner shadows & ~1.9\xD7 faster than HEVC.",
     badge: "Recommended",
-    estLabel: "~280\u2013500 MB/hr",
+    estLabel: "~250\u2013380 MB/hr",
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: "libsvtav1",
+      bitDepth: 10,
+      rateControl: "crf",
+      crf: 46,
+      encoderPreset: "6",
+      aqDarkBias: false,
+      av1FilmGrain: 0,
+      maxResolution: "1080",
+      maxFps: "30",
+      fpsMode: "peak",
+      audioCodec: "copy",
+      audioBitrateKbps: 192,
+      container: "mp4"
+    }
+  },
+  {
+    id: "asmr-ultra-av1",
+    name: "ASMR AV1 Tiny",
+    description: "SVT-AV1-Essential 10-bit CRF 50 \xB7 P5 + untouched audio copy. Maximum squeeze for smallest file sizes.",
+    badge: "Smallest",
+    estLabel: "~190\u2013300 MB/hr",
+    builtIn: true,
+    config: {
+      ...BASE_ENCODER_CONFIG,
+      videoCodec: "libsvtav1",
+      bitDepth: 10,
+      rateControl: "crf",
+      crf: 50,
+      encoderPreset: "5",
+      aqDarkBias: false,
+      av1FilmGrain: 0,
+      maxResolution: "1080",
+      maxFps: "30",
+      fpsMode: "peak",
+      audioCodec: "copy",
+      audioBitrateKbps: 160,
+      container: "mp4"
+    }
+  },
+  {
+    id: "asmr-smart-crf",
+    name: "ASMR HEVC CRF",
+    description: "10-bit HEVC (libx265) CRF 28 with dark-scene bias (aq-mode=3) + untouched audio. Best for older iPhones (14 & below).",
+    badge: "Apple / HEVC",
+    estLabel: "~350\u2013550 MB/hr",
     builtIn: true,
     config: {
       ...BASE_ENCODER_CONFIG,
@@ -445,29 +494,6 @@ var BUILTIN_PRESETS = [
       fpsMode: "peak",
       audioCodec: "copy",
       audioBitrateKbps: 192,
-      container: "mp4"
-    }
-  },
-  {
-    id: "asmr-ultra-av1",
-    name: "ASMR Ultra Squeeze",
-    description: "10-bit SVT-AV1 CRF 35 with untouched original audio copy. Maximum compression for static low-motion videos.",
-    badge: "Smallest",
-    estLabel: "~220\u2013360 MB/hr",
-    builtIn: true,
-    config: {
-      ...BASE_ENCODER_CONFIG,
-      videoCodec: "libsvtav1",
-      bitDepth: 10,
-      rateControl: "crf",
-      crf: 35,
-      encoderPreset: "6",
-      aqDarkBias: false,
-      maxResolution: "1080",
-      maxFps: "30",
-      fpsMode: "peak",
-      audioCodec: "copy",
-      audioBitrateKbps: 160,
       container: "mp4"
     }
   },
@@ -560,7 +586,7 @@ var BUILTIN_PRESETS = [
 ];
 var MAX_PARALLEL_RUNNERS = 20;
 var DEFAULT_COMPOSER_STATE = {
-  presetId: "asmr-smart-crf",
+  presetId: "asmr-av1-essential",
   config: { ...BUILTIN_PRESETS[0].config },
   albumMode: "none",
   albumId: "",
@@ -571,7 +597,7 @@ var DEFAULT_COMPOSER_STATE = {
   settingsExpanded: false
 };
 var DEFAULT_APP_SETTINGS = {
-  defaultPresetId: "asmr-smart-crf",
+  defaultPresetId: "asmr-av1-essential",
   defaultAlbumId: "",
   defaultAlbumName: "",
   autoFitTimeout: true,

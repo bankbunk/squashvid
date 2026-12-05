@@ -36,8 +36,9 @@ export interface EncoderConfig {
   bitrateKbps: number;
   twoPass: boolean;
   targetSizeMb: number;
-  encoderPreset: string; // e.g. 'medium', 'slow', or '0'-'13' for svtav1
+  encoderPreset: string; // e.g. '6' for SVT-AV1-Essential, or 'medium'/'fast' for x265/x264
   aqDarkBias: boolean; // x265 aq-mode=3 + strong-intra-smoothing=0
+  av1FilmGrain?: number; // SVT-AV1 film-grain synthesis level (0 = off, 4-16 for noisy dark footage)
   encoderProfile: string; // 'auto' | 'main' | 'main10' | 'high'
   encoderLevel: string; // 'auto' | '4.0' | '4.1' | '5.0' | '5.1'
   container: ContainerFormat;

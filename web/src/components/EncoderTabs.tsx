@@ -90,7 +90,7 @@ export function EncoderTabs({
   const isHevc = config.videoCodec === 'libx265';
   const isH264 = config.videoCodec === 'libx264';
 
-  const crfRange = isAv1 ? { min: 18, max: 50, rec: '32–38' } : isHevc ? { min: 16, max: 38, rec: '24–30' } : { min: 16, max: 34, rec: '21–26' };
+  const crfRange = isAv1 ? { min: 18, max: 60, rec: '42–50' } : isHevc ? { min: 16, max: 38, rec: '24–30' } : { min: 16, max: 34, rec: '21–26' };
 
   return (
     <div style={{ borderTop: '1px solid var(--border)' }}>
@@ -143,7 +143,7 @@ export function EncoderTabs({
                     const patch: Partial<EncoderConfig> = { videoCodec: vc };
                     if (vc === 'libsvtav1') {
                       patch.encoderPreset = '6';
-                      patch.crf = 35;
+                      patch.crf = 46;
                       patch.bitDepth = 10;
                     } else if (vc === 'libx265') {
                       patch.encoderPreset = 'medium';
@@ -162,8 +162,8 @@ export function EncoderTabs({
                     onChange(patch);
                   }}
                 >
-                  <option value="libx265">H.265 / HEVC (libx265 · CPU)</option>
-                  <option value="libsvtav1">AV1 (SVT-AV1 · Max Squeeze)</option>
+                  <option value="libsvtav1">AV1 (SVT-AV1-Essential · Default)</option>
+                  <option value="libx265">H.265 / HEVC (libx265 · Apple/Older devices)</option>
                   <option value="libx264">H.264 / AVC (libx264 · Universal)</option>
                   <option value="copy">Stream Copy (No Video Re-encode)</option>
                   <option value="none">None (Audio Only)</option>
@@ -411,7 +411,25 @@ export function EncoderTabs({
                   </div>
                 </div>
 
-                <div className="row-wrap" style={{ gap: 20 }}>
+                <div className="row-wrap" style={{ gap: 20, alignItems: 'center' }}>
+                  {isAv1 ? (
+                    <label className="row" style={{ gap: 8, fontSize: 12, color: 'var(--text-2)' }}>
+                      <span>Film Grain Synthesis:</span>
+                      <select
+                        aria-label="AV1 film grain synthesis"
+                        className="select mono"
+                        style={{ height: 28, padding: '0 8px', fontSize: 11.5, width: 'auto' }}
+                        value={Number(config.av1FilmGrain || 0)}
+                        onChange={(e) => onChange({ av1FilmGrain: Number(e.target.value) })}
+                      >
+                        <option value={0}>Off (0 · fastest)</option>
+                        <option value={4}>Subtle (4)</option>
+                        <option value={6}>Light (6)</option>
+                        <option value={8}>Medium (8 · noisy dark)</option>
+                        <option value={12}>Heavy (12 · high-ISO)</option>
+                      </select>
+                    </label>
+                  ) : null}
                   {isHevc ? (
                     <label className="check-row">
                       <input

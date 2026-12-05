@@ -384,13 +384,17 @@ def _video_codec_args(
     elif codec == "libsvtav1":
         pix = "yuv420p10le" if bit_depth == 10 else "yuv420p"
         p_num = preset if preset.isdigit() else "6"
-        args.extend(["-pix_fmt", pix, "-preset", p_num, "-svtav1-params", "tune=0:enable-overlays=1"])
+        svt_params: list[str] = ["tune=0", "enable-overlays=1"]
+        fg = int(config.get("av1FilmGrain") or 0)
+        if 1 <= fg <= 50:
+            svt_params.extend([f"film-grain={fg}", "film-grain-denoise=1"])
+        args.extend(["-pix_fmt", pix, "-preset", p_num, "-svtav1-params", ":".join(svt_params)])
         if bitrate_override_kbps is not None:
             args.extend(["-b:v", f"{bitrate_override_kbps}k"])
         elif rate_ctrl == "abr":
-            args.extend(["-b:v", f"{int(config.get('bitrateKbps') or 700)}k"])
+            args.extend(["-b:v", f"{int(config.get('bitrateKbps') or 500)}k"])
         else:
-            args.extend(["-crf", str(int(config.get("crf") or 35))])
+            args.extend(["-crf", str(int(config.get("crf") or 46))])
 
     elif codec == "libx264":
         args.extend(["-pix_fmt", "yuv420p", "-preset", preset])

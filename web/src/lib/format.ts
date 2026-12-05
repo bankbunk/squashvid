@@ -103,7 +103,12 @@ export function summarizeConfig(cfg: EncoderConfig): string {
         : cfg.audioCodec === 'flac'
           ? 'FLAC'
           : `${cfg.audioCodec.replace('lib', '').toUpperCase()} ${cfg.audioBitrateKbps}k`;
-  const dark = cfg.videoCodec === 'libx265' && cfg.aqDarkBias ? 'aq3' : '';
+  const dark =
+    cfg.videoCodec === 'libx265' && cfg.aqDarkBias
+      ? 'aq3'
+      : cfg.videoCodec === 'libsvtav1' && (cfg.av1FilmGrain || 0) > 0
+        ? `fg${cfg.av1FilmGrain}`
+        : '';
   return [codec, rate, preset, dark, res, fps, audio, `.${cfg.container}`].filter(Boolean).join(' · ');
 }
 
