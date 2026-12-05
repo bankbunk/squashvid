@@ -67,8 +67,22 @@ export function sourceLabel(t: SourceType): string {
     archive: 'Archive',
     torrent: 'Torrent',
     magnet: 'Magnet',
+    telegram: 'Telegram',
   };
   return map[t] || t;
+}
+
+export function fmtSourceDisplay(url: string): string {
+  const raw = String(url || '').trim();
+  if (!raw.toLowerCase().startsWith('telegram://')) return raw;
+  try {
+    const u = new URL(raw);
+    const msgId = u.pathname.replace(/^\/+/, '').split('/')[0] || '';
+    const name = u.searchParams.get('name');
+    return ['Telegram DM', msgId ? `msg #${msgId}` : '', name || ''].filter(Boolean).join(' · ');
+  } catch {
+    return 'Telegram DM media';
+  }
 }
 
 export function summarizeConfig(cfg: EncoderConfig): string {

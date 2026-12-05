@@ -28,6 +28,7 @@ from downloader import (
     resolve_torrent_metadata,
 )
 from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
+from telegram_io import check_telegram_upload_ready, get_telegram_env, upload_telegram_output
 from webhook import WebhookClient
 
 MAX_JOB_BUDGET_SEC = 280 * 60  # Leave ~65m cushion inside 345m timeout for upload & variance
@@ -154,9 +155,17 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         known_size: int | None = payload.get("known_size_bytes")
         raw_fn_map = payload.get("file_names") or config.get("fileNames") or {}
         file_names_map: dict[str, str] = raw_fn_map if isinstance(raw_fn_map, dict) else {}
+        delivery: str = str(payload.get("delivery") or config.get("delivery") or "bunkr").strip().lower()
+        if delivery not in ("bunkr", "telegram", "both"):
+            delivery = "bunkr"
+        tg_meta_raw = payload.get("tg_meta") or config.get("tgMeta")
+        tg_meta: dict[str, Any] | None = tg_meta_raw if isinstance(tg_meta_raw, dict) else None
+        wants_bunkr = delivery in ("bunkr", "both")
+        wants_telegram = delivery in ("telegram", "both")
 
         # Mask sensitive inputs from logs (safe on public repos)
         mask_value(os.environ.get("GOFILE_TOKEN"))
+        get_telegram_env()  # masks TG_API_ID, TG_API_HASH, TG_BOT_TOKEN, TG_OWNER_ID
         mask_value(url)
         mask_value(cookies_text)
         mask_value(config.get("referer"))
@@ -164,35 +173,45 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         mask_value(album_name)
         mask_value(album_url)
         mask_value(config.get("customName"))
+        if tg_meta:
+            mask_value(str(tg_meta.get("chatId") or ""))
+            mask_value(str(tg_meta.get("fileId") or ""))
+            mask_value(str(tg_meta.get("fileName") or ""))
         for _fk, _fv in file_names_map.items():
             mask_value(str(_fk))
             mask_value(str(_fv))
 
         source_type = detect_source_type(url, config.get("sourceOverride") or payload.get("source_type") or "auto")
-        print(f"[job] id={job_id} type={source_type} cores={cores}", flush=True)
+        print(f"[job] id={job_id} type={source_type} delivery={delivery} cores={cores}", flush=True)
 
-        # 1. Pre-flight Bunkr check BEFORE spending time downloading & encoding
+        # 1. Pre-flight destination checks BEFORE spending time downloading & encoding
         repo_is_private = (os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() != "false")
         fallback_allowed = bool(config.get("fallbackToRelease", True)) and repo_is_private
         if bool(config.get("fallbackToRelease", True)) and not repo_is_private:
             print("[security] repo is public; GitHub Release fallback disabled automatically.", flush=True)
-        if not bunkr:
-            if not fallback_allowed:
-                raise RuntimeError("BUNKR_TOKEN secret is not configured in GitHub Actions.")
-            bunkr_online = False
-            warnings.append("BUNKR_TOKEN missing — using private GitHub Release fallback.")
+        if wants_telegram:
+            check_telegram_upload_ready(tg_meta)
+        if wants_bunkr:
+            if not bunkr:
+                if not fallback_allowed:
+                    raise RuntimeError("BUNKR_TOKEN secret is not configured in GitHub Actions.")
+                bunkr_online = False
+                warnings.append("BUNKR_TOKEN missing — using private GitHub Release fallback.")
+            else:
+                client.progress("preflight", "Checking Bunkr health & storage node...", 5.0, force=True)
+                try:
+                    bunkr.check_health()
+                    bunkr.get_upload_node()
+                    bunkr_max_bytes = bunkr.max_size_bytes
+                except Exception as exc:
+                    if fallback_allowed:
+                        bunkr_online = False
+                        warnings.append(f"Bunkr pre-flight failed ({exc}); will fall back to private GitHub Release.")
+                    else:
+                        raise RuntimeError(f"Bunkr pre-flight failed: {exc}") from exc
         else:
-            client.progress("preflight", "Checking Bunkr health & storage node...", 5.0, force=True)
-            try:
-                bunkr.check_health()
-                bunkr.get_upload_node()
-                bunkr_max_bytes = bunkr.max_size_bytes
-            except Exception as exc:
-                if fallback_allowed:
-                    bunkr_online = False
-                    warnings.append(f"Bunkr pre-flight failed ({exc}); will fall back to private GitHub Release.")
-                else:
-                    raise RuntimeError(f"Bunkr pre-flight failed: {exc}") from exc
+            bunkr_online = False
+            bunkr_max_bytes = BUNKR_SAFE_MAX_BYTES  # Also fits Telegram's 2000 MB MTProto bot cap cleanly
 
         # 2. If torrent/magnet, load cached .torrent from D1 or resolve metadata for accurate disk sizing
         cached_torrent_path: str | None = None
@@ -257,6 +276,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             selected_files=selected_files,
             cached_torrent_path=cached_torrent_path,
             progress_cb=_dl_progress,
+            tg_meta=tg_meta,
+            webhook_client=client,
         )
 
         # Separate video vs non-video files
@@ -285,7 +306,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         first_output_info: dict[str, Any] | None = None
         first_probe_est: dict[str, Any] | None = None
         uploaded_records: list[dict[str, Any]] = []
-        used_destination = "bunkr"
+        used_destination = delivery
+        telegram_delivered_count = 0
         release_tag: str | None = None
         custom_name = (config.get("customName") or "").strip()
 
@@ -323,6 +345,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             skipped_reencode = False
             item_dur = 0.0
 
+            item_out_w = 0
+            item_out_h = 0
             if should_encode:
                 client.progress(
                     "probing",
@@ -405,6 +429,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     bunkr_max_bytes=bunkr_max_bytes,
                     progress_cb=_enc_progress,
                 )
+                item_out_w = int(out_info.get("width") or info.get("width") or 0)
+                item_out_h = int(out_info.get("height") or info.get("height") or 0)
                 if first_output_info is None:
                     first_output_info = {
                         "codec": out_info.get("codec"),
@@ -491,43 +517,105 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 )
 
                 # Refresh Bunkr album destination from D1 in case user reassigned it mid-run
-                latest_dest = client.fetch_destination()
-                if latest_dest is not None:
-                    new_aid = latest_dest.get("album_id")
-                    if new_aid != album_id:
-                        album_id = new_aid
-                        album_name = latest_dest.get("album_name")
-                        album_url = latest_dest.get("album_url")
-                        mask_value(album_name)
-                        mask_value(album_url)
-                        print(f"[bunkr] destination updated before upload (album_set={bool(album_id)})", flush=True)
+                if wants_bunkr:
+                    latest_dest = client.fetch_destination()
+                    if latest_dest is not None:
+                        new_aid = latest_dest.get("album_id")
+                        if new_aid != album_id:
+                            album_id = new_aid
+                            album_name = latest_dest.get("album_name")
+                            album_url = latest_dest.get("album_url")
+                            mask_value(album_name)
+                            mask_value(album_url)
+                            print(f"[bunkr] destination updated before upload (album_set={bool(album_id)})", flush=True)
 
                 up_result: dict[str, Any] | None = None
-                dest_used = "bunkr"
-                if bunkr_online and bunkr is not None:
-                    try:
-                        up_result = bunkr.upload_file(
-                            up_path,
-                            album_id=album_id,
-                            chunk_mb=chunk_mb,
-                            display_name=up_name,
-                            progress_cb=_up_progress,
+                dest_used = delivery if wants_bunkr else "telegram"
+                bunkr_file_url: str | None = None
+
+                if wants_bunkr:
+                    if bunkr_online and bunkr is not None:
+                        try:
+                            up_result = bunkr.upload_file(
+                                up_path,
+                                album_id=album_id,
+                                chunk_mb=chunk_mb,
+                                display_name=up_name,
+                                progress_cb=_up_progress,
+                            )
+                            bunkr_file_url = up_result["url"]
+                        except Exception as exc:
+                            if fallback_allowed:
+                                warnings.append(f"Bunkr upload failed ({exc}); fell back to private GitHub Release.")
+                                dest_used = "github_release"
+                                used_destination = "github_release"
+                                release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
+                                up_result = rel_items[0]
+                            else:
+                                raise
+                    else:
+                        dest_used = "github_release"
+                        used_destination = "github_release"
+                        release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
+                        up_result = rel_items[0]
+
+                if wants_telegram:
+                    def _tg_up_progress(done_b: int, tot_b: int, mbps: float) -> None:
+                        frac = done_b / max(1, tot_b)
+                        base_p = up_base_pct + (item_span * 0.10 / part_total if wants_bunkr else 0.0)
+                        span_p = item_span * (0.09 if wants_bunkr else 0.19) / part_total
+                        eta_s = int((tot_b - done_b) / max(1.0, mbps * 1_000_000)) if mbps > 0.05 else None
+                        client.progress(
+                            "uploading",
+                            f"Sending to Telegram {idx}/{total_items} ({frac * 100:.0f}%)",
+                            base_p + frac * span_p,
+                            speed_text=f"{mbps:.1f} MB/s" if mbps > 0 else None,
+                            eta_sec=eta_s,
+                            current_file_index=idx,
+                            total_files_count=total_items,
                         )
+
+                    client.progress(
+                        "uploading",
+                        f"Sending file {idx}/{total_items} to Telegram" + (f" · part {p_idx}/{part_total}" if part_total > 1 else ""),
+                        up_base_pct + (item_span * 0.10 / part_total if wants_bunkr else 0.0),
+                        current_file_index=idx,
+                        total_files_count=total_items,
+                        force=True,
+                    )
+                    try:
+                        tg_res = upload_telegram_output(
+                            up_path,
+                            up_name,
+                            input_bytes=in_size if p_idx == 1 else None,
+                            width=item_out_w,
+                            height=item_out_h,
+                            duration_sec=item_dur,
+                            part_index=p_idx,
+                            part_total=part_total,
+                            wall_sec=int(time.monotonic() - started_at),
+                            bunkr_url=bunkr_file_url,
+                            album_name=album_name if wants_bunkr else None,
+                            album_url=album_url if wants_bunkr else None,
+                            tg_meta=tg_meta,
+                            webhook_client=client,
+                            progress_cb=_tg_up_progress,
+                        )
+                        telegram_delivered_count += 1
+                        if up_result is None:
+                            up_result = tg_res
+                            dest_used = "telegram"
+                        elif dest_used == "both":
+                            used_destination = "both"
                     except Exception as exc:
-                        if fallback_allowed:
-                            warnings.append(f"Bunkr upload failed ({exc}); fell back to private GitHub Release.")
-                            dest_used = "github_release"
-                            used_destination = "github_release"
-                            release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
-                            up_result = rel_items[0]
+                        if wants_bunkr and up_result is not None:
+                            warnings.append(f"Uploaded to Bunkr, but Telegram file delivery failed: {exc}")
+                            dest_used = "bunkr"
+                            used_destination = "bunkr"
                         else:
                             raise
-                else:
-                    dest_used = "github_release"
-                    used_destination = "github_release"
-                    release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
-                    up_result = rel_items[0]
 
+                assert up_result is not None
                 mask_value(up_result["url"])
                 uploaded_records.append({
                     "file_name": up_result["name"],
@@ -536,7 +624,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     "output_size_bytes": up_size,
                     "duration_sec": round(item_dur, 2) if item_dur > 0 else None,
                     "url": up_result["url"],
-                    "album_url": album_url if dest_used == "bunkr" else None,
+                    "album_url": album_url if (wants_bunkr and dest_used in ("bunkr", "both")) else None,
                     "destination": dest_used,
                     "part_index": p_idx,
                     "part_total": part_total,
@@ -576,6 +664,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             "output_info": first_output_info,
             "probe_est": first_probe_est,
             "destination": used_destination,
+            "telegram_delivered": telegram_delivered_count > 0 and telegram_delivered_count == len(uploaded_records),
             "release_tag": release_tag,
             "album_id": album_id,
             "album_name": album_name,

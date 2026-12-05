@@ -68,6 +68,8 @@ def detect_source_type(url: str, override: str = "auto") -> str:
     low = url.strip().lower()
     if low.startswith("magnet:"):
         return "magnet"
+    if low.startswith("telegram://"):
+        return "telegram"
     parsed = urllib.parse.urlparse(url.strip())
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
@@ -230,6 +232,11 @@ def probe_remote_size(
     selected_files: str | None = None,
 ) -> int | None:
     """Best-effort remote byte size check before downloading (for conditional disk cleanup)."""
+    if source_type == "telegram" or url.strip().lower().startswith("telegram://"):
+        tg_m = config.get("tgMeta") if isinstance(config, dict) else None
+        if isinstance(tg_m, dict) and tg_m.get("sizeBytes"):
+            return int(tg_m["sizeBytes"])
+        return None
     headers = _http_headers(config, cookies_text)
     try:
         if source_type in ("torrent", "magnet") and torrent_path and os.path.isfile(torrent_path):
@@ -800,6 +807,8 @@ def download_source(
     selected_files: str | None = None,
     cached_torrent_path: str | None = None,
     progress_cb: ProgressFn | None = None,
+    tg_meta: dict[str, Any] | None = None,
+    webhook_client: Any = None,
 ) -> list[str]:
     """Download target URL into work_dir/raw and return list of local file paths."""
     raw_dir = os.path.join(work_dir, "raw")
@@ -808,7 +817,18 @@ def download_source(
     headers = _http_headers(config, cookies_text)
 
     downloaded: list[str] = []
-    if source_type in ("torrent", "magnet"):
+    if source_type == "telegram":
+        from telegram_io import download_telegram_source
+
+        downloaded = download_telegram_source(
+            url=url,
+            raw_dir=raw_dir,
+            tg_meta=tg_meta or (config.get("tgMeta") if isinstance(config, dict) else None),
+            webhook_client=webhook_client,
+            progress_cb=progress_cb,
+        )
+
+    elif source_type in ("torrent", "magnet"):
         target = cached_torrent_path if (cached_torrent_path and os.path.isfile(cached_torrent_path)) else url
         downloaded = _download_torrent(target, raw_dir, selected_files=selected_files, progress_cb=progress_cb)
 

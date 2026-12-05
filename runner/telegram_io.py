@@ -1,0 +1,985 @@
+"""Fast Telegram MTProto downloader (up to 4 GB) & uploader (up to 2 GB) for Squash runner.
+
+Uses Telethon in `receive_updates=False` mode (zero conflict with Vercel's Bot API webhook)
+with multi-connection parallel DC chunk transfer, FloodWait/FileReference refresh handling,
+FFmpeg thumbnail generation, and safe fallback to standard Telethon / Bot API transfers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import math
+import os
+import random
+import subprocess
+import threading
+import time
+import urllib.parse
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator
+
+import requests
+
+from bunkr import sanitize_filename
+from crypto_util import mask_value
+
+BOT_API_BASE = "https://api.telegram.org"
+BOT_API_DL_LIMIT = 19 * 1024 * 1024   # 19 MiB (cloud Bot API hard cap is 20 MB)
+BOT_API_UP_LIMIT = 48 * 1024 * 1024   # 48 MiB (cloud Bot API hard cap is 50 MB)
+MTPROTO_UP_LIMIT = 2_000_000_000      # 2000 MB safe bot upload limit
+PART_SIZE = 512 * 1024                # 512 KiB max MTProto file part
+
+VIDEO_STREAM_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
+
+DownloadProgressFn = Callable[[float, str | None, int | None, str | None], None]
+UploadProgressFn = Callable[[int, int, float], None]
+
+
+def parse_telegram_url(url: str) -> tuple[str | None, int | None, str | None]:
+    """Parse `telegram://<chat_id>/<message_id>?name=<filename>`."""
+    try:
+        u = urllib.parse.urlparse(url.strip())
+        if u.scheme.lower() != "telegram":
+            return None, None, None
+        chat_id = (u.netloc or "").strip() or None
+        seg = u.path.strip("/").split("/")[0] if u.path else ""
+        msg_id = int(seg) if seg.isdigit() else None
+        qs = urllib.parse.parse_qs(u.query)
+        name = qs.get("name", [None])[0]
+        return chat_id, msg_id, name
+    except Exception:
+        return None, None, None
+
+
+def get_telegram_env() -> tuple[int, str, str, str]:
+    """Return (api_id, api_hash, bot_token, owner_id) and mask all secrets from logs."""
+    api_id_raw = (os.environ.get("TG_API_ID") or "").strip()
+    api_hash = (os.environ.get("TG_API_HASH") or "").strip()
+    bot_token = (os.environ.get("TG_BOT_TOKEN") or "").strip()
+    owner_id = (os.environ.get("TG_OWNER_ID") or "").strip()
+    mask_value(api_id_raw)
+    mask_value(api_hash)
+    mask_value(bot_token)
+    mask_value(owner_id)
+    api_id = int(api_id_raw) if api_id_raw.isdigit() else 0
+    return api_id, api_hash, bot_token, owner_id
+
+
+def check_telegram_upload_ready(tg_meta: dict[str, Any] | None = None) -> None:
+    """Fail fast before encoding if Telegram delivery credentials are missing."""
+    api_id, api_hash, bot_token, owner_id = get_telegram_env()
+    target_chat = str((tg_meta or {}).get("chatId") or owner_id or "").strip()
+    if not bot_token:
+        raise RuntimeError("TG_BOT_TOKEN secret is not configured in GitHub Actions.")
+    if not target_chat:
+        raise RuntimeError("TG_OWNER_ID secret is missing for Telegram delivery.")
+    if not api_id or not api_hash:
+        raise RuntimeError("TG_API_ID / TG_API_HASH secrets are required for large (>50 MB) Telegram uploads.")
+
+
+def _fmt_size(b: int | None) -> str:
+    if not b or b <= 0:
+        return "?"
+    if b >= 1_000_000_000:
+        return f"{b / 1_000_000_000:.2f} GB"
+    return f"{b / 1_000_000:.1f} MB"
+
+
+def _fmt_wall(sec: int | None) -> str:
+    if not sec or sec <= 0:
+        return ""
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f" · {h}h {m}m"
+    if m > 0:
+        return f" · {m}m {s}s"
+    return f" · {s}s"
+
+
+def _bot_api_post(bot_token: str, method: str, payload: dict[str, Any], timeout: int = 30) -> dict[str, Any]:
+    try:
+        r = requests.post(f"{BOT_API_BASE}/bot{bot_token}/{method}", json=payload, timeout=timeout)
+        return r.json()
+    except Exception as exc:
+        return {"ok": False, "description": str(exc)}
+
+
+@contextmanager
+def telegram_mtproto_lease(
+    webhook_client: Any,
+    label: str,
+    stage: str,
+    base_pct: float,
+    max_wait_sec: int = 2700,
+) -> Iterator[Callable[[], None]]:
+    """Acquire atomic 1-at-a-time MTProto lease from D1 so parallel runners never collide."""
+    if webhook_client is None or not hasattr(webhook_client, "tg_lease"):
+        yield (lambda: None)
+        return
+
+    acquired = False
+    deadline = time.monotonic() + max_wait_sec
+    attempt = 0
+    consecutive_err = 0
+    last_renew = time.monotonic()
+
+    while time.monotonic() < deadline:
+        attempt += 1
+        res = webhook_client.tg_lease("acquire", ttl_sec=240)
+        if res is None:
+            consecutive_err += 1
+            if consecutive_err >= 5:
+                print("[telegram] lease endpoint unreachable; proceeding after jitter", flush=True)
+                time.sleep(random.uniform(2.0, 6.0))
+                break
+        else:
+            consecutive_err = 0
+            if res.get("acquired"):
+                acquired = True
+                last_renew = time.monotonic()
+                if attempt > 1:
+                    print(f"[telegram] acquired MTProto lease after {attempt} checks", flush=True)
+                break
+        if attempt == 1 or attempt % 4 == 0:
+            webhook_client.progress(stage, label, base_pct, force=(attempt == 1))
+        sleep_s = float((res or {}).get("retryAfterSec") or 8) + random.uniform(0.5, 3.0)
+        time.sleep(min(sleep_s, 15.0))
+
+    def _maybe_renew() -> None:
+        nonlocal last_renew
+        if not acquired:
+            return
+        now = time.monotonic()
+        if now - last_renew >= 80.0:
+            last_renew = now
+            webhook_client.tg_lease("renew", ttl_sec=240)
+
+    try:
+        yield _maybe_renew
+    finally:
+        if acquired:
+            webhook_client.tg_lease("release")
+
+
+def _try_bot_api_small_download(
+    bot_token: str,
+    file_id: str,
+    out_dir: str,
+    fallback_name: str,
+    progress_cb: DownloadProgressFn | None = None,
+) -> str | None:
+    """Instant HTTP download via cloud Bot API for small files (<= 19 MiB)."""
+    info = _bot_api_post(bot_token, "getFile", {"file_id": file_id}, timeout=20)
+    if not info.get("ok"):
+        return None
+    result = info.get("result") or {}
+    file_path = result.get("file_path")
+    file_size = int(result.get("file_size") or 0)
+    if not file_path or file_size > BOT_API_DL_LIMIT:
+        return None
+
+    name = sanitize_filename(fallback_name or os.path.basename(file_path) or "telegram_video.mp4")
+    mask_value(name)
+    out_path = os.path.join(out_dir, name)
+    dl_url = f"{BOT_API_BASE}/file/bot{bot_token}/{file_path}"
+    started = time.monotonic()
+    done = 0
+    with requests.get(dl_url, stream=True, timeout=120) as resp:
+        if resp.status_code != 200:
+            return None
+        total = int(resp.headers.get("Content-Length") or file_size or 0)
+        with open(out_path, "wb") as fh:
+            for chunk in resp.iter_content(chunk_size=256 * 1024):
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                done += len(chunk)
+                if progress_cb and total > 0:
+                    elapsed = max(0.05, time.monotonic() - started)
+                    mbps = done / elapsed / 1_000_000
+                    eta = int((total - done) / max(1.0, done / elapsed))
+                    progress_cb(min(99.0, (done / total) * 100.0), f"{mbps:.1f} MB/s", eta, "Downloading from Telegram")
+    if done <= 0:
+        return None
+    if progress_cb:
+        progress_cb(100.0, None, 0, "Downloaded from Telegram")
+    print(f"[telegram] small file fetched via Bot API ({done / 1_000_000:.1f} MB)", flush=True)
+    return out_path
+
+
+async def _start_bot_client(api_id: int, api_hash: str, bot_token: str) -> Any:
+    from telethon import TelegramClient
+    from telethon.errors import FloodWaitError
+    from telethon.sessions import MemorySession
+
+    client = TelegramClient(
+        MemorySession(),
+        api_id,
+        api_hash,
+        receive_updates=False,
+        connection_retries=6,
+        retry_delay=2,
+        flood_sleep_threshold=180,
+    )
+    for attempt in range(1, 5):
+        try:
+            await client.start(bot_token=bot_token)
+            return client
+        except FloodWaitError as fw:
+            wait_s = int(getattr(fw, "seconds", 10)) + 2
+            print(f"[telegram] auth FloodWait {wait_s}s (attempt {attempt}/4)...", flush=True)
+            if wait_s > 600 or attempt == 4:
+                await client.disconnect()
+                raise
+            await asyncio.sleep(wait_s)
+    return client
+
+
+def _doc_filename(doc: Any, fallback: str) -> str:
+    from telethon.tl.types import DocumentAttributeFilename
+
+    for attr in getattr(doc, "attributes", None) or []:
+        if isinstance(attr, DocumentAttributeFilename) and getattr(attr, "file_name", None):
+            return str(attr.file_name)
+    return fallback
+
+
+async def _fetch_message_by_id(client: Any, msg_id: int) -> tuple[Any, list[Any]]:
+    from telethon.tl.functions.messages import GetMessagesRequest
+    from telethon.tl.types import InputMessageID, Message
+
+    res = await client(GetMessagesRequest(id=[InputMessageID(id=int(msg_id))]))
+    users = list(getattr(res, "users", None) or [])
+    messages = list(getattr(res, "messages", None) or [])
+    for m in messages:
+        if isinstance(m, Message) and getattr(m, "id", None) == int(msg_id):
+            return m, users
+    return None, users
+
+
+def _write_at(fd: int, lock: threading.Lock, offset: int, data: bytes) -> None:
+    if hasattr(os, "pwrite"):
+        os.pwrite(fd, data, offset)
+    else:
+        with lock:
+            os.lseek(fd, offset, os.SEEK_SET)
+            os.write(fd, data)
+
+
+async def _parallel_download_document(
+    client: Any,
+    msg_id: int,
+    doc: Any,
+    out_path: str,
+    progress_cb: DownloadProgressFn | None,
+    renew_cb: Callable[[], None],
+) -> None:
+    from telethon.errors import FileReferenceExpiredError, FloodWaitError
+    from telethon.tl.functions.upload import GetFileRequest
+    from telethon.tl.types import InputDocumentFileLocation
+
+    total = int(doc.size)
+    dc_id = int(doc.dc_id)
+    part_count = max(1, math.ceil(total / PART_SIZE))
+    num_workers = min(part_count, 6 if total >= 80_000_000 else 4)
+
+    offsets: asyncio.Queue[int] = asyncio.Queue()
+    for i in range(part_count):
+        offsets.put_nowait(i * PART_SIZE)
+
+    ref_state = {"file_reference": bytes(doc.file_reference)}
+    ref_lock = asyncio.Lock()
+    write_lock = threading.Lock()
+    done_bytes = 0
+    started = time.monotonic()
+    last_report = 0.0
+    abort_err: list[BaseException] = []
+
+    with open(out_path, "wb") as init_fh:
+        init_fh.truncate(total)
+    fd = os.open(out_path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+
+    async def _borrow(idx: int) -> tuple[Any, bool]:
+        # Worker 0 on home DC can also use a dedicated borrowed sender for smooth pipelining
+        sender = await client._borrow_exported_sender(dc_id)
+        return sender, True
+
+    borrowed: list[Any] = []
+    try:
+        for i in range(num_workers):
+            s, _ = await _borrow(i)
+            borrowed.append(s)
+
+        async def _worker(sender: Any) -> None:
+            nonlocal done_bytes, last_report
+            retries_by_off: dict[int, int] = {}
+            while not abort_err:
+                try:
+                    off = offsets.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    req = GetFileRequest(
+                        location=InputDocumentFileLocation(
+                            id=doc.id,
+                            access_hash=doc.access_hash,
+                            file_reference=ref_state["file_reference"],
+                            thumb_size="",
+                        ),
+                        offset=off,
+                        limit=PART_SIZE,
+                    )
+                    res = await sender.send(req)
+                    chunk = bytes(res.bytes)
+                    if not chunk:
+                        raise RuntimeError(f"Empty chunk at offset {off}")
+                    expected = min(PART_SIZE, total - off)
+                    if len(chunk) > expected:
+                        chunk = chunk[:expected]
+                    _write_at(fd, write_lock, off, chunk)
+                    done_bytes += len(chunk)
+                    now = time.monotonic()
+                    renew_cb()
+                    if progress_cb and (now - last_report >= 1.2 or done_bytes >= total):
+                        last_report = now
+                        elapsed = max(0.1, now - started)
+                        bps = done_bytes / elapsed
+                        pct = min(99.5, (done_bytes / max(1, total)) * 100.0)
+                        eta = int((total - done_bytes) / max(1.0, bps))
+                        progress_cb(
+                            pct,
+                            f"{bps / 1_000_000:.1f} MB/s",
+                            eta,
+                            f"Downloading from Telegram ({pct:.0f}%)",
+                        )
+                except FloodWaitError as fw:
+                    wait_s = int(getattr(fw, "seconds", 5)) + 1
+                    print(f"[telegram] chunk FloodWait {wait_s}s", flush=True)
+                    await asyncio.sleep(min(wait_s, 120))
+                    offsets.put_nowait(off)
+                except FileReferenceExpiredError:
+                    old_ref = ref_state["file_reference"]
+                    async with ref_lock:
+                        if ref_state["file_reference"] == old_ref:
+                            fresh_msg, _ = await _fetch_message_by_id(client, msg_id)
+                            if fresh_msg and getattr(fresh_msg, "media", None) and getattr(fresh_msg.media, "document", None):
+                                ref_state["file_reference"] = bytes(fresh_msg.media.document.file_reference)
+                                print("[telegram] refreshed expired file_reference", flush=True)
+                            else:
+                                raise
+                    cnt = retries_by_off.get(off, 0) + 1
+                    if cnt > 4:
+                        raise
+                    retries_by_off[off] = cnt
+                    offsets.put_nowait(off)
+                except Exception as exc:
+                    cnt = retries_by_off.get(off, 0) + 1
+                    if cnt <= 3 and not abort_err:
+                        retries_by_off[off] = cnt
+                        await asyncio.sleep(1.5 * cnt)
+                        offsets.put_nowait(off)
+                    else:
+                        abort_err.append(exc)
+                        return
+
+        await asyncio.gather(*(_worker(s) for s in borrowed))
+        if abort_err:
+            raise abort_err[0]
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        for s in borrowed:
+            try:
+                await client._return_exported_sender(s)
+            except Exception:
+                try:
+                    await s.disconnect()
+                except Exception:
+                    pass
+
+    actual = os.path.getsize(out_path)
+    if actual != total:
+        raise RuntimeError(f"Incomplete Telegram download ({actual}/{total} bytes)")
+
+
+async def _mtproto_download_async(
+    api_id: int,
+    api_hash: str,
+    bot_token: str,
+    msg_id: int,
+    out_dir: str,
+    fallback_name: str,
+    progress_cb: DownloadProgressFn | None,
+    renew_cb: Callable[[], None],
+) -> str:
+    client = await _start_bot_client(api_id, api_hash, bot_token)
+    try:
+        msg, _ = await _fetch_message_by_id(client, msg_id)
+        if not msg or not getattr(msg, "media", None) or not getattr(msg.media, "document", None):
+            raise RuntimeError(
+                f"Telegram message #{msg_id} was not found or has no downloadable file (was the message deleted?)."
+            )
+        doc = msg.media.document
+        total = int(doc.size)
+        raw_name = _doc_filename(doc, fallback_name or f"tg_video_{msg_id}.mp4")
+        safe_name = sanitize_filename(raw_name)
+        mask_value(safe_name)
+        out_path = os.path.join(out_dir, safe_name)
+
+        print(f"[telegram] starting MTProto download ({total / 1_000_000:.1f} MB, dc={doc.dc_id})", flush=True)
+        started = time.monotonic()
+        used_parallel = False
+        if total >= 8 * 1024 * 1024 and hasattr(client, "_borrow_exported_sender"):
+            try:
+                await _parallel_download_document(client, msg_id, doc, out_path, progress_cb, renew_cb)
+                used_parallel = True
+            except Exception as exc:
+                print(f"[telegram] parallel download fallback ({exc.__class__.__name__}); using standard stream", flush=True)
+                try:
+                    if os.path.exists(out_path):
+                        os.remove(out_path)
+                except OSError:
+                    pass
+
+        if not used_parallel:
+            last_rep = 0.0
+
+            def _std_cb(cur: int, tot: int) -> None:
+                nonlocal last_rep
+                renew_cb()
+                now = time.monotonic()
+                if progress_cb and tot > 0 and (now - last_rep >= 1.2 or cur >= tot):
+                    last_rep = now
+                    el = max(0.1, now - started)
+                    bps = cur / el
+                    pct = min(99.5, (cur / tot) * 100.0)
+                    eta = int((tot - cur) / max(1.0, bps))
+                    progress_cb(pct, f"{bps / 1_000_000:.1f} MB/s", eta, f"Downloading from Telegram ({pct:.0f}%)")
+
+            await client.download_media(msg, file=out_path, progress_callback=_std_cb)
+
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) <= 0:
+            raise RuntimeError("Telegram download produced an empty file.")
+        elapsed = max(0.1, time.monotonic() - started)
+        final_sz = os.path.getsize(out_path)
+        print(
+            f"[telegram] downloaded {final_sz / 1_000_000:.1f} MB in {elapsed:.1f}s "
+            f"({final_sz / elapsed / 1_000_000:.1f} MB/s, mode={'parallel' if used_parallel else 'stream'})",
+            flush=True,
+        )
+        if progress_cb:
+            progress_cb(100.0, f"{final_sz / elapsed / 1_000_000:.1f} MB/s", 0, "Downloaded from Telegram")
+        return out_path
+    finally:
+        await client.disconnect()
+
+
+def download_telegram_source(
+    url: str,
+    raw_dir: str,
+    tg_meta: dict[str, Any] | None = None,
+    webhook_client: Any = None,
+    progress_cb: DownloadProgressFn | None = None,
+) -> list[str]:
+    """Download a file from Telegram private DM (supports up to 4 GB via MTProto)."""
+    meta = tg_meta or {}
+    u_chat, u_msg, u_name = parse_telegram_url(url)
+    msg_id = int(meta.get("messageId") or u_msg or 0)
+    file_id = str(meta.get("fileId") or "").strip()
+    known_sz = meta.get("sizeBytes")
+    fallback_name = str(meta.get("fileName") or u_name or f"tg_video_{msg_id}.mp4").strip()
+    mask_value(fallback_name)
+    if u_chat:
+        mask_value(u_chat)
+
+    api_id, api_hash, bot_token, _ = get_telegram_env()
+    if not bot_token:
+        raise RuntimeError("TG_BOT_TOKEN secret is not configured in GitHub Actions.")
+
+    os.makedirs(raw_dir, exist_ok=True)
+
+    # Fast path for small files (<= 19 MiB): zero MTProto login overhead
+    if file_id and (known_sz is None or int(known_sz) <= BOT_API_DL_LIMIT):
+        small_path = _try_bot_api_small_download(bot_token, file_id, raw_dir, fallback_name, progress_cb)
+        if small_path:
+            return [small_path]
+
+    if not api_id or not api_hash:
+        raise RuntimeError("TG_API_ID and TG_API_HASH secrets are required to download files larger than 20 MB from Telegram.")
+    if msg_id <= 0:
+        raise RuntimeError("Missing Telegram message_id for MTProto download.")
+
+    with telegram_mtproto_lease(
+        webhook_client,
+        label="Waiting for Telegram download slot...",
+        stage="downloading",
+        base_pct=12.0,
+    ) as renew_cb:
+        path = asyncio.run(
+            _mtproto_download_async(
+                api_id=api_id,
+                api_hash=api_hash,
+                bot_token=bot_token,
+                msg_id=msg_id,
+                out_dir=raw_dir,
+                fallback_name=fallback_name,
+                progress_cb=progress_cb,
+                renew_cb=renew_cb,
+            )
+        )
+    return [path]
+
+
+def _make_video_thumbnail(video_path: str, duration_sec: float, out_thumb: str) -> str | None:
+    """Extract a crisp <=320px JPEG thumbnail (<200 KB) for Telegram video previews."""
+    try:
+        seek = max(0.5, min(duration_sec * 0.2, max(0.5, duration_sec - 1.0))) if duration_sec > 2 else 0.0
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{seek:.2f}", "-i", video_path,
+            "-frames:v", "1",
+            "-vf", "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+            "-q:v", "5",
+            out_thumb,
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=30)
+        if res.returncode == 0 and os.path.isfile(out_thumb) and 0 < os.path.getsize(out_thumb) <= 200_000:
+            return out_thumb
+    except Exception:
+        pass
+    return None
+
+
+def _build_upload_caption(
+    display_name: str,
+    input_bytes: int | None,
+    output_bytes: int,
+    part_index: int,
+    part_total: int,
+    wall_sec: int | None,
+    bunkr_url: str | None,
+    album_name: str | None,
+    album_url: str | None,
+) -> str:
+    pct = (
+        f" (−{((input_bytes - output_bytes) / input_bytes) * 100:.1f}%)"
+        if input_bytes and input_bytes > 0 and part_total == 1
+        else ""
+    )
+    part_tag = f" (part {part_index}/{part_total})" if part_total > 1 else ""
+    lines = [
+        f"✅ <b>{html.escape(display_name[:180])}{part_tag}</b>",
+        f"📦 <code>{(_fmt_size(input_bytes) + ' → ') if (input_bytes and part_index == 1) else ''}{_fmt_size(output_bytes)}{pct}</code>{_fmt_wall(wall_sec)}",
+    ]
+    if album_name:
+        lines.append(f"📁 Album: <b>{html.escape(album_name[:80])}</b>")
+    if bunkr_url and bunkr_url.startswith(("http://", "https://")):
+        lines.append(f"🔗 {html.escape(bunkr_url)}")
+    if album_url and album_url.startswith(("http://", "https://")) and album_url != bunkr_url:
+        lines.append(f"📂 {html.escape(album_url)}")
+    return "\n".join(lines)[:1020]
+
+
+def _try_bot_api_small_upload(
+    bot_token: str,
+    chat_id: str,
+    file_path: str,
+    display_name: str,
+    caption: str,
+    width: int,
+    height: int,
+    duration: int,
+    thumb_path: str | None,
+    is_video: bool,
+    reply_to: int | None,
+    bunkr_url: str | None,
+    album_url: str | None,
+) -> int | None:
+    size = os.path.getsize(file_path)
+    if size > BOT_API_UP_LIMIT:
+        return None
+    method = "sendVideo" if is_video else "sendDocument"
+    field = "video" if is_video else "document"
+    data: dict[str, Any] = {
+        "chat_id": chat_id,
+        "caption": caption,
+        "parse_mode": "HTML",
+    }
+    if reply_to and reply_to > 0:
+        data["reply_to_message_id"] = str(reply_to)
+        data["allow_sending_without_reply"] = "true"
+    if is_video:
+        data["supports_streaming"] = "true"
+        if duration > 0:
+            data["duration"] = str(duration)
+        if width > 0:
+            data["width"] = str(width)
+        if height > 0:
+            data["height"] = str(height)
+
+    buttons: list[dict[str, str]] = []
+    if bunkr_url and bunkr_url.startswith(("http://", "https://")):
+        buttons.append({"text": "🔗 Direct Link", "url": bunkr_url})
+    if album_url and album_url.startswith(("http://", "https://")):
+        buttons.append({"text": "📂 Open Album", "url": album_url})
+    if buttons:
+        data["reply_markup"] = json.dumps({"inline_keyboard": [buttons]})
+
+    files: dict[str, Any] = {}
+    fh = open(file_path, "rb")
+    tfh = open(thumb_path, "rb") if (thumb_path and os.path.isfile(thumb_path)) else None
+    try:
+        files[field] = (display_name, fh, "video/mp4" if is_video else "application/octet-stream")
+        if tfh is not None:
+            files["thumbnail"] = ("thumb.jpg", tfh, "image/jpeg")
+        resp = requests.post(f"{BOT_API_BASE}/bot{bot_token}/{method}", data=data, files=files, timeout=300)
+        j = resp.json()
+        if j.get("ok") and j.get("result", {}).get("message_id"):
+            print(f"[telegram] uploaded small file via Bot API ({size / 1_000_000:.1f} MB)", flush=True)
+            return int(j["result"]["message_id"])
+    except Exception:
+        return None
+    finally:
+        fh.close()
+        if tfh is not None:
+            tfh.close()
+    return None
+
+
+async def _parallel_upload_file(
+    client: Any,
+    file_path: str,
+    display_name: str,
+    progress_cb: UploadProgressFn | None,
+    renew_cb: Callable[[], None],
+) -> Any:
+    from telethon.errors import FloodWaitError
+    from telethon.tl.functions.upload import SaveBigFilePartRequest
+    from telethon.tl.types import InputFileBig
+
+    total = os.path.getsize(file_path)
+    total_parts = max(1, math.ceil(total / PART_SIZE))
+    file_id = random.getrandbits(63)
+    dc_id = int(client.session.dc_id)
+    num_workers = min(total_parts, 4)
+
+    queue: asyncio.Queue[int] = asyncio.Queue()
+    for p in range(total_parts):
+        queue.put_nowait(p)
+
+    done_bytes = 0
+    started = time.monotonic()
+    last_rep = 0.0
+    abort_err: list[BaseException] = []
+    read_lock = threading.Lock()
+    fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+    borrowed: list[Any] = []
+    try:
+        for _ in range(num_workers):
+            borrowed.append(await client._borrow_exported_sender(dc_id))
+
+        async def _worker(sender: Any) -> None:
+            nonlocal done_bytes, last_rep
+            retries: dict[int, int] = {}
+            while not abort_err:
+                try:
+                    part_idx = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                off = part_idx * PART_SIZE
+                length = min(PART_SIZE, total - off)
+                if hasattr(os, "pread"):
+                    chunk = os.pread(fd, length, off)
+                else:
+                    with read_lock:
+                        os.lseek(fd, off, os.SEEK_SET)
+                        chunk = os.read(fd, length)
+                try:
+                    await sender.send(
+                        SaveBigFilePartRequest(
+                            file_id=file_id,
+                            file_part=part_idx,
+                            file_total_parts=total_parts,
+                            bytes=chunk,
+                        )
+                    )
+                    done_bytes += len(chunk)
+                    now = time.monotonic()
+                    renew_cb()
+                    if progress_cb and (now - last_rep >= 1.2 or done_bytes >= total):
+                        last_rep = now
+                        el = max(0.1, now - started)
+                        progress_cb(done_bytes, total, done_bytes / el / 1_000_000)
+                except FloodWaitError as fw:
+                    wait_s = int(getattr(fw, "seconds", 5)) + 1
+                    print(f"[telegram] upload FloodWait {wait_s}s", flush=True)
+                    await asyncio.sleep(min(wait_s, 120))
+                    queue.put_nowait(part_idx)
+                except Exception as exc:
+                    cnt = retries.get(part_idx, 0) + 1
+                    if cnt <= 3 and not abort_err:
+                        retries[part_idx] = cnt
+                        await asyncio.sleep(1.5 * cnt)
+                        queue.put_nowait(part_idx)
+                    else:
+                        abort_err.append(exc)
+                        return
+
+        await asyncio.gather(*(_worker(s) for s in borrowed))
+        if abort_err:
+            raise abort_err[0]
+        return InputFileBig(id=file_id, parts=total_parts, name=display_name)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        for s in borrowed:
+            try:
+                await client._return_exported_sender(s)
+            except Exception:
+                try:
+                    await s.disconnect()
+                except Exception:
+                    pass
+
+
+async def _mtproto_upload_async(
+    api_id: int,
+    api_hash: str,
+    bot_token: str,
+    chat_id_int: int,
+    probe_msg_id: int | None,
+    reply_to: int | None,
+    file_path: str,
+    display_name: str,
+    caption: str,
+    width: int,
+    height: int,
+    duration: int,
+    thumb_path: str | None,
+    is_video: bool,
+    progress_cb: UploadProgressFn | None,
+    renew_cb: Callable[[], None],
+) -> int:
+    from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, InputPeerUser
+
+    client = await _start_bot_client(api_id, api_hash, bot_token)
+    try:
+        # Resolve owner's access_hash from an existing message in the DM via GetMessagesRequest
+        peer: Any = None
+        for mid in [probe_msg_id, reply_to]:
+            if not mid or mid <= 0:
+                continue
+            _, users = await _fetch_message_by_id(client, int(mid))
+            for u in users:
+                if int(getattr(u, "id", 0)) == chat_id_int and getattr(u, "access_hash", None) is not None:
+                    peer = InputPeerUser(user_id=chat_id_int, access_hash=int(u.access_hash))
+                    break
+            if peer is not None:
+                break
+        if peer is None:
+            peer = await client.get_input_entity(chat_id_int)
+
+        total = os.path.getsize(file_path)
+        started = time.monotonic()
+        print(f"[telegram] starting MTProto upload ({total / 1_000_000:.1f} MB)", flush=True)
+
+        uploaded_handle: Any = None
+        used_parallel = False
+        if total > 10 * 1024 * 1024 and hasattr(client, "_borrow_exported_sender"):
+            try:
+                uploaded_handle = await _parallel_upload_file(client, file_path, display_name, progress_cb, renew_cb)
+                used_parallel = True
+            except Exception as exc:
+                print(f"[telegram] parallel upload fallback ({exc.__class__.__name__}); using standard stream", flush=True)
+
+        if uploaded_handle is None:
+            last_rep = 0.0
+
+            def _std_cb(cur: int, tot: int) -> None:
+                nonlocal last_rep
+                renew_cb()
+                now = time.monotonic()
+                if progress_cb and tot > 0 and (now - last_rep >= 1.2 or cur >= tot):
+                    last_rep = now
+                    el = max(0.1, now - started)
+                    progress_cb(cur, tot, cur / el / 1_000_000)
+
+            uploaded_handle = await client.upload_file(
+                file_path,
+                part_size_kb=512,
+                file_name=display_name,
+                progress_callback=_std_cb,
+            )
+
+        attrs: list[Any] = [DocumentAttributeFilename(file_name=display_name)]
+        if is_video:
+            attrs.insert(
+                0,
+                DocumentAttributeVideo(
+                    duration=max(1, int(duration or 0)),
+                    w=max(1, int(width or 0)),
+                    h=max(1, int(height or 0)),
+                    supports_streaming=True,
+                ),
+            )
+
+        sent = await client.send_file(
+            peer,
+            uploaded_handle,
+            caption=caption,
+            parse_mode="html",
+            thumb=thumb_path if (thumb_path and os.path.isfile(thumb_path)) else None,
+            attributes=attrs,
+            supports_streaming=is_video,
+            force_document=not is_video,
+            reply_to=reply_to if (reply_to and reply_to > 0) else None,
+            mime_type="video/mp4" if (is_video and display_name.lower().endswith(".mp4")) else None,
+        )
+        el = max(0.1, time.monotonic() - started)
+        print(
+            f"[telegram] uploaded {total / 1_000_000:.1f} MB in {el:.1f}s "
+            f"({total / el / 1_000_000:.1f} MB/s, mode={'parallel' if used_parallel else 'stream'})",
+            flush=True,
+        )
+        return int(getattr(sent, "id", 0))
+    finally:
+        await client.disconnect()
+
+
+def upload_telegram_output(
+    file_path: str,
+    display_name: str,
+    *,
+    input_bytes: int | None = None,
+    width: int = 0,
+    height: int = 0,
+    duration_sec: float = 0.0,
+    part_index: int = 1,
+    part_total: int = 1,
+    wall_sec: int | None = None,
+    bunkr_url: str | None = None,
+    album_name: str | None = None,
+    album_url: str | None = None,
+    tg_meta: dict[str, Any] | None = None,
+    webhook_client: Any = None,
+    progress_cb: UploadProgressFn | None = None,
+) -> dict[str, Any]:
+    """Upload compressed media directly to the owner's Telegram DM (up to 2 GB)."""
+    api_id, api_hash, bot_token, owner_id = get_telegram_env()
+    meta = tg_meta or {}
+    chat_id = str(meta.get("chatId") or owner_id or "").strip()
+    if not bot_token or not chat_id:
+        raise RuntimeError("Missing TG_BOT_TOKEN or TG_OWNER_ID for Telegram delivery.")
+    mask_value(chat_id)
+    mask_value(display_name)
+
+    size = os.path.getsize(file_path)
+    if size > MTPROTO_UP_LIMIT:
+        raise RuntimeError(f"Output file ({size / 1_000_000:.1f} MB) exceeds Telegram's 2000 MB bot upload limit.")
+
+    ext = os.path.splitext(display_name)[1].lower()
+    is_video = ext in VIDEO_STREAM_EXTS and width > 0 and height > 0
+    reply_to_raw = meta.get("replyToMessageId") or meta.get("messageId")
+    reply_to = int(reply_to_raw) if reply_to_raw and str(reply_to_raw).isdigit() else None
+
+    caption = _build_upload_caption(
+        display_name=display_name,
+        input_bytes=input_bytes,
+        output_bytes=size,
+        part_index=part_index,
+        part_total=part_total,
+        wall_sec=wall_sec,
+        bunkr_url=bunkr_url,
+        album_name=album_name,
+        album_url=album_url,
+    )
+
+    thumb_path = f"{file_path}.tgthumb.jpg" if is_video else None
+    if thumb_path:
+        thumb_path = _make_video_thumbnail(file_path, duration_sec, thumb_path)
+
+    temp_status_msg_id: int | None = None
+    try:
+        # Fast path for <= 48 MiB
+        if size <= BOT_API_UP_LIMIT:
+            mid = _try_bot_api_small_upload(
+                bot_token=bot_token,
+                chat_id=chat_id,
+                file_path=file_path,
+                display_name=display_name,
+                caption=caption,
+                width=width,
+                height=height,
+                duration=int(round(duration_sec)),
+                thumb_path=thumb_path,
+                is_video=is_video,
+                reply_to=reply_to,
+                bunkr_url=bunkr_url,
+                album_url=album_url,
+            )
+            if mid:
+                if progress_cb:
+                    progress_cb(size, size, 0.0)
+                return {"message_id": mid, "url": f"telegram://{chat_id}/{mid}", "name": display_name, "size": size}
+
+        if not api_id or not api_hash:
+            raise RuntimeError("TG_API_ID and TG_API_HASH are required to upload files larger than 50 MB to Telegram.")
+
+        # Send a brief temporary Bot API status message so MTProto always has a guaranteed valid message_id
+        # to resolve the owner's InputPeerUser(access_hash) even for web-launched URL jobs!
+        probe_res = _bot_api_post(
+            bot_token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"📤 Uploading compressed file to Telegram ({_fmt_size(size)})…",
+                "disable_notification": True,
+            },
+            timeout=15,
+        )
+        if probe_res.get("ok") and probe_res.get("result", {}).get("message_id"):
+            temp_status_msg_id = int(probe_res["result"]["message_id"])
+
+        with telegram_mtproto_lease(
+            webhook_client,
+            label="Waiting for Telegram upload slot...",
+            stage="uploading",
+            base_pct=88.0,
+        ) as renew_cb:
+            sent_id = asyncio.run(
+                _mtproto_upload_async(
+                    api_id=api_id,
+                    api_hash=api_hash,
+                    bot_token=bot_token,
+                    chat_id_int=int(chat_id),
+                    probe_msg_id=temp_status_msg_id,
+                    reply_to=reply_to,
+                    file_path=file_path,
+                    display_name=display_name,
+                    caption=caption,
+                    width=width,
+                    height=height,
+                    duration=int(round(duration_sec)),
+                    thumb_path=thumb_path,
+                    is_video=is_video,
+                    progress_cb=progress_cb,
+                    renew_cb=renew_cb,
+                )
+            )
+        return {"message_id": sent_id, "url": f"telegram://{chat_id}/{sent_id}", "name": display_name, "size": size}
+    finally:
+        if thumb_path and os.path.isfile(thumb_path):
+            try:
+                os.remove(thumb_path)
+            except OSError:
+                pass
+        if temp_status_msg_id:
+            _bot_api_post(bot_token, "deleteMessage", {"chat_id": chat_id, "message_id": temp_status_msg_id}, timeout=10)

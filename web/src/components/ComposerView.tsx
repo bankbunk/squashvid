@@ -22,6 +22,7 @@ import {
   Check,
   X,
   RotateCcw,
+  Send,
 } from 'lucide-react';
 import {
   BUILTIN_PRESETS,
@@ -38,6 +39,7 @@ import type {
   PreflightItemResult,
   PresetDefinition,
   SourceType,
+  TelegramInboxItem,
 } from '@shared/types.ts';
 import { api, type BunkrHealth, type InspectionResponse } from '../lib/api.ts';
 import { compressIndices, fmtBytes, fmtDuration, sourceLabel, summarizeConfig } from '../lib/format.ts';
@@ -105,7 +107,105 @@ export function ComposerView({
   const [savingPreset, setSavingPreset] = useState(false);
   const [refreshingAlbums, setRefreshingAlbums] = useState(false);
   const [lastCheckedKey, setLastCheckedKey] = useState('');
+  const [tgInbox, setTgInbox] = useState<TelegramInboxItem[]>([]);
+  const [tgLoading, setTgLoading] = useState(false);
+  const [tgStarting, setTgStarting] = useState(false);
+  const [tgEditId, setTgEditId] = useState<string | null>(null);
+  const [tgEditDraft, setTgEditDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  async function refreshTgInbox(silent = true) {
+    if (!silent) setTgLoading(true);
+    try {
+      const res = await api.telegramInbox();
+      if (res.ok) setTgInbox(res.items || []);
+    } catch {
+      if (!silent) notify('Could not refresh Telegram Inbox', 'err');
+    } finally {
+      if (!silent) setTgLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void refreshTgInbox(true);
+  }, []);
+
+  async function handleStartTgInbox(itemIds?: string[]) {
+    if (!tgInbox.length || tgStarting) return;
+    if (state.config.delivery !== 'telegram' && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
+      notify('Enter a name for the new Bunkr album first', 'err');
+      return;
+    }
+    setTgStarting(true);
+    try {
+      const selAlbum = albums.find((a) => String(a.id) === String(state.albumId));
+      const allPre = [...BUILTIN_PRESETS, ...customPresets];
+      const preObj = allPre.find((p) => p.id === state.presetId);
+      const res = await api.telegramStartInbox({
+        itemIds,
+        presetId: state.presetId || 'custom',
+        presetName: preObj?.name || 'Custom',
+        config: state.config,
+        albumMode: state.albumMode,
+        albumId: state.albumMode === 'existing' ? state.albumId : undefined,
+        albumName: state.albumMode === 'existing' ? selAlbum?.name : undefined,
+        albumUrl: state.albumMode === 'existing' ? selAlbum?.url : undefined,
+        newAlbumName: state.albumMode === 'create_new' ? state.newAlbumName.trim() : undefined,
+        newAlbumPublic: state.newAlbumPublic,
+        maxParallel: state.maxParallel,
+        cookies: cookies.trim() || undefined,
+      });
+      if (res.createdAlbum) onAlbumCreated?.(res.createdAlbum);
+      if (state.albumMode === 'create_new' && res.album?.id) {
+        onStateChange({
+          ...state,
+          albumMode: 'existing',
+          albumId: String(res.album.id),
+          newAlbumName: '',
+        });
+      }
+      await refreshTgInbox(true);
+      notify(`Started ${res.jobIds.length} Telegram inbox job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
+      onDispatched(res.jobIds.length);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to start Telegram inbox', 'err');
+    } finally {
+      setTgStarting(false);
+    }
+  }
+
+  async function handleSaveTgRename(id: string) {
+    try {
+      await api.telegramRenameItem(id, tgEditDraft);
+      setTgInbox((prev) =>
+        prev.map((it) => (it.id === id ? { ...it, custom_name: tgEditDraft.trim() || null } : it)),
+      );
+      setTgEditId(null);
+      setTgEditDraft('');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Rename failed', 'err');
+    }
+  }
+
+  async function handleRemoveTgItem(id: string) {
+    try {
+      await api.telegramRemoveItem(id);
+      setTgInbox((prev) => prev.filter((it) => it.id !== id));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Remove failed', 'err');
+    }
+  }
+
+  async function handleClearTgInbox() {
+    if (tgInbox.length > 1 && !window.confirm(`Clear all ${tgInbox.length} queued Telegram inbox items?`)) return;
+    try {
+      await api.telegramClearInbox();
+      setTgInbox([]);
+      notify('Cleared Telegram inbox', 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to clear inbox', 'err');
+    }
+  }
 
   const parsedUrls = useMemo(() => {
     const seen = new Set<string>();
@@ -634,6 +734,136 @@ export function ComposerView({
               : 'Enable private GitHub Release fallback under Delivery if you want to dispatch anyway.'}
           </span>
         </div>
+      ) : null}
+
+      {/* 0. TELEGRAM BOT INBOX (shown when files/links are forwarded to @squashvidbot) */}
+      {tgInbox.length > 0 ? (
+        <section className="panel">
+          <div className="panel-head">
+            <h2 className="panel-title">
+              <Send size={14} />
+              Telegram Bot Inbox
+              <span className="badge cyan">{tgInbox.length} queued</span>
+            </h2>
+            <div className="row-wrap" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={tgLoading || tgStarting}
+                onClick={() => void refreshTgInbox(false)}
+                title="Refresh items forwarded to your Telegram bot"
+              >
+                <RefreshCw size={11} className={tgLoading ? 'spin' : ''} /> Refresh
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={tgStarting}
+                onClick={() => void handleClearTgInbox()}
+              >
+                <Trash2 size={11} /> Clear
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={tgStarting}
+                onClick={() => void handleStartTgInbox()}
+                title="Dispatch all queued Telegram items using the preset, encoder tabs & Bunkr album selected below"
+              >
+                {tgStarting ? <Loader2 size={11} className="spin" /> : <Zap size={11} />}
+                Start {tgInbox.length} with below settings
+              </button>
+            </div>
+          </div>
+          <div className="panel-body stack-sm">
+            {tgInbox.map((it) => {
+              const isEd = tgEditId === it.id;
+              return (
+                <div key={it.id} className="pf-item" style={{ padding: '7px 10px' }}>
+                  <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="row-wrap" style={{ gap: 5 }}>
+                        <span className="badge">{sourceLabel(it.source_type)}</span>
+                        {it.size_bytes ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)' }}>{fmtBytes(it.size_bytes)}</span> : null}
+                        {it.duration_sec ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtDuration(it.duration_sec)}</span> : null}
+                        {it.is_duplicate ? <span className="badge amber">duplicate</span> : null}
+                      </div>
+                      {isEd ? (
+                        <div className="row" style={{ gap: 5, marginTop: 4 }}>
+                          <input
+                            type="text"
+                            className="input mono"
+                            style={{ height: 26, fontSize: 11.5, flex: 1 }}
+                            value={tgEditDraft}
+                            placeholder={it.title}
+                            autoFocus
+                            onChange={(e) => setTgEditDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleSaveTgRename(it.id);
+                              if (e.key === 'Escape') setTgEditId(null);
+                            }}
+                          />
+                          <button type="button" className="btn btn-xs btn-primary" onClick={() => void handleSaveTgRename(it.id)}>
+                            <Check size={11} />
+                          </button>
+                          <button type="button" className="btn btn-xs" onClick={() => setTgEditId(null)}>
+                            <X size={11} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="mono" style={{ fontSize: 12, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={it.title}>
+                          {it.custom_name ? (
+                            <>
+                              <strong>{it.custom_name}</strong>{' '}
+                              <span style={{ color: 'var(--text-3)', fontSize: 11 }}>({it.title})</span>
+                            </>
+                          ) : (
+                            it.title
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {!isEd ? (
+                      <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          title="Rename output file"
+                          onClick={() => {
+                            setTgEditId(it.id);
+                            setTgEditDraft(it.custom_name || '');
+                          }}
+                        >
+                          <Pencil size={10} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={tgStarting}
+                          title="Start this item only"
+                          onClick={() => void handleStartTgInbox([it.id])}
+                        >
+                          <Zap size={10} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          title="Remove from inbox"
+                          onClick={() => void handleRemoveTgItem(it.id)}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+            <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+              Uses your preset, encoder settings, destination ({state.config.delivery || 'bunkr'}), and Bunkr album below — or tap Start right inside Telegram.
+            </div>
+          </div>
+        </section>
       ) : null}
 
       {/* 1. SOURCE INPUT & PRE-FLIGHT PANEL */}

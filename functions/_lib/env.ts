@@ -8,6 +8,10 @@ export interface Env {
   GITHUB_TOKEN: string;
   BUNKR_TOKEN: string;
   GOFILE_TOKEN?: string;
+  TG_BOT_TOKEN?: string;
+  TG_OWNER_ID?: string;
+  TG_WEBHOOK_SECRET?: string;
+  APP_BASE_URL?: string;
   PAYLOAD_SECRET: string;
   WEBHOOK_SECRET: string;
   SESSION_SECRET: string;

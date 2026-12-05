@@ -1,0 +1,2760 @@
+import type { Env } from './env.ts';
+import { isAllowedHttpUrl, nowIso, randomId, safeJsonParse } from './env.ts';
+import { decryptPayloadAesGcm, encryptPayloadAesGcm, sha256Hex, toBase64 } from './crypto.ts';
+import { bunkrCreateAlbum, bunkrListAlbums } from './bunkr.ts';
+import { cancelWorkflowRun, dispatchCompressWorkflow } from './github.ts';
+import { getAppSettings, getComposerState, getDashboardStats, saveSettingKey } from './db.ts';
+import { classifySourceUrl, filenameFromUrl } from './preflight.ts';
+import {
+  ARCHIVE_EXTENSIONS,
+  BASE_ENCODER_CONFIG,
+  BUILTIN_PRESETS,
+  estimateEncodeMinutes,
+  estimateOutputSizeBytes,
+  MAX_PARALLEL_RUNNERS,
+  VIDEO_EXTENSIONS,
+} from '../../shared/presets.ts';
+import { parseTorrentBytes } from '../../shared/bencode.ts';
+import type {
+  AlbumMode,
+  AppSettings,
+  BunkrAlbum,
+  DeliveryMode,
+  EncoderConfig,
+  PresetDefinition,
+  SourceType,
+  TelegramBotStatus,
+  TelegramInboxItem,
+  TelegramSourceMeta,
+} from '../../shared/types.ts';
+
+const TG_API_BASE = 'https://api.telegram.org';
+const BOT_STATE_KEY = 'telegram_bot_state';
+const ALBUM_CACHE_TTL_MS = 5 * 60_000;
+const MAX_INBOX_ITEMS = 50;
+const MAX_TG_FILE_BYTES = 4_300_000_000; // Telegram Premium max is 4 GiB
+
+const AUDIO_EXTS = new Set(['.mp3', '.m4a', '.aac', '.flac', '.wav', '.opus', '.ogg', '.wma']);
+
+export interface CachedAlbumLite {
+  id: string;
+  name: string;
+  url: string;
+  uploads?: number;
+  public?: boolean;
+}
+
+export type AwaitingInput =
+  | { type: 'new_album' }
+  | { type: 'rename'; itemId: string; itemTitle: string }
+  | { type: 'crf' };
+
+export interface TelegramBotState {
+  presetId: string;
+  crfOverride: number | null;
+  speedOverride: string | null;
+  audioMode: 'copy' | 'aac_192' | 'opus_128' | null;
+  maxResOverride: 'source' | '1080' | '720' | null;
+  filmGrainOverride: number | null;
+  albumMode: AlbumMode;
+  albumId: string;
+  albumName: string;
+  albumUrl: string;
+  newAlbumName: string;
+  newAlbumPublic: boolean;
+  delivery: DeliveryMode;
+  maxParallel: number;
+  autoStart: boolean;
+  awaitingInput: AwaitingInput | null;
+  panelMessageId: number | null;
+  lastPanelAt: number;
+  lastMessageId: number | null;
+  albumCache: CachedAlbumLite[];
+  albumCacheAt: number;
+}
+
+export interface TgInlineButton {
+  text: string;
+  callback_data?: string;
+  url?: string;
+}
+
+interface TgUser {
+  id: number;
+  is_bot?: boolean;
+  first_name?: string;
+  username?: string;
+}
+
+interface TgChat {
+  id: number;
+  type: 'private' | 'group' | 'supergroup' | 'channel';
+}
+
+interface TgMediaBase {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+  duration?: number;
+  width?: number;
+  height?: number;
+}
+
+interface TgMessage {
+  message_id: number;
+  from?: TgUser;
+  chat: TgChat;
+  date?: number;
+  text?: string;
+  caption?: string;
+  media_group_id?: string;
+  forward_origin?: unknown;
+  forward_date?: number;
+  forward_from?: unknown;
+  forward_from_chat?: unknown;
+  reply_to_message?: TgMessage;
+  video?: TgMediaBase;
+  document?: TgMediaBase;
+  animation?: TgMediaBase;
+  audio?: TgMediaBase;
+}
+
+interface TgCallbackQuery {
+  id: string;
+  from: TgUser;
+  message?: TgMessage;
+  data?: string;
+}
+
+export interface TgUpdate {
+  update_id: number;
+  message?: TgMessage;
+  callback_query?: TgCallbackQuery;
+}
+
+export interface TelegramRuntimeHooks {
+  reconcileActiveJobs: (env: Env) => Promise<void>;
+  purgeCompletedRuns: (env: Env) => Promise<{ deleted: number; failed: number; remaining: number }>;
+  listCustomPresets: (env: Env) => Promise<PresetDefinition[]>;
+  retryJobById: (env: Env, jobId: string) => Promise<{ ok: boolean; newJobId?: string; error?: string; title?: string }>;
+  reassignJobAlbum: (
+    env: Env,
+    jobId: string,
+    album: { id: string | null; name: string | null; url: string | null },
+  ) => Promise<{ ok: boolean; status?: string; error?: string }>;
+}
+
+export const BOT_COMMANDS = [
+  { command: 'start', description: 'Open Inbox & control panel' },
+  { command: 'menu', description: 'Refresh live control panel' },
+  { command: 'go', description: 'Start compressing queued items' },
+  { command: 'album', description: 'Pick or create Bunkr album (/album Name)' },
+  { command: 'preset', description: 'Switch encoder preset' },
+  { command: 'tune', description: 'Tune CRF, speed, res, audio, grain, runners' },
+  { command: 'status', description: 'Live active jobs, progress, cancel & move' },
+  { command: 'recent', description: 'Recent completed jobs & Bunkr links' },
+  { command: 'stats', description: 'Compression savings & runner stats' },
+  { command: 'rename', description: 'Rename queued item (/rename 1 New Name)' },
+  { command: 'remove', description: 'Remove queued item (/remove 1)' },
+  { command: 'clear', description: 'Clear queued inbox' },
+  { command: 'autostart', description: 'Toggle instant auto-start for single sends' },
+  { command: 'sync', description: 'Sync preset & album from Squash web app' },
+  { command: 'cleanruns', description: 'Delete finished GitHub Actions runs now' },
+  { command: 'help', description: 'Show usage guide & shortcuts' },
+];
+
+let tableEnsured = false;
+
+export async function ensureTelegramInboxTable(env: Env): Promise<void> {
+  if (tableEnsured) return;
+  await env.DB.batch([
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS telegram_inbox (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'media',
+        chat_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        media_group_id TEXT,
+        file_id TEXT,
+        file_unique_id TEXT,
+        source_url TEXT NOT NULL,
+        source_type TEXT NOT NULL DEFAULT 'telegram',
+        title TEXT NOT NULL,
+        custom_name TEXT,
+        mime_type TEXT,
+        size_bytes INTEGER,
+        duration_sec REAL,
+        width INTEGER,
+        height INTEGER,
+        inspection_id TEXT,
+        is_duplicate INTEGER NOT NULL DEFAULT 0,
+        duplicate_url TEXT,
+        status TEXT NOT NULL DEFAULT 'queued',
+        job_id TEXT,
+        created_at TEXT NOT NULL
+      )`,
+    ),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_tg_inbox_status ON telegram_inbox(status, created_at ASC)'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_tg_inbox_msg ON telegram_inbox(chat_id, message_id)'),
+  ]);
+  tableEnsured = true;
+}
+
+function constantTimeEq(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function escHtml(s: string): string {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function trunc(s: string, max: number): string {
+  const clean = String(s || '').trim();
+  if (clean.length <= max) return clean;
+  return clean.slice(0, Math.max(1, max - 1)) + '…';
+}
+
+function fmtSize(bytes?: number | null): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '?';
+  if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  if (bytes >= 1_000) return `${Math.round(bytes / 1_000)} KB`;
+  return `${bytes} B`;
+}
+
+function fmtDur(sec?: number | null): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return '';
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m${String(r).padStart(2, '0')}s`;
+  return `${r}s`;
+}
+
+function fmtBar(pct: number, width = 10): string {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  const filled = Math.round((clamped / 100) * width);
+  return '█'.repeat(filled) + '░'.repeat(Math.max(0, width - filled));
+}
+
+function getFileExt(name: string): string {
+  const base = name.split('?')[0].split('/').pop() || '';
+  const idx = base.lastIndexOf('.');
+  return idx >= 0 ? base.slice(idx).toLowerCase() : '';
+}
+
+function extFromMime(mime?: string): string {
+  const m = (mime || '').toLowerCase();
+  if (m.includes('matroska') || m.includes('mkv')) return '.mkv';
+  if (m.includes('webm')) return '.webm';
+  if (m.includes('quicktime')) return '.mov';
+  if (m.includes('x-msvideo') || m.includes('avi')) return '.avi';
+  if (m.includes('mpeg')) return '.mp4';
+  if (m.includes('mp2t')) return '.ts';
+  if (m.includes('flac')) return '.flac';
+  if (m.includes('opus')) return '.opus';
+  if (m.includes('ogg')) return '.ogg';
+  if (m.includes('mp4') || m.includes('m4a')) return m.startsWith('audio/') ? '.m4a' : '.mp4';
+  if (m.includes('zip')) return '.zip';
+  if (m.includes('7z')) return '.7z';
+  if (m.includes('rar')) return '.rar';
+  return '.mp4';
+}
+
+export async function resolveTelegramCreds(
+  env: Env,
+  existingSettings?: AppSettings,
+): Promise<{ botToken: string; ownerId: string; webhookSecret: string }> {
+  const settings = existingSettings || (await getAppSettings(env));
+  const botToken = (settings.telegramBotToken || env.TG_BOT_TOKEN || '').trim();
+  const ownerId = (settings.telegramChatId || env.TG_OWNER_ID || '').trim();
+  const webhookSecret = (env.TG_WEBHOOK_SECRET || '').trim();
+  return { botToken, ownerId, webhookSecret };
+}
+
+export async function tgApi<T = unknown>(
+  botToken: string,
+  method: string,
+  body?: Record<string, unknown>,
+): Promise<{ ok: boolean; result?: T; description?: string; error_code?: number }> {
+  try {
+    const res = await fetch(`${TG_API_BASE}/bot${botToken}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+    const data = (await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` }))) as {
+      ok: boolean;
+      result?: T;
+      description?: string;
+      error_code?: number;
+    };
+    return data;
+  } catch (err) {
+    return { ok: false, description: err instanceof Error ? err.message : 'Telegram request failed' };
+  }
+}
+
+function hydrateInboxRow(r: Record<string, unknown>): TelegramInboxItem {
+  return {
+    id: String(r.id),
+    kind: r.kind === 'url' ? 'url' : 'media',
+    chat_id: String(r.chat_id),
+    message_id: Number(r.message_id || 0),
+    media_group_id: (r.media_group_id as string | null) ?? null,
+    file_id: (r.file_id as string | null) ?? null,
+    file_unique_id: (r.file_unique_id as string | null) ?? null,
+    source_url: String(r.source_url),
+    source_type: String(r.source_type || 'telegram') as SourceType,
+    title: String(r.title || 'Video'),
+    custom_name: (r.custom_name as string | null) ?? null,
+    mime_type: (r.mime_type as string | null) ?? null,
+    size_bytes: r.size_bytes !== null && r.size_bytes !== undefined ? Number(r.size_bytes) : null,
+    duration_sec: r.duration_sec !== null && r.duration_sec !== undefined ? Number(r.duration_sec) : null,
+    width: r.width !== null && r.width !== undefined ? Number(r.width) : null,
+    height: r.height !== null && r.height !== undefined ? Number(r.height) : null,
+    inspection_id: (r.inspection_id as string | null) ?? null,
+    is_duplicate: Boolean(r.is_duplicate),
+    duplicate_url: (r.duplicate_url as string | null) ?? null,
+    status: (r.status === 'dispatched' || r.status === 'removed' ? r.status : 'queued'),
+    job_id: (r.job_id as string | null) ?? null,
+    created_at: String(r.created_at),
+  };
+}
+
+export async function listTelegramInbox(env: Env): Promise<TelegramInboxItem[]> {
+  await ensureTelegramInboxTable(env);
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM telegram_inbox WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?",
+  )
+    .bind(MAX_INBOX_ITEMS)
+    .all<Record<string, unknown>>();
+  return (results || []).map(hydrateInboxRow);
+}
+
+export async function renameTelegramInboxItem(env: Env, id: string, customName: string): Promise<boolean> {
+  await ensureTelegramInboxTable(env);
+  const clean = customName.trim().slice(0, 160) || null;
+  const res = await env.DB.prepare(
+    "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND status = 'queued'",
+  )
+    .bind(clean, id)
+    .run();
+  return Boolean(res.meta?.changes);
+}
+
+export async function removeTelegramInboxItem(env: Env, id: string): Promise<boolean> {
+  await ensureTelegramInboxTable(env);
+  const res = await env.DB.prepare(
+    "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND status = 'queued'",
+  )
+    .bind(id)
+    .run();
+  return Boolean(res.meta?.changes);
+}
+
+export async function clearTelegramInbox(env: Env): Promise<number> {
+  await ensureTelegramInboxTable(env);
+  const res = await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued'").run();
+  return Number(res.meta?.changes || 0);
+}
+
+async function getBotState(env: Env): Promise<TelegramBotState> {
+  const row = await env.DB.prepare('SELECT value_json FROM settings WHERE key = ?')
+    .bind(BOT_STATE_KEY)
+    .first<{ value_json: string }>();
+  if (row) {
+    const p = safeJsonParse<Partial<TelegramBotState>>(row.value_json, {});
+    return {
+      presetId: p.presetId || 'asmr-av1-essential',
+      crfOverride: typeof p.crfOverride === 'number' && Number.isFinite(p.crfOverride) ? p.crfOverride : null,
+      speedOverride: typeof p.speedOverride === 'string' && p.speedOverride ? p.speedOverride : null,
+      audioMode: p.audioMode === 'copy' || p.audioMode === 'aac_192' || p.audioMode === 'opus_128' ? p.audioMode : null,
+      maxResOverride: p.maxResOverride === 'source' || p.maxResOverride === '1080' || p.maxResOverride === '720' ? p.maxResOverride : null,
+      filmGrainOverride: typeof p.filmGrainOverride === 'number' && Number.isFinite(p.filmGrainOverride) ? p.filmGrainOverride : null,
+      albumMode: p.albumMode === 'existing' || p.albumMode === 'create_new' || p.albumMode === 'auto_per_batch' ? p.albumMode : 'none',
+      albumId: String(p.albumId || ''),
+      albumName: String(p.albumName || ''),
+      albumUrl: String(p.albumUrl || ''),
+      newAlbumName: String(p.newAlbumName || ''),
+      newAlbumPublic: Boolean(p.newAlbumPublic),
+      delivery: p.delivery === 'telegram' || p.delivery === 'both' ? p.delivery : 'bunkr',
+      maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(p.maxParallel || 6))),
+      autoStart: Boolean(p.autoStart),
+      awaitingInput: p.awaitingInput || null,
+      panelMessageId: typeof p.panelMessageId === 'number' ? p.panelMessageId : null,
+      lastPanelAt: Number(p.lastPanelAt || 0),
+      lastMessageId: typeof p.lastMessageId === 'number' ? p.lastMessageId : null,
+      albumCache: Array.isArray(p.albumCache) ? p.albumCache : [],
+      albumCacheAt: Number(p.albumCacheAt || 0),
+    };
+  }
+
+  // First boot: initialize seamlessly from web Composer's saved defaults
+  const comp = await getComposerState(env);
+  let albumName = '';
+  let albumUrl = '';
+  let albumCache: CachedAlbumLite[] = [];
+  let albumCacheAt = 0;
+  if (comp.albumMode === 'existing' && comp.albumId) {
+    const list = await bunkrListAlbums(env).catch(() => [] as BunkrAlbum[]);
+    if (list.length) {
+      albumCache = list.map((a) => ({
+        id: String(a.id),
+        name: a.name,
+        url: a.url,
+        uploads: a.uploads,
+        public: a.public,
+      }));
+      albumCacheAt = Date.now();
+      const found = albumCache.find((a) => a.id === String(comp.albumId));
+      if (found) {
+        albumName = found.name;
+        albumUrl = found.url;
+      }
+    }
+  }
+  const init: TelegramBotState = {
+    presetId: comp.presetId || 'asmr-av1-essential',
+    crfOverride: null,
+    speedOverride: null,
+    audioMode: null,
+    maxResOverride: null,
+    filmGrainOverride: null,
+    albumMode: comp.albumMode || 'none',
+    albumId: String(comp.albumId || ''),
+    albumName,
+    albumUrl,
+    newAlbumName: comp.newAlbumName || '',
+    newAlbumPublic: Boolean(comp.newAlbumPublic),
+    delivery: comp.config.delivery || 'bunkr',
+    maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, comp.maxParallel || 6)),
+    autoStart: false,
+    awaitingInput: null,
+    panelMessageId: null,
+    lastPanelAt: 0,
+    lastMessageId: null,
+    albumCache,
+    albumCacheAt,
+  };
+  await saveSettingKey(env, BOT_STATE_KEY, init);
+  return init;
+}
+
+async function saveBotState(env: Env, state: TelegramBotState): Promise<void> {
+  await saveSettingKey(env, BOT_STATE_KEY, state);
+}
+
+async function getAlbumsCached(env: Env, state: TelegramBotState, force = false): Promise<CachedAlbumLite[]> {
+  if (!force && state.albumCache.length > 0 && Date.now() - state.albumCacheAt < ALBUM_CACHE_TTL_MS) {
+    return state.albumCache;
+  }
+  const raw = await bunkrListAlbums(env);
+  const mapped: CachedAlbumLite[] = raw.map((a) => ({
+    id: String(a.id),
+    name: a.name,
+    url: a.url,
+    uploads: a.uploads,
+    public: a.public,
+  }));
+  state.albumCache = mapped;
+  state.albumCacheAt = Date.now();
+  if (state.albumMode === 'existing' && state.albumId) {
+    const match = mapped.find((a) => a.id === state.albumId);
+    if (match) {
+      state.albumName = match.name;
+      state.albumUrl = match.url;
+    }
+  }
+  await saveBotState(env, state);
+  return mapped;
+}
+
+function resolveEffectiveConfig(
+  state: TelegramBotState,
+  allPresets: PresetDefinition[],
+): { preset: PresetDefinition; config: EncoderConfig; tuned: boolean } {
+  const preset = allPresets.find((p) => p.id === state.presetId) || BUILTIN_PRESETS[0];
+  const cfg: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...preset.config };
+  let tuned = false;
+
+  if (state.crfOverride !== null && cfg.videoCodec !== 'none' && cfg.videoCodec !== 'copy') {
+    const maxCrf = cfg.videoCodec === 'libsvtav1' ? 60 : 42;
+    cfg.rateControl = 'crf';
+    cfg.crf = Math.max(14, Math.min(maxCrf, Math.round(state.crfOverride)));
+    tuned = true;
+  }
+  if (state.speedOverride && cfg.videoCodec !== 'none' && cfg.videoCodec !== 'copy') {
+    cfg.encoderPreset = state.speedOverride;
+    tuned = true;
+  }
+  if (state.maxResOverride && cfg.videoCodec !== 'none' && cfg.videoCodec !== 'copy') {
+    cfg.maxResolution = state.maxResOverride;
+    tuned = true;
+  }
+  if (state.audioMode === 'copy') {
+    cfg.audioCodec = 'copy';
+    tuned = true;
+  } else if (state.audioMode === 'aac_192') {
+    cfg.audioCodec = 'aac';
+    cfg.audioBitrateKbps = 192;
+    tuned = true;
+  } else if (state.audioMode === 'opus_128') {
+    cfg.audioCodec = 'libopus';
+    cfg.audioBitrateKbps = 128;
+    tuned = true;
+  }
+  if (state.filmGrainOverride !== null && cfg.videoCodec === 'libsvtav1') {
+    cfg.av1FilmGrain = Math.max(0, Math.min(50, Math.round(state.filmGrainOverride)));
+    tuned = true;
+  }
+  cfg.delivery = state.delivery || 'bunkr';
+
+  return { preset, config: cfg, tuned };
+}
+
+function summarizeShortConfig(cfg: EncoderConfig): string {
+  if (cfg.videoCodec === 'none') return `Audio only · ${cfg.audioCodec} · .${cfg.container}`;
+  if (cfg.videoCodec === 'copy') return `Stream copy · a:${cfg.audioCodec} · .${cfg.container}`;
+  const codec = cfg.videoCodec === 'libsvtav1' ? 'AV1' : cfg.videoCodec === 'libx265' ? 'HEVC' : 'H.264';
+  const spd = cfg.videoCodec === 'libsvtav1' ? `P${cfg.encoderPreset}` : cfg.encoderPreset;
+  const rate =
+    cfg.rateControl === 'crf'
+      ? `CRF ${cfg.crf}`
+      : cfg.rateControl === 'target_mb'
+        ? `≤${cfg.targetSizeMb}MB`
+        : `${cfg.bitrateKbps}k`;
+  const res = cfg.maxResolution === 'source' ? 'orig' : `≤${cfg.maxResolution}p`;
+  const aud = cfg.audioCodec === 'copy' ? 'a:copy' : `${cfg.audioCodec.replace('lib', '').toUpperCase()} ${cfg.audioBitrateKbps}k`;
+  const fg = cfg.videoCodec === 'libsvtav1' && (cfg.av1FilmGrain || 0) > 0 ? ` · fg${cfg.av1FilmGrain}` : '';
+  return `${codec} ${cfg.bitDepth}b · ${rate} · ${spd}${fg} · ${res} · ${aud}`;
+}
+
+function albumSummaryText(state: TelegramBotState): string {
+  if (state.delivery === 'telegram') return '⏭ Skipped (Telegram-only)';
+  if (state.albumMode === 'existing' && state.albumId) {
+    return `📁 <b>${escHtml(state.albumName || `Album #${state.albumId}`)}</b>`;
+  }
+  if (state.albumMode === 'create_new') {
+    const vis = state.newAlbumPublic ? 'Public' : 'Private';
+    return state.newAlbumName.trim()
+      ? `🆕 Create: <b>${escHtml(state.newAlbumName.trim())}</b> (${vis})`
+      : `🆕 Create new <i>(tap Album to name)</i>`;
+  }
+  if (state.albumMode === 'auto_per_batch') {
+    return `✨ Auto per batch (${state.newAlbumPublic ? 'Public' : 'Private'})`;
+  }
+  return '🚫 No album (root)';
+}
+
+function deliveryBadge(d: DeliveryMode): string {
+  if (d === 'telegram') return '📨 Telegram (≤2 GB)';
+  if (d === 'both') return '☁️+📨 Bunkr & Telegram';
+  return '☁️ Bunkr';
+}
+
+export async function dispatchTelegramInbox(
+  env: Env,
+  opts: {
+    itemIds?: string[];
+    presetId: string;
+    presetName: string;
+    config: EncoderConfig;
+    albumMode: AlbumMode;
+    albumId?: string | null;
+    albumName?: string | null;
+    albumUrl?: string | null;
+    newAlbumName?: string | null;
+    newAlbumPublic?: boolean;
+    maxParallel: number;
+    cookies?: string;
+    rememberCreatedAlbumInBot?: boolean;
+    replyToMessageId?: number | null;
+  },
+): Promise<{
+  jobIds: string[];
+  batchId: string | null;
+  album: { id: string; name: string; url: string } | null;
+  createdAlbum: BunkrAlbum | null;
+  titles: string[];
+}> {
+  await ensureTelegramInboxTable(env);
+  const allQueued = await listTelegramInbox(env);
+  const wanted = opts.itemIds?.length ? new Set(opts.itemIds) : null;
+  const items = wanted ? allQueued.filter((it) => wanted.has(it.id)) : allQueued;
+  if (!items.length) {
+    throw new Error('No queued Telegram inbox items to start.');
+  }
+
+  const delivery: DeliveryMode = opts.config.delivery || 'bunkr';
+  const needsBunkr = delivery === 'bunkr' || delivery === 'both';
+
+  let albumId: string | null = null;
+  let albumName: string | null = null;
+  let albumUrl: string | null = null;
+  let createdAlbum: BunkrAlbum | null = null;
+
+  if (needsBunkr) {
+    const mode = opts.albumMode || 'none';
+    if (mode === 'existing' && opts.albumId) {
+      albumId = String(opts.albumId);
+      albumName = opts.albumName || null;
+      albumUrl = opts.albumUrl || null;
+      if (!albumName || !albumUrl) {
+        const list = await bunkrListAlbums(env).catch(() => [] as BunkrAlbum[]);
+        const found = list.find((a) => String(a.id) === albumId);
+        if (found) {
+          albumName = albumName || found.name;
+          albumUrl = albumUrl || found.url;
+        }
+      }
+    } else if (mode === 'create_new' || mode === 'auto_per_batch') {
+      const firstLabel = items[0].custom_name || items[0].title;
+      const autoTitle =
+        mode === 'create_new' && opts.newAlbumName?.trim()
+          ? opts.newAlbumName.trim()
+          : `TG · ${firstLabel}`.slice(0, 80);
+      const created = await bunkrCreateAlbum(
+        env,
+        autoTitle,
+        'Created by Squash Video Compressor',
+        Boolean(opts.newAlbumPublic),
+      );
+      createdAlbum = created;
+      albumId = String(created.id);
+      albumName = created.name;
+      albumUrl = created.url;
+    }
+  }
+
+  const appSettings = await getAppSettings(env);
+  const batchId = items.length > 1 ? randomId('batch') : null;
+  const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(opts.maxParallel || 4)));
+  const ts = nowIso();
+  const createdJobIds: string[] = [];
+  const titles: string[] = [];
+
+  for (const item of items) {
+    const cleanCustom = (item.custom_name || '').trim().slice(0, 180);
+    const tgMeta: TelegramSourceMeta | undefined =
+      item.kind === 'media'
+        ? {
+            chatId: item.chat_id,
+            messageId: item.message_id,
+            fileId: item.file_id || undefined,
+            fileUniqueId: item.file_unique_id || undefined,
+            fileName: item.title,
+            mimeType: item.mime_type || undefined,
+            sizeBytes: item.size_bytes ?? null,
+            durationSec: item.duration_sec ?? null,
+            replyToMessageId: item.message_id,
+          }
+        : delivery !== 'bunkr'
+          ? {
+              chatId: item.chat_id,
+              messageId: item.message_id,
+              replyToMessageId: opts.replyToMessageId || item.message_id,
+            }
+          : undefined;
+
+    const itemConfig: EncoderConfig = {
+      ...BASE_ENCODER_CONFIG,
+      ...opts.config,
+      delivery,
+      ...(cleanCustom ? { customName: cleanCustom } : {}),
+      ...(tgMeta ? { tgMeta } : {}),
+    };
+
+    const title = (cleanCustom || item.title || filenameFromUrl(item.source_url)).trim().slice(0, 160);
+    const jobId = randomId('j');
+    const hashInput = item.file_unique_id ? `tg:uniq:${item.file_unique_id}` : item.source_url;
+    const urlHash = await sha256Hex(hashInput);
+
+    await env.DB.prepare(
+      `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
+       progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
+       selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        jobId,
+        batchId,
+        title,
+        item.source_url,
+        urlHash,
+        item.source_type,
+        opts.presetId || 'custom',
+        opts.presetName || 'Custom',
+        JSON.stringify(itemConfig),
+        albumId,
+        albumName,
+        albumUrl,
+        item.inspection_id || null,
+        item.size_bytes ?? null,
+        delivery,
+        ts,
+        ts,
+      )
+      .run();
+
+    const enc = await encryptPayloadAesGcm(
+      {
+        job_id: jobId,
+        title,
+        source_url: item.source_url,
+        source_type: item.source_type,
+        config: itemConfig,
+        file_names: null,
+        cookies: opts.cookies?.trim() || null,
+        selected_files: null,
+        inspection_id: item.inspection_id || null,
+        known_size_bytes: item.size_bytes ?? null,
+        album_id: albumId,
+        album_name: albumName,
+        album_url: albumUrl,
+        delivery,
+        tg_meta: tgMeta || null,
+        bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+      },
+      env.PAYLOAD_SECRET,
+    );
+
+    await env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
+      .bind(jobId, 'job', enc, ts)
+      .run();
+
+    await env.DB.prepare("UPDATE telegram_inbox SET status = 'dispatched', job_id = ? WHERE id = ?")
+      .bind(jobId, item.id)
+      .run();
+
+    createdJobIds.push(jobId);
+    titles.push(title);
+  }
+
+  try {
+    await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
+    for (const jid of createdJobIds) {
+      await env.DB.prepare(
+        "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+      )
+        .bind(msg, nowIso(), nowIso(), jid)
+        .run();
+      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
+    }
+    throw new Error(msg);
+  }
+
+  // Remember newly created album so the next batch defaults right into it (same UX as web app)
+  if (createdAlbum && opts.rememberCreatedAlbumInBot && opts.albumMode === 'create_new') {
+    const st = await getBotState(env);
+    st.albumMode = 'existing';
+    st.albumId = String(createdAlbum.id);
+    st.albumName = createdAlbum.name;
+    st.albumUrl = createdAlbum.url;
+    st.newAlbumName = '';
+    const entry: CachedAlbumLite = {
+      id: String(createdAlbum.id),
+      name: createdAlbum.name,
+      url: createdAlbum.url,
+      uploads: 0,
+      public: Boolean(opts.newAlbumPublic),
+    };
+    st.albumCache = [entry, ...st.albumCache.filter((a) => a.id !== entry.id)];
+    st.albumCacheAt = Date.now();
+    await saveBotState(env, st);
+  }
+
+  return {
+    jobIds: createdJobIds,
+    batchId,
+    album: albumId ? { id: albumId, name: albumName || `Album #${albumId}`, url: albumUrl || '' } : null,
+    createdAlbum,
+    titles,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Panel Rendering Helpers
+// ---------------------------------------------------------------------------
+
+function buildMainPanel(
+  items: TelegramInboxItem[],
+  state: TelegramBotState,
+  allPresets: PresetDefinition[],
+  notice?: string,
+): { text: string; keyboard: TgInlineButton[][] } {
+  const { preset, config, tuned } = resolveEffectiveConfig(state, allPresets);
+  const lines: string[] = [];
+  lines.push(`🎬 <b>Squash Inbox</b>${items.length ? ` · <b>${items.length}</b> queued` : ' · <i>empty</i>'}`);
+  if (notice) lines.push(`<i>${escHtml(notice)}</i>`);
+  lines.push('');
+
+  if (items.length === 0) {
+    lines.push('Forward/send any <b>video</b> (up to 2 GB free / 4 GB Premium), <b>.torrent</b>, or paste <b>URLs</b> (Gofile, Pixeldrain, yt-dlp, direct).');
+    lines.push('<i>Tip: Reply to any queued video to rename it, or paste <code>url | Custom Name</code>.</i>');
+  } else {
+    let totalBytes = 0;
+    let totalEstOut = 0;
+    let totalEstMin = 0;
+    let haveEstCount = 0;
+    const shown = items.slice(0, 12);
+    shown.forEach((it, idx) => {
+      const icon = it.kind === 'media' ? '📹' : it.source_type === 'torrent' || it.source_type === 'magnet' ? '🧲' : '🔗';
+      const label = it.custom_name
+        ? `<b>${escHtml(trunc(it.custom_name, 34))}</b> <i>(renamed)</i>`
+        : escHtml(trunc(it.title, 38));
+      const metaParts: string[] = [];
+      if (it.size_bytes) {
+        metaParts.push(fmtSize(it.size_bytes));
+        totalBytes += it.size_bytes;
+      }
+      if (it.duration_sec) {
+        metaParts.push(fmtDur(it.duration_sec));
+        totalEstOut += estimateOutputSizeBytes(config, it.duration_sec);
+        totalEstMin += estimateEncodeMinutes(config, it.duration_sec, 4);
+        haveEstCount++;
+      }
+      if (it.is_duplicate) metaParts.push('⚠️dup');
+      const meta = metaParts.length ? ` <code>[${metaParts.join(' · ')}]</code>` : '';
+      lines.push(`${idx + 1}. ${icon} ${label}${meta}`);
+    });
+    if (items.length > shown.length) {
+      for (const it of items.slice(shown.length)) {
+        if (it.size_bytes) totalBytes += it.size_bytes;
+        if (it.duration_sec) {
+          totalEstOut += estimateOutputSizeBytes(config, it.duration_sec);
+          totalEstMin += estimateEncodeMinutes(config, it.duration_sec, 4);
+          haveEstCount++;
+        }
+      }
+      lines.push(`<i>…and ${items.length - shown.length} more queued</i>`);
+    }
+    const totParts: string[] = [];
+    if (totalBytes > 0) totParts.push(`In: <b>${fmtSize(totalBytes)}</b>`);
+    if (haveEstCount > 0 && totalEstOut > 0) {
+      totParts.push(`Est out: <b>~${fmtSize(totalEstOut)}</b>`);
+      const effPar = Math.min(state.maxParallel, items.length);
+      const wallEst = Math.max(1, Math.ceil(totalEstMin / Math.max(1, effPar)));
+      totParts.push(`~${wallEst}m wall`);
+    }
+    if (totParts.length) lines.push(`\n📦 ${totParts.join(' · ')}`);
+  }
+
+  lines.push('');
+  lines.push(`🎛 <b>${escHtml(preset.name)}</b>${tuned ? ' <i>(tuned)</i>' : ''}`);
+  lines.push(`<code>${escHtml(summarizeShortConfig(config))}</code>`);
+  lines.push(`🗂 Album: ${albumSummaryText(state)}`);
+  lines.push(
+    `📤 Dest: <b>${deliveryBadge(state.delivery)}</b> · ⚡ <b>${state.maxParallel}</b> runners${state.autoStart ? ' · 🚀 <b>Auto-start ON</b>' : ''}`,
+  );
+
+  const kb: TgInlineButton[][] = [];
+  if (items.length > 0) {
+    const startLabel =
+      items.length === 1 ? '▶️ Start Compression (1 item)' : `▶️ Start Batch (${items.length} items)`;
+    kb.push([{ text: startLabel, callback_data: 'p:go' }]);
+  }
+  kb.push([
+    { text: '📁 Album', callback_data: 'p:alb:0' },
+    { text: '🎛 Preset', callback_data: 'p:pre:0' },
+    { text: '⚙️ Tune', callback_data: 'p:tune' },
+  ]);
+  const row3: TgInlineButton[] = [
+    { text: `📤 ${state.delivery === 'both' ? 'Both' : state.delivery === 'telegram' ? 'Telegram' : 'Bunkr'}`, callback_data: 'p:dest' },
+  ];
+  if (items.length > 0) {
+    row3.push({ text: `✏️ Items (${items.length})`, callback_data: 'p:items:0' });
+    row3.push({ text: '🗑 Clear', callback_data: items.length > 1 ? 'p:clr' : 'p:clr:ok' });
+  } else {
+    row3.push({ text: '🔄 Sync Web', callback_data: 'p:sync' });
+  }
+  kb.push(row3);
+  kb.push([
+    { text: '📊 Live Jobs', callback_data: 'p:stat' },
+    { text: '📜 Recent', callback_data: 'p:recent' },
+  ]);
+
+  return { text: lines.join('\n'), keyboard: kb };
+}
+
+function buildAlbumMenu(state: TelegramBotState, albums: CachedAlbumLite[], page: number, errMsg?: string): { text: string; keyboard: TgInlineButton[][] } {
+  const perPage = 6;
+  const totalPages = Math.max(1, Math.ceil(albums.length / perPage));
+  const p = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = albums.slice(p * perPage, (p + 1) * perPage);
+
+  const lines = [
+    '📁 <b>Bunkr Album Settings</b>',
+    `Current: ${albumSummaryText(state)}`,
+    `New album visibility: <b>${state.newAlbumPublic ? '🌐 Public' : '🔒 Private'}</b>`,
+  ];
+  if (state.delivery === 'telegram') {
+    lines.push('<i>Note: Delivery is currently Telegram-only. Switch Dest to Bunkr or Both to upload here.</i>');
+  }
+  if (errMsg) lines.push(`⚠️ <i>${escHtml(errMsg)}</i>`);
+  if (albums.length > 0) {
+    lines.push(`\nPick an existing album (${albums.length} total · page ${p + 1}/${totalPages}):`);
+  } else {
+    lines.push('\n<i>No existing Bunkr albums found yet.</i>');
+  }
+
+  const kb: TgInlineButton[][] = [
+    [
+      { text: `${state.albumMode === 'none' ? '✓ ' : ''}🚫 No Album`, callback_data: 'p:aset:none' },
+      { text: `${state.albumMode === 'auto_per_batch' ? '✓ ' : ''}✨ Auto / Batch`, callback_data: 'p:aset:auto' },
+    ],
+    [
+      { text: `${state.albumMode === 'create_new' ? '✓ ' : ''}➕ New Album`, callback_data: 'p:aset:new' },
+      { text: state.newAlbumPublic ? '🌐 New: Public' : '🔒 New: Private', callback_data: 'p:aset:pub' },
+    ],
+  ];
+
+  for (const a of slice) {
+    const active = state.albumMode === 'existing' && state.albumId === a.id;
+    const count = typeof a.uploads === 'number' ? ` (${a.uploads})` : '';
+    const vis = a.public === false ? ' 🔒' : '';
+    kb.push([
+      {
+        text: `${active ? '✓ ' : '📁 '}${trunc(a.name, 34)}${count}${vis}`,
+        callback_data: `p:aset:id:${a.id}`,
+      },
+    ]);
+  }
+
+  if (totalPages > 1) {
+    const nav: TgInlineButton[] = [];
+    if (p > 0) nav.push({ text: '◀ Prev', callback_data: `p:alb:${p - 1}` });
+    nav.push({ text: `${p + 1}/${totalPages}`, callback_data: `p:alb:${p}` });
+    if (p < totalPages - 1) nav.push({ text: 'Next ▶', callback_data: `p:alb:${p + 1}` });
+    kb.push(nav);
+  }
+
+  kb.push([
+    { text: '🔄 Refresh List', callback_data: 'p:albref' },
+    { text: '⬅ Back to Inbox', callback_data: 'p:main' },
+  ]);
+
+  return { text: lines.join('\n'), keyboard: kb };
+}
+
+function buildPresetMenu(
+  state: TelegramBotState,
+  allPresets: PresetDefinition[],
+  page: number,
+): { text: string; keyboard: TgInlineButton[][] } {
+  const perPage = 6;
+  const totalPages = Math.max(1, Math.ceil(allPresets.length / perPage));
+  const p = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = allPresets.slice(p * perPage, (p + 1) * perPage);
+  const current = allPresets.find((x) => x.id === state.presetId) || BUILTIN_PRESETS[0];
+
+  const lines = [
+    '🎛 <b>Encoder Preset</b>',
+    `Active: <b>${escHtml(current.name)}</b>`,
+    `<i>${escHtml(current.description)}</i>`,
+    '\nSelecting a preset resets manual /tune overrides.',
+  ];
+
+  const kb: TgInlineButton[][] = [];
+  for (let i = 0; i < slice.length; i++) {
+    const pr = slice[i];
+    const absIdx = p * perPage + i;
+    const isSel = pr.id === state.presetId;
+    const cb = pr.id.length <= 48 ? `p:pset:${pr.id}` : `p:pseti:${absIdx}`;
+    kb.push([
+      {
+        text: `${isSel ? '✓ ' : ''}${trunc(pr.name, 26)} · ${pr.estLabel || pr.badge}`,
+        callback_data: cb,
+      },
+    ]);
+  }
+
+  if (totalPages > 1) {
+    const nav: TgInlineButton[] = [];
+    if (p > 0) nav.push({ text: '◀ Prev', callback_data: `p:pre:${p - 1}` });
+    nav.push({ text: `${p + 1}/${totalPages}`, callback_data: `p:pre:${p}` });
+    if (p < totalPages - 1) nav.push({ text: 'Next ▶', callback_data: `p:pre:${p + 1}` });
+    kb.push(nav);
+  }
+
+  kb.push([
+    { text: '⚙️ Tune Settings', callback_data: 'p:tune' },
+    { text: '⬅ Back to Inbox', callback_data: 'p:main' },
+  ]);
+  return { text: lines.join('\n'), keyboard: kb };
+}
+
+function buildTuneMenu(
+  state: TelegramBotState,
+  allPresets: PresetDefinition[],
+): { text: string; keyboard: TgInlineButton[][] } {
+  const { preset, config, tuned } = resolveEffectiveConfig(state, allPresets);
+  const isAv1 = config.videoCodec === 'libsvtav1';
+  const hasVideoEnc = config.videoCodec !== 'none' && config.videoCodec !== 'copy';
+
+  const lines = [
+    '⚙️ <b>Quick Encoder Tuning</b>',
+    `Base preset: <b>${escHtml(preset.name)}</b>${tuned ? ' <i>(overrides active)</i>' : ''}`,
+    `<code>${escHtml(summarizeShortConfig(config))}</code>`,
+    '',
+    `⚡ Parallel runners: <b>${state.maxParallel}</b> / ${MAX_PARALLEL_RUNNERS}`,
+    `🚀 Auto-start single sends: <b>${state.autoStart ? 'ON' : 'OFF'}</b>`,
+    '<i>Lower CRF = sharper & bigger. Higher CRF = smaller.</i>',
+  ];
+
+  const kb: TgInlineButton[][] = [];
+  if (hasVideoEnc) {
+    kb.push([
+      { text: '−4', callback_data: 'p:tc:-4' },
+      { text: '−2', callback_data: 'p:tc:-2' },
+      { text: `CRF ${config.crf} ✏️`, callback_data: 'p:tcin' },
+      { text: '+2', callback_data: 'p:tc:2' },
+      { text: '+4', callback_data: 'p:tc:4' },
+    ]);
+    const speeds = isAv1 ? ['4', '5', '6', '8'] : ['slow', 'medium', 'fast', 'veryfast'];
+    kb.push(
+      speeds.map((sp) => ({
+        text: `${String(config.encoderPreset) === sp ? '✓ ' : ''}${isAv1 ? `P${sp}` : sp}`,
+        callback_data: `p:tsp:${sp}`,
+      })),
+    );
+    kb.push(
+      (['source', '1080', '720'] as const).map((r) => ({
+        text: `${config.maxResolution === r ? '✓ ' : ''}${r === 'source' ? 'Orig res' : `≤${r}p`}`,
+        callback_data: `p:tres:${r}`,
+      })),
+    );
+  }
+
+  kb.push([
+    { text: `${config.audioCodec === 'copy' ? '✓ ' : ''}🔊 Copy`, callback_data: 'p:ta:copy' },
+    { text: `${config.audioCodec === 'aac' && config.audioBitrateKbps === 192 ? '✓ ' : ''}AAC 192k`, callback_data: 'p:ta:aac_192' },
+    { text: `${config.audioCodec === 'libopus' && config.audioBitrateKbps === 128 ? '✓ ' : ''}Opus 128k`, callback_data: 'p:ta:opus_128' },
+  ]);
+
+  if (isAv1) {
+    const fgNow = Number(config.av1FilmGrain || 0);
+    kb.push(
+      [0, 4, 6, 8, 12].map((fg) => ({
+        text: `${fgNow === fg ? '✓ ' : ''}${fg === 0 ? 'Grain Off' : `fg${fg}`}`,
+        callback_data: `p:tfg:${fg}`,
+      })),
+    );
+  }
+
+  kb.push([
+    { text: '−2', callback_data: 'p:tpar:-2' },
+    { text: '−1', callback_data: 'p:tpar:-1' },
+    { text: `⚡ ${state.maxParallel} runners`, callback_data: 'p:tpar:0' },
+    { text: '+1', callback_data: 'p:tpar:1' },
+    { text: '+2', callback_data: 'p:tpar:2' },
+  ]);
+
+  kb.push([
+    { text: `🚀 Auto-start: ${state.autoStart ? 'ON' : 'OFF'}`, callback_data: 'p:tauto' },
+    ...(tuned ? [{ text: '↩ Reset overrides', callback_data: 'p:trst' }] : []),
+  ]);
+
+  kb.push([{ text: '⬅ Back to Inbox', callback_data: 'p:main' }]);
+  return { text: lines.join('\n'), keyboard: kb };
+}
+
+function buildDeliveryMenu(state: TelegramBotState): { text: string; keyboard: TgInlineButton[][] } {
+  const lines = [
+    '📤 <b>Output Delivery Destination</b>',
+    `Current: <b>${deliveryBadge(state.delivery)}</b>`,
+    '',
+    '• <b>☁️ Bunkr only</b> — Uploads to your selected Bunkr album and replies here with the link.',
+    '• <b>📨 Telegram only</b> — Uploads the compressed video straight into this chat (up to 2 GB, with inline preview & thumbnail).',
+    '• <b>☁️+📨 Both</b> — Uploads to Bunkr AND sends the compressed video back here.',
+  ];
+  return {
+    text: lines.join('\n'),
+    keyboard: [
+      [{ text: `${state.delivery === 'bunkr' ? '✓ ' : ''}☁️ Bunkr only (default)`, callback_data: 'p:dset:bunkr' }],
+      [{ text: `${state.delivery === 'telegram' ? '✓ ' : ''}📨 Telegram only (≤2 GB)`, callback_data: 'p:dset:telegram' }],
+      [{ text: `${state.delivery === 'both' ? '✓ ' : ''}☁️+📨 Both Bunkr & Telegram`, callback_data: 'p:dset:both' }],
+      [{ text: '⬅ Back to Inbox', callback_data: 'p:main' }],
+    ],
+  };
+}
+
+function buildItemsMenu(items: TelegramInboxItem[], page: number): { text: string; keyboard: TgInlineButton[][] } {
+  const perPage = 4;
+  const totalPages = Math.max(1, Math.ceil(items.length / perPage));
+  const p = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = items.slice(p * perPage, (p + 1) * perPage);
+
+  const lines = [`✏️ <b>Manage Queued Items</b> (${items.length} total · page ${p + 1}/${totalPages})`, ''];
+  if (!slice.length) {
+    lines.push('<i>Inbox is empty.</i>');
+  } else {
+    slice.forEach((it, idx) => {
+      const n = p * perPage + idx + 1;
+      lines.push(
+        `<b>${n}.</b> ${escHtml(trunc(it.title, 44))}${it.size_bytes ? ` <code>[${fmtSize(it.size_bytes)}]</code>` : ''}` +
+          (it.custom_name ? `\n   ↳ Rename: <b>${escHtml(trunc(it.custom_name, 42))}</b>` : '') +
+          (it.is_duplicate ? `\n   ↳ ⚠️ Already compressed before` : ''),
+      );
+    });
+  }
+  lines.push('\n<i>Tip: You can also reply directly to any video message to rename it.</i>');
+
+  const kb: TgInlineButton[][] = [];
+  slice.forEach((it, idx) => {
+    const n = p * perPage + idx + 1;
+    kb.push([
+      { text: `✏️ Rename #${n}`, callback_data: `p:ren:${it.id}` },
+      { text: `⚡ Run #${n}`, callback_data: `p:run1:${it.id}` },
+      { text: `❌ #${n}`, callback_data: `p:rm:${it.id}` },
+    ]);
+  });
+
+  if (totalPages > 1) {
+    const nav: TgInlineButton[] = [];
+    if (p > 0) nav.push({ text: '◀ Prev', callback_data: `p:items:${p - 1}` });
+    nav.push({ text: `${p + 1}/${totalPages}`, callback_data: `p:items:${p}` });
+    if (p < totalPages - 1) nav.push({ text: 'Next ▶', callback_data: `p:items:${p + 1}` });
+    kb.push(nav);
+  }
+
+  kb.push([
+    ...(items.length > 0 ? [{ text: '🗑 Clear All', callback_data: 'p:clr' }] : []),
+    { text: '⬅ Back to Inbox', callback_data: 'p:main' },
+  ]);
+  return { text: lines.join('\n'), keyboard: kb };
+}
+
+async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgInlineButton[][] }> {
+  const { results: active } = await env.DB.prepare(
+    `SELECT id, title, status, stage_label, progress_pct, speed_text, eta_sec, album_name, input_size_bytes
+     FROM jobs
+     WHERE status NOT IN ('completed','failed','cancelled')
+     ORDER BY created_at DESC LIMIT 8`,
+  ).all<Record<string, unknown>>();
+
+  const { results: recentFailed } = await env.DB.prepare(
+    `SELECT id, title, error_message, completed_at
+     FROM jobs
+     WHERE status = 'failed'
+     ORDER BY updated_at DESC LIMIT 3`,
+  ).all<Record<string, unknown>>();
+
+  const lines: string[] = ['📊 <b>Live Squash Status</b>', ''];
+  const kb: TgInlineButton[][] = [];
+
+  if (!active?.length) {
+    lines.push('✅ <i>No active jobs running right now.</i>');
+  } else {
+    lines.push(`<b>Active (${active.length}):</b>`);
+    for (const j of active) {
+      const pct = Number(j.progress_pct || 0);
+      const spd = j.speed_text ? ` · ${j.speed_text}` : '';
+      const eta = j.eta_sec ? ` · ETA ${fmtDur(Number(j.eta_sec))}` : '';
+      const alb = j.album_name ? ` · 📁 ${escHtml(trunc(String(j.album_name), 20))}` : '';
+      lines.push(
+        `• <b>${escHtml(trunc(String(j.title), 36))}</b>\n` +
+          `  <code>[${fmtBar(pct)}] ${pct.toFixed(0)}%</code> ${escHtml(String(j.status))}${escHtml(spd)}${escHtml(eta)}${alb}`,
+      );
+      const jid = String(j.id);
+      if (kb.length < 4) {
+        kb.push([
+          { text: `📁 Move: ${trunc(String(j.title), 14)}`, callback_data: `p:move:${jid}:0` },
+          { text: '🛑 Cancel', callback_data: `p:cancel:${jid}` },
+        ]);
+      }
+    }
+  }
+
+  if (recentFailed?.length) {
+    lines.push('\n<b>Recent Failed:</b>');
+    for (const f of recentFailed) {
+      lines.push(
+        `• ❌ <b>${escHtml(trunc(String(f.title), 34))}</b> — <i>${escHtml(trunc(String(f.error_message || 'error'), 65))}</i>`,
+      );
+      kb.push([{ text: `🔁 Retry: ${trunc(String(f.title), 26)}`, callback_data: `retry:${String(f.id)}` }]);
+    }
+  }
+
+  kb.push([
+    { text: '🔄 Refresh', callback_data: 'p:stat' },
+    { text: '🧹 Clean GH Runs', callback_data: 'p:clean' },
+    { text: '⬅ Inbox', callback_data: 'p:main' },
+  ]);
+
+  return { text: lines.join('\n'), keyboard: kb };
+}
+
+async function buildRecentView(env: Env): Promise<{ text: string; keyboard: TgInlineButton[][] }> {
+  const { results } = await env.DB.prepare(
+    `SELECT j.id, j.title, j.input_size_bytes, j.output_size_bytes, j.album_name, j.album_url, j.destination,
+            (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
+     FROM jobs j
+     WHERE j.status = 'completed'
+     ORDER BY j.completed_at DESC LIMIT 8`,
+  ).all<Record<string, unknown>>();
+
+  const settings = await getAppSettings(env);
+  const stats = await getDashboardStats(env, settings.monthlyMinuteBudget);
+
+  const lines = [
+    `📜 <b>Recent Completed</b> · Total saved: <b>${fmtSize(stats.totalSavedBytes)}</b> (${stats.savedPct}%)`,
+    '',
+  ];
+  if (!results?.length) {
+    lines.push('<i>No completed jobs yet.</i>');
+  } else {
+    results.forEach((r, i) => {
+      const inp = Number(r.input_size_bytes || 0);
+      const out = Number(r.output_size_bytes || 0);
+      const pct = inp > 0 && out > 0 ? ` (−${(((inp - out) / inp) * 100).toFixed(0)}%)` : '';
+      const url = String(r.first_url || r.album_url || '');
+      const hasHttp = /^https?:\/\//i.test(url);
+      const titleHtml = hasHttp
+        ? `<a href="${escHtml(url)}">${escHtml(trunc(String(r.title), 36))}</a>`
+        : escHtml(trunc(String(r.title), 36));
+      const destTag = r.destination === 'telegram' ? ' 📨' : r.destination === 'both' ? ' ☁️📨' : '';
+      lines.push(`${i + 1}. ${titleHtml}${destTag}\n   <code>${fmtSize(inp)} → ${fmtSize(out)}${pct}</code>`);
+    });
+  }
+
+  return {
+    text: lines.join('\n'),
+    keyboard: [
+      [
+        { text: '📊 Live Jobs', callback_data: 'p:stat' },
+        { text: '⬅ Inbox', callback_data: 'p:main' },
+      ],
+    ],
+  };
+}
+
+async function showOrEditPanel(
+  env: Env,
+  botToken: string,
+  chatId: string,
+  state: TelegramBotState,
+  view: { text: string; keyboard: TgInlineButton[][] },
+  opts?: { forceNew?: boolean; editMessageId?: number },
+): Promise<void> {
+  const payloadBase = {
+    chat_id: chatId,
+    text: view.text.slice(0, 4050),
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: view.keyboard },
+  };
+
+  const targetEditId = opts?.editMessageId ?? (!opts?.forceNew ? state.panelMessageId : null);
+  if (targetEditId) {
+    const edited = await tgApi(botToken, 'editMessageText', {
+      ...payloadBase,
+      message_id: targetEditId,
+    });
+    if (edited.ok || (edited.description && edited.description.toLowerCase().includes('not modified'))) {
+      state.panelMessageId = targetEditId;
+      state.lastPanelAt = Date.now();
+      await saveBotState(env, state);
+      return;
+    }
+  }
+
+  // Delete stale old panel quietly when spawning a fresh one at the bottom of chat
+  const oldId = state.panelMessageId;
+  const sent = await tgApi<{ message_id: number }>(botToken, 'sendMessage', payloadBase);
+  if (sent.ok && sent.result?.message_id) {
+    state.panelMessageId = sent.result.message_id;
+    state.lastPanelAt = Date.now();
+    await saveBotState(env, state);
+    if (oldId && oldId !== sent.result.message_id && opts?.forceNew) {
+      await tgApi(botToken, 'deleteMessage', { chat_id: chatId, message_id: oldId }).catch(() => {});
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Incoming Update Handler (Webhook)
+// ---------------------------------------------------------------------------
+
+function extractMediaFromMessage(msg: TgMessage): {
+  media: TgMediaBase;
+  mediaKind: 'video' | 'document' | 'animation' | 'audio';
+  isTorrent: boolean;
+  isSupported: boolean;
+  fileName: string;
+} | null {
+  if (msg.video) {
+    const fn = msg.video.file_name || `tg_video_${msg.message_id}${extFromMime(msg.video.mime_type)}`;
+    return { media: msg.video, mediaKind: 'video', isTorrent: false, isSupported: true, fileName: fn };
+  }
+  if (msg.animation) {
+    const fn = msg.animation.file_name || `tg_anim_${msg.message_id}${extFromMime(msg.animation.mime_type)}`;
+    return { media: msg.animation, mediaKind: 'animation', isTorrent: false, isSupported: true, fileName: fn };
+  }
+  if (msg.audio) {
+    const fn = msg.audio.file_name || `tg_audio_${msg.message_id}${extFromMime(msg.audio.mime_type)}`;
+    return { media: msg.audio, mediaKind: 'audio', isTorrent: false, isSupported: true, fileName: fn };
+  }
+  if (msg.document) {
+    const rawName = msg.document.file_name || `tg_file_${msg.message_id}${extFromMime(msg.document.mime_type)}`;
+    const ext = getFileExt(rawName);
+    const mime = (msg.document.mime_type || '').toLowerCase();
+    if (ext === '.torrent' || mime === 'application/x-bittorrent') {
+      return { media: msg.document, mediaKind: 'document', isTorrent: true, isSupported: true, fileName: rawName };
+    }
+    const isVid = mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext);
+    const isArc = ARCHIVE_EXTENSIONS.has(ext) || rawName.toLowerCase().endsWith('.tar.gz');
+    const isAud = mime.startsWith('audio/') || AUDIO_EXTS.has(ext);
+    return {
+      media: msg.document,
+      mediaKind: 'document',
+      isTorrent: false,
+      isSupported: isVid || isArc || isAud,
+      fileName: rawName,
+    };
+  }
+  return null;
+}
+
+function extractUrlsWithNames(text: string): Array<{ url: string; customName: string | null }> {
+  const out: Array<{ url: string; customName: string | null }> = [];
+  const seen = new Set<string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Support explicit "URL | Custom Name" syntax
+    const pipeIdx = line.indexOf('|');
+    if (pipeIdx > 8) {
+      const left = line.slice(0, pipeIdx).trim();
+      const right = line.slice(pipeIdx + 1).trim();
+      if ((left.startsWith('magnet:?') || isAllowedHttpUrl(left)) && !seen.has(left)) {
+        seen.add(left);
+        out.push({ url: left, customName: right ? right.slice(0, 140) : null });
+        continue;
+      }
+    }
+    const matches = line.match(/(?:https?:\/\/[^\s<>"{}|\\^`[\]]+|magnet:\?[^\s]+)/gi);
+    if (matches) {
+      for (const m of matches) {
+        const cleaned = m.replace(/[),.;]+$/, '');
+        if ((cleaned.startsWith('magnet:?') || isAllowedHttpUrl(cleaned)) && !seen.has(cleaned)) {
+          seen.add(cleaned);
+          out.push({ url: cleaned, customName: null });
+        }
+      }
+    }
+  }
+  return out.slice(0, 25);
+}
+
+async function checkDuplicate(
+  env: Env,
+  hashInput: string,
+): Promise<{ isDup: boolean; url: string | null }> {
+  const hash = await sha256Hex(hashInput);
+  const existing = await env.DB.prepare(
+    `SELECT j.album_url,
+            (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
+     FROM jobs j
+     WHERE j.source_url_hash = ? AND j.status = 'completed'
+     ORDER BY j.completed_at DESC LIMIT 1`,
+  )
+    .bind(hash)
+    .first<{ album_url: string | null; first_url: string | null }>();
+  if (existing) {
+    return { isDup: true, url: existing.first_url || existing.album_url || null };
+  }
+  return { isDup: false, url: null };
+}
+
+export async function handleTelegramWebhook(
+  env: Env,
+  request: Request,
+  hooks: TelegramRuntimeHooks,
+): Promise<Response> {
+  const { botToken, ownerId, webhookSecret } = await resolveTelegramCreds(env);
+  if (!botToken || !ownerId || !webhookSecret) {
+    return new Response(JSON.stringify({ ok: false, error: 'Telegram bot not configured' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  // Layer 1: Constant-time verification of Telegram's X-Telegram-Bot-Api-Secret-Token header
+  const gotSecret = (request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '').trim();
+  if (!constantTimeEq(gotSecret, webhookSecret)) {
+    return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  let update: TgUpdate;
+  try {
+    update = (await request.json()) as TgUpdate;
+  } catch {
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  await ensureTelegramInboxTable(env);
+
+  try {
+    if (update.callback_query) {
+      const cq = update.callback_query;
+      // Layer 2 & 3: Owner user ID + private chat only (silently drop anyone else)
+      if (String(cq.from?.id || '') !== ownerId || cq.message?.chat?.type !== 'private') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      await handleCallback(env, botToken, ownerId, cq, hooks);
+    } else if (update.message) {
+      const msg = update.message;
+      // Layer 2 & 3: Owner user ID + private DM only (silently drop anyone else or any group chat)
+      if (String(msg.from?.id || '') !== ownerId || msg.chat?.type !== 'private' || String(msg.chat?.id || '') !== ownerId) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      await handleMessage(env, botToken, ownerId, msg, hooks);
+    }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Unexpected error';
+    await tgApi(botToken, 'sendMessage', {
+      chat_id: ownerId,
+      text: `⚠️ <b>Squash Bot Error:</b> <code>${escHtml(errMsg.slice(0, 350))}</code>`,
+      parse_mode: 'HTML',
+    }).catch(() => {});
+  }
+
+  // Always return 200 OK once authorized so Telegram never re-delivers duplicate updates in a loop
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+async function handleMessage(
+  env: Env,
+  botToken: string,
+  ownerId: string,
+  msg: TgMessage,
+  hooks: TelegramRuntimeHooks,
+): Promise<void> {
+  const state = await getBotState(env);
+  state.lastMessageId = msg.message_id;
+  const customPresets = await hooks.listCustomPresets(env);
+  const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+  const text = (msg.text || '').trim();
+
+  // 1. Incoming media (video, video document, audio, archive, .torrent)
+  const mediaInfo = extractMediaFromMessage(msg);
+  if (mediaInfo) {
+    if (!mediaInfo.isSupported) {
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        reply_to_message_id: msg.message_id,
+        text: `ℹ️ Skipped unsupported file <code>${escHtml(trunc(mediaInfo.fileName, 60))}</code>. Send a video, audio, archive (.zip/.7z/.rar), or .torrent file.`,
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+
+    const sz = typeof mediaInfo.media.file_size === 'number' ? mediaInfo.media.file_size : null;
+    if (sz && sz > MAX_TG_FILE_BYTES) {
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        reply_to_message_id: msg.message_id,
+        text: `⚠️ File exceeds Telegram's 4 GB limit (${fmtSize(sz)}). Upload to Gofile and paste the link here instead.`,
+      });
+      return;
+    }
+
+    const currentInbox = await listTelegramInbox(env);
+    if (currentInbox.length >= MAX_INBOX_ITEMS) {
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        text: `⚠️ Inbox full (${MAX_INBOX_ITEMS} items max). Start or clear the current batch first.`,
+      });
+      return;
+    }
+
+    // Handle .torrent files right inside Vercel via standard Bot API getFile
+    if (mediaInfo.isTorrent) {
+      if (sz && sz > 18_000_000) {
+        await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: '⚠️ .torrent file too large (>18 MB).' });
+        return;
+      }
+      const gf = await tgApi<{ file_path?: string }>(botToken, 'getFile', { file_id: mediaInfo.media.file_id });
+      if (!gf.ok || !gf.result?.file_path) {
+        await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: '⚠️ Could not fetch .torrent file from Telegram.' });
+        return;
+      }
+      const dl = await fetch(`${TG_API_BASE}/file/bot${botToken}/${gf.result.file_path}`);
+      const bytes = new Uint8Array(await dl.arrayBuffer());
+      const parsed = parseTorrentBytes(bytes);
+      const inspId = randomId('insp');
+      const torrentUri = `torrent://${inspId}/${encodeURIComponent(parsed.name || mediaInfo.fileName)}`;
+      const ts = nowIso();
+      await env.DB.prepare(
+        `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
+         VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          inspId,
+          torrentUri,
+          parsed.name || mediaInfo.fileName,
+          JSON.stringify(parsed.files),
+          toBase64(bytes),
+          parsed.totalSizeBytes,
+          ts,
+          ts,
+        )
+        .run();
+
+      const itemId = randomId('tgi');
+      await env.DB.prepare(
+        `INSERT INTO telegram_inbox (id, kind, chat_id, message_id, file_unique_id, source_url, source_type, title, size_bytes, inspection_id, status, created_at)
+         VALUES (?, 'url', ?, ?, ?, ?, 'torrent', ?, ?, ?, 'queued', ?)`,
+      )
+        .bind(
+          itemId,
+          ownerId,
+          msg.message_id,
+          mediaInfo.media.file_unique_id,
+          torrentUri,
+          parsed.name || mediaInfo.fileName,
+          parsed.totalSizeBytes,
+          inspId,
+          ts,
+        )
+        .run();
+
+      const updated = await listTelegramInbox(env);
+      const view = buildMainPanel(updated, state, allPresets, `🧲 Added torrent (${parsed.files.length} files, ${fmtSize(parsed.totalSizeBytes)})`);
+      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: updated.length === 1 });
+      return;
+    }
+
+    // Deduplicate against already-queued inbox items (same message or exact same file_unique_id)
+    const alreadyQueued = currentInbox.find(
+      (it) => it.message_id === msg.message_id || (it.file_unique_id && it.file_unique_id === mediaInfo.media.file_unique_id),
+    );
+    if (alreadyQueued) {
+      const view = buildMainPanel(currentInbox, state, allPresets, `ℹ️ Already in inbox: ${trunc(alreadyQueued.title, 32)}`);
+      await showOrEditPanel(env, botToken, ownerId, state, view);
+      return;
+    }
+
+    const dup = await checkDuplicate(env, `tg:uniq:${mediaInfo.media.file_unique_id}`);
+    const isForwarded = Boolean(msg.forward_origin || msg.forward_date || msg.forward_from || msg.forward_from_chat);
+    const rawCaption = (msg.caption || '').trim();
+    // Auto-use short clean single-line captions as custom rename ONLY on direct (non-forwarded) uploads
+    const autoCustomName =
+      !isForwarded &&
+      rawCaption.length > 0 &&
+      rawCaption.length <= 100 &&
+      !rawCaption.includes('\n') &&
+      !/https?:\/\//i.test(rawCaption) &&
+      !rawCaption.startsWith('/')
+        ? rawCaption
+        : null;
+
+    const srcUrl = `telegram://${ownerId}/${msg.message_id}?name=${encodeURIComponent(mediaInfo.fileName)}`;
+    const itemId = randomId('tgi');
+    await env.DB.prepare(
+      `INSERT INTO telegram_inbox
+       (id, kind, chat_id, message_id, media_group_id, file_id, file_unique_id, source_url, source_type,
+        title, custom_name, mime_type, size_bytes, duration_sec, width, height, is_duplicate, duplicate_url, status, created_at)
+       VALUES (?, 'media', ?, ?, ?, ?, ?, ?, 'telegram', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`,
+    )
+      .bind(
+        itemId,
+        ownerId,
+        msg.message_id,
+        msg.media_group_id || null,
+        mediaInfo.media.file_id,
+        mediaInfo.media.file_unique_id,
+        srcUrl,
+        mediaInfo.fileName.slice(0, 180),
+        autoCustomName,
+        mediaInfo.media.mime_type || null,
+        sz,
+        typeof mediaInfo.media.duration === 'number' ? mediaInfo.media.duration : null,
+        typeof mediaInfo.media.width === 'number' ? mediaInfo.media.width : null,
+        typeof mediaInfo.media.height === 'number' ? mediaInfo.media.height : null,
+        dup.isDup ? 1 : 0,
+        dup.url,
+        nowIso(),
+      )
+      .run();
+
+    // Auto-start immediately ONLY when user explicitly enabled /autostart and not sending a media group
+    if (state.autoStart && !msg.media_group_id && !(state.albumMode === 'create_new' && !state.newAlbumName.trim())) {
+      const { preset, config } = resolveEffectiveConfig(state, allPresets);
+      const launched = await dispatchTelegramInbox(env, {
+        itemIds: [itemId],
+        presetId: preset.id,
+        presetName: preset.name,
+        config,
+        albumMode: state.albumMode,
+        albumId: state.albumId || null,
+        albumName: state.albumName || null,
+        albumUrl: state.albumUrl || null,
+        newAlbumName: state.newAlbumName || null,
+        newAlbumPublic: state.newAlbumPublic,
+        maxParallel: state.maxParallel,
+        rememberCreatedAlbumInBot: true,
+        replyToMessageId: msg.message_id,
+      });
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        reply_to_message_id: msg.message_id,
+        text: `🚀 <b>Auto-started:</b> ${escHtml(launched.titles[0])}\n🎛 ${escHtml(preset.name)} · ${albumSummaryText(state)}\n📤 ${deliveryBadge(state.delivery)}`,
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '📊 Live Status', callback_data: 'p:stat' }]] },
+      });
+      return;
+    }
+
+    const updated = await listTelegramInbox(env);
+    const note = dup.isDup
+      ? `⚠️ Note: "${trunc(mediaInfo.fileName, 26)}" was compressed before.`
+      : autoCustomName
+        ? `✏️ Added & renamed → ${trunc(autoCustomName, 30)}`
+        : `➕ Queued ${trunc(mediaInfo.fileName, 34)}`;
+    // Force a fresh panel at bottom only if panel is missing or older than 2 minutes (keeps rapid forwards to 1 clean message!)
+    const isStalePanel = !state.panelMessageId || (Date.now() - state.lastPanelAt > 120_000 && !msg.media_group_id);
+    const view = buildMainPanel(updated, state, allPresets, note);
+    await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: isStalePanel });
+    return;
+  }
+
+  if (!text) return;
+
+  // 2. Slash Commands (always clear pending input state)
+  if (text.startsWith('/')) {
+    const [rawCmd, ...restParts] = text.split(/\s+/);
+    const cmd = rawCmd.toLowerCase().split('@')[0];
+    const arg = restParts.join(' ').trim();
+    state.awaitingInput = null;
+
+    if (cmd === '/start' || cmd === '/menu' || cmd === '/panel' || cmd === '/inbox') {
+      const items = await listTelegramInbox(env);
+      const view = buildMainPanel(items, state, allPresets);
+      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/help') {
+      const help = [
+        '🤖 <b>Squash Telegram Bot Guide</b>',
+        '',
+        '<b>Send or forward:</b>',
+        '• Videos up to <b>2 GB</b> (free) or <b>4 GB</b> (Premium) via MTProto',
+        '• Archives (<code>.zip</code>, <code>.7z</code>, <code>.rar</code>), audio, or <code>.torrent</code> files',
+        '• Links (Gofile, Pixeldrain, Direct, yt-dlp, HLS, magnet) — one per line',
+        '• Inline rename for links: <code>https://... | My Title</code>',
+        '• Direct upload caption = auto output name',
+        '• <b>Reply</b> to any queued video/link with text to rename it!',
+        '',
+        '<b>Commands:</b>',
+        '<code>/menu</code> — Open live control panel',
+        '<code>/go</code> — Start compressing all queued items',
+        '<code>/album [name]</code> — Pick Bunkr album or set new album name',
+        '<code>/preset</code> — Pick encoder preset',
+        '<code>/tune</code> — Tune CRF, speed, res, audio, film grain, runners',
+        '<code>/status</code> — Live progress bars, cancel, retry & move album',
+        '<code>/recent</code> — Recent completed jobs & Bunkr links',
+        '<code>/stats</code> — All-time savings & runner usage',
+        '<code>/rename 1 New Name</code> — Rename queued item #1',
+        '<code>/remove 1</code> — Remove queued item #1',
+        '<code>/clear</code> — Empty inbox',
+        '<code>/autostart</code> — Toggle instant start for single sends',
+        '<code>/sync</code> — Pull latest preset & album from web app',
+        '<code>/cleanruns</code> — Delete finished GitHub Actions runs now',
+      ].join('\n');
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        text: help,
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '🎬 Open Inbox Panel', callback_data: 'p:main' }]] },
+      });
+      return;
+    }
+
+    if (cmd === '/album') {
+      if (arg) {
+        if (arg.toLowerCase() === 'none' || arg === '-') {
+          state.albumMode = 'none';
+          state.albumId = '';
+          state.albumName = '';
+          state.albumUrl = '';
+        } else {
+          state.albumMode = 'create_new';
+          state.newAlbumName = arg.slice(0, 80);
+        }
+        await saveBotState(env, state);
+        const items = await listTelegramInbox(env);
+        const view = buildMainPanel(items, state, allPresets, arg.toLowerCase() === 'none' ? '🚫 Cleared album' : `🆕 New album: ${state.newAlbumName}`);
+        await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
+        return;
+      }
+      let albums: CachedAlbumLite[] = [];
+      let errMsg: string | undefined;
+      try {
+        albums = await getAlbumsCached(env, state, false);
+      } catch (e) {
+        errMsg = e instanceof Error ? e.message : 'Failed to load Bunkr albums';
+      }
+      await showOrEditPanel(env, botToken, ownerId, state, buildAlbumMenu(state, albums, 0, errMsg), { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/preset') {
+      await showOrEditPanel(env, botToken, ownerId, state, buildPresetMenu(state, allPresets, 0), { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/tune') {
+      await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/status') {
+      await hooks.reconcileActiveJobs(env).catch(() => {});
+      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/recent') {
+      await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env), { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/stats') {
+      const settings = await getAppSettings(env);
+      const stats = await getDashboardStats(env, settings.monthlyMinuteBudget);
+      const txt = [
+        '📈 <b>Squash Compression Stats</b>',
+        '',
+        `• Jobs: <b>${stats.completedJobs}</b> done · <b>${stats.activeJobs}</b> active · <b>${stats.failedJobs}</b> failed (${stats.totalJobs} total)`,
+        `• Total input: <b>${fmtSize(stats.totalInputBytes)}</b>`,
+        `• Total output: <b>${fmtSize(stats.totalOutputBytes)}</b>`,
+        `• Space saved: <b>${fmtSize(stats.totalSavedBytes)}</b> (<b>${stats.savedPct}%</b>)`,
+        `• Runner minutes (this month): <b>${stats.monthMinutesUsed} min</b> (unlimited on public repo)`,
+      ].join('\n');
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        text: txt,
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '📊 Live Jobs', callback_data: 'p:stat' }, { text: '🎬 Inbox', callback_data: 'p:main' }]] },
+      });
+      return;
+    }
+
+    if (cmd === '/go') {
+      await triggerBotBatchStart(env, botToken, ownerId, state, allPresets, { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/clear') {
+      const n = await clearTelegramInbox(env);
+      const view = buildMainPanel([], state, allPresets, n > 0 ? `🗑 Cleared ${n} item(s)` : 'Inbox was already empty');
+      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/autostart') {
+      state.autoStart = !state.autoStart;
+      await saveBotState(env, state);
+      const items = await listTelegramInbox(env);
+      const view = buildMainPanel(items, state, allPresets, `🚀 Auto-start is now ${state.autoStart ? 'ON' : 'OFF'}`);
+      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/sync') {
+      await syncStateFromWebComposer(env, state);
+      const items = await listTelegramInbox(env);
+      const view = buildMainPanel(items, state, allPresets, '🔄 Synced preset, album & runners from Squash web app');
+      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/cleanruns') {
+      const res = await hooks.purgeCompletedRuns(env);
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        text: res.deleted > 0
+          ? `🧹 Deleted <b>${res.deleted}</b> finished GitHub Actions run(s)${res.remaining ? ` (${res.remaining} more remaining)` : ''}.`
+          : '🧹 No finished GitHub Actions runs to delete.',
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+
+    if (cmd === '/rename') {
+      const m = arg.match(/^(\d+)\s+(.+)$/);
+      const items = await listTelegramInbox(env);
+      if (!m) {
+        await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: 'Usage: <code>/rename 1 New Output Name</code>', parse_mode: 'HTML' });
+        return;
+      }
+      const idx = Number(m[1]) - 1;
+      const newName = m[2].trim();
+      if (idx < 0 || idx >= items.length) {
+        await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: `No queued item #${m[1]} (have ${items.length}).` });
+        return;
+      }
+      await renameTelegramInboxItem(env, items[idx].id, newName);
+      const updated = await listTelegramInbox(env);
+      await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(updated, state, allPresets, `✏️ Renamed #${m[1]} → ${trunc(newName, 30)}`), { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/remove') {
+      const idx = Number(arg) - 1;
+      const items = await listTelegramInbox(env);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
+        await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: `Usage: <code>/remove 1</code> (1–${items.length})`, parse_mode: 'HTML' });
+        return;
+      }
+      const removedTitle = items[idx].title;
+      await removeTelegramInboxItem(env, items[idx].id);
+      const updated = await listTelegramInbox(env);
+      await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(updated, state, allPresets, `❌ Removed ${trunc(removedTitle, 32)}`), { forceNew: true });
+      return;
+    }
+
+    if (cmd === '/cancel' && arg) {
+      const res = await cancelJobFromBot(env, arg.trim());
+      await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: res });
+      return;
+    }
+
+    await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: 'Unknown command. Send /help or /menu.' });
+    return;
+  }
+
+  // 3. Active awaiting prompt (New Album name, Item Rename, Custom CRF)
+  if (state.awaitingInput) {
+    const prompt = state.awaitingInput;
+    state.awaitingInput = null;
+    if (prompt.type === 'new_album') {
+      state.albumMode = 'create_new';
+      state.newAlbumName = text.slice(0, 80);
+      await saveBotState(env, state);
+      const items = await listTelegramInbox(env);
+      await showOrEditPanel(
+        env,
+        botToken,
+        ownerId,
+        state,
+        buildMainPanel(items, state, allPresets, `🆕 New album set: ${state.newAlbumName}`),
+        { forceNew: true },
+      );
+      return;
+    }
+    if (prompt.type === 'rename') {
+      const clear = text === '-' || text.toLowerCase() === 'reset';
+      await renameTelegramInboxItem(env, prompt.itemId, clear ? '' : text);
+      await saveBotState(env, state);
+      const items = await listTelegramInbox(env);
+      await showOrEditPanel(
+        env,
+        botToken,
+        ownerId,
+        state,
+        buildMainPanel(items, state, allPresets, clear ? '↩ Reset filename' : `✏️ Renamed → ${trunc(text, 32)}`),
+        { forceNew: true },
+      );
+      return;
+    }
+    if (prompt.type === 'crf') {
+      const n = Number(text);
+      const { config } = resolveEffectiveConfig(state, allPresets);
+      const maxCrf = config.videoCodec === 'libsvtav1' ? 60 : 42;
+      if (!Number.isFinite(n) || n < 14 || n > maxCrf) {
+        state.awaitingInput = prompt;
+        await saveBotState(env, state);
+        await tgApi(botToken, 'sendMessage', {
+          chat_id: ownerId,
+          text: `Enter a number between <b>14</b> and <b>${maxCrf}</b> (or tap Cancel).`,
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'p:xc' }]] },
+        });
+        return;
+      }
+      state.crfOverride = Math.round(n);
+      await saveBotState(env, state);
+      await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { forceNew: true });
+      return;
+    }
+  }
+
+  // 4. Reply-to-rename shortcut (reply plain text directly to any queued video/link message!)
+  if (msg.reply_to_message?.message_id) {
+    const target = await env.DB.prepare(
+      "SELECT id, title FROM telegram_inbox WHERE chat_id = ? AND message_id = ? AND status = 'queued' LIMIT 1",
+    )
+      .bind(ownerId, msg.reply_to_message.message_id)
+      .first<{ id: string; title: string }>();
+    if (target) {
+      const clear = text === '-' || text.toLowerCase() === 'reset';
+      await renameTelegramInboxItem(env, target.id, clear ? '' : text);
+      const items = await listTelegramInbox(env);
+      await showOrEditPanel(
+        env,
+        botToken,
+        ownerId,
+        state,
+        buildMainPanel(items, state, allPresets, clear ? `↩ Reset name for ${trunc(target.title, 24)}` : `✏️ Renamed → ${trunc(text, 32)}`),
+      );
+      return;
+    }
+  }
+
+  // 5. Pasted URLs / Magnets (1 or multiple per message, supports "url | custom name")
+  const urls = extractUrlsWithNames(text);
+  if (urls.length > 0) {
+    const currentInbox = await listTelegramInbox(env);
+    const existingSet = new Set(currentInbox.map((it) => it.source_url));
+    const room = Math.max(0, MAX_INBOX_ITEMS - currentInbox.length);
+    const addedIds: string[] = [];
+    let skippedDup = 0;
+
+    for (const entry of urls.slice(0, room)) {
+      if (existingSet.has(entry.url)) {
+        skippedDup++;
+        continue;
+      }
+      const stype = classifySourceUrl(entry.url, 'auto');
+      const title = filenameFromUrl(entry.url);
+      const dup = await checkDuplicate(env, entry.url);
+      const id = randomId('tgi');
+      await env.DB.prepare(
+        `INSERT INTO telegram_inbox
+         (id, kind, chat_id, message_id, source_url, source_type, title, custom_name, is_duplicate, duplicate_url, status, created_at)
+         VALUES (?, 'url', ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`,
+      )
+        .bind(id, ownerId, msg.message_id, entry.url, stype, title, entry.customName, dup.isDup ? 1 : 0, dup.url, nowIso())
+        .run();
+      existingSet.add(entry.url);
+      addedIds.push(id);
+    }
+
+    if (
+      addedIds.length === 1 &&
+      urls.length === 1 &&
+      state.autoStart &&
+      !(state.albumMode === 'create_new' && !state.newAlbumName.trim())
+    ) {
+      const { preset, config } = resolveEffectiveConfig(state, allPresets);
+      const launched = await dispatchTelegramInbox(env, {
+        itemIds: addedIds,
+        presetId: preset.id,
+        presetName: preset.name,
+        config,
+        albumMode: state.albumMode,
+        albumId: state.albumId || null,
+        albumName: state.albumName || null,
+        albumUrl: state.albumUrl || null,
+        newAlbumName: state.newAlbumName || null,
+        newAlbumPublic: state.newAlbumPublic,
+        maxParallel: state.maxParallel,
+        rememberCreatedAlbumInBot: true,
+        replyToMessageId: msg.message_id,
+      });
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        reply_to_message_id: msg.message_id,
+        text: `🚀 <b>Auto-started link:</b> ${escHtml(launched.titles[0])}\n🎛 ${escHtml(preset.name)} · ${albumSummaryText(state)}`,
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '📊 Live Status', callback_data: 'p:stat' }]] },
+      });
+      return;
+    }
+
+    const updated = await listTelegramInbox(env);
+    const note =
+      addedIds.length > 0
+        ? `🔗 Added ${addedIds.length} link${addedIds.length === 1 ? '' : 's'}${skippedDup ? ` (${skippedDup} already queued)` : ''}`
+        : 'ℹ️ Link(s) already in inbox';
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(updated, state, allPresets, note), {
+      forceNew: !state.panelMessageId || Date.now() - state.lastPanelAt > 120_000,
+    });
+    return;
+  }
+
+  // Fallback for unrecognized plain text
+  await saveBotState(env, state);
+  await tgApi(botToken, 'sendMessage', {
+    chat_id: ownerId,
+    text: 'Send or forward a <b>video</b>, paste <b>URL(s)</b>, reply to a queued video to rename it, or tap /menu.',
+    parse_mode: 'HTML',
+  });
+}
+
+async function syncStateFromWebComposer(env: Env, state: TelegramBotState): Promise<void> {
+  const comp = await getComposerState(env);
+  state.presetId = comp.presetId || 'asmr-av1-essential';
+  state.crfOverride = null;
+  state.speedOverride = null;
+  state.audioMode = null;
+  state.maxResOverride = null;
+  state.filmGrainOverride = null;
+  state.albumMode = comp.albumMode || 'none';
+  state.albumId = String(comp.albumId || '');
+  state.newAlbumName = comp.newAlbumName || '';
+  state.newAlbumPublic = Boolean(comp.newAlbumPublic);
+  state.maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, comp.maxParallel || 6));
+  if (comp.config.delivery) state.delivery = comp.config.delivery;
+  if (state.albumMode === 'existing' && state.albumId) {
+    const albums = await getAlbumsCached(env, state, true).catch(() => state.albumCache);
+    const found = albums.find((a) => a.id === state.albumId);
+    state.albumName = found?.name || '';
+    state.albumUrl = found?.url || '';
+  } else {
+    state.albumName = '';
+    state.albumUrl = '';
+  }
+  await saveBotState(env, state);
+}
+
+async function cancelJobFromBot(env: Env, jobId: string): Promise<string> {
+  const job = await env.DB.prepare('SELECT id, title, gh_run_id, status FROM jobs WHERE id = ?')
+    .bind(jobId)
+    .first<{ id: string; title: string; gh_run_id: number | null; status: string }>();
+  if (!job) return 'Job not found.';
+  if (['completed', 'failed', 'cancelled'].includes(job.status)) return `Job already ${job.status}.`;
+  let ghCancelled = false;
+  if (job.gh_run_id) {
+    ghCancelled = await cancelWorkflowRun(env, job.gh_run_id).catch(() => false);
+  }
+  await env.DB.prepare(
+    "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', updated_at = ?, completed_at = ? WHERE id = ?",
+  )
+    .bind(nowIso(), nowIso(), job.id)
+    .run();
+  await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(job.id).run();
+  return `🛑 Cancelled "${trunc(job.title, 36)}"${ghCancelled ? ' (+ GitHub runner)' : ''}.`;
+}
+
+async function triggerBotBatchStart(
+  env: Env,
+  botToken: string,
+  ownerId: string,
+  state: TelegramBotState,
+  allPresets: PresetDefinition[],
+  opts?: { itemIds?: string[]; editMessageId?: number; forceNew?: boolean },
+): Promise<void> {
+  const needsBunkr = state.delivery === 'bunkr' || state.delivery === 'both';
+  if (needsBunkr && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
+    state.awaitingInput = { type: 'new_album' };
+    await saveBotState(env, state);
+    await tgApi(botToken, 'sendMessage', {
+      chat_id: ownerId,
+      text: '🆕 Type a <b>name for the new Bunkr album</b> first (then tap Start):',
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'p:xc' }]] },
+    });
+    return;
+  }
+
+  const { preset, config } = resolveEffectiveConfig(state, allPresets);
+  const launched = await dispatchTelegramInbox(env, {
+    itemIds: opts?.itemIds,
+    presetId: preset.id,
+    presetName: preset.name,
+    config,
+    albumMode: state.albumMode,
+    albumId: state.albumId || null,
+    albumName: state.albumName || null,
+    albumUrl: state.albumUrl || null,
+    newAlbumName: state.newAlbumName || null,
+    newAlbumPublic: state.newAlbumPublic,
+    maxParallel: state.maxParallel,
+    rememberCreatedAlbumInBot: true,
+    replyToMessageId: state.lastMessageId,
+  });
+
+  // Reload bot state in case newly created album was remembered
+  const freshState = await getBotState(env);
+  const remaining = await listTelegramInbox(env);
+
+  const summary = [
+    `🚀 <b>Started ${launched.jobIds.length} job${launched.jobIds.length === 1 ? '' : 's'}!</b>`,
+    `🎛 <b>${escHtml(preset.name)}</b> · <code>${escHtml(summarizeShortConfig(config))}</code>`,
+    launched.album
+      ? `📁 Album: <b>${escHtml(launched.album.name)}</b>${launched.createdAlbum ? ' <i>(created & saved)</i>' : ''}`
+      : needsBunkr
+        ? '📁 Album: <i>No album (root)</i>'
+        : '📤 Dest: <b>Telegram DM only</b>',
+    `📤 Delivery: <b>${deliveryBadge(state.delivery)}</b> · ⚡ Up to <b>${Math.min(state.maxParallel, launched.jobIds.length)}</b> parallel`,
+    launched.jobIds.length > 1
+      ? '<i>Note: Telegram files download one at a time via fast MTProto to avoid rate-limits, then encode in parallel.</i>'
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const kb: TgInlineButton[][] = [
+    [
+      { text: '📊 Live Status', callback_data: 'p:stat' },
+      ...(launched.album?.url ? [{ text: '📂 Open Album', url: launched.album.url }] : []),
+    ],
+    [{ text: remaining.length ? `🎬 Inbox (${remaining.length} left)` : '🎬 New Inbox Panel', callback_data: 'p:main' }],
+  ];
+
+  // Keep the old panel cleared to reflect launched status; reset panelMessageId so next forward starts fresh
+  if (opts?.editMessageId) {
+    await tgApi(botToken, 'editMessageText', {
+      chat_id: ownerId,
+      message_id: opts.editMessageId,
+      text: summary,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: kb },
+    });
+    if (remaining.length === 0) {
+      freshState.panelMessageId = null;
+      await saveBotState(env, freshState);
+    }
+  } else {
+    await tgApi(botToken, 'sendMessage', {
+      chat_id: ownerId,
+      text: summary,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: kb },
+    });
+    if (remaining.length === 0) {
+      freshState.panelMessageId = null;
+      await saveBotState(env, freshState);
+    }
+  }
+}
+
+async function handleCallback(
+  env: Env,
+  botToken: string,
+  ownerId: string,
+  cq: TgCallbackQuery,
+  hooks: TelegramRuntimeHooks,
+): Promise<void> {
+  const data = String(cq.data || '');
+  const msgId = cq.message?.message_id;
+  const answer = (text?: string, alert = false) =>
+    tgApi(botToken, 'answerCallbackQuery', {
+      callback_query_id: cq.id,
+      ...(text ? { text: text.slice(0, 190) } : {}),
+      ...(alert ? { show_alert: true } : {}),
+    });
+
+  const state = await getBotState(env);
+  const customPresets = await hooks.listCustomPresets(env);
+  const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+
+  if (data === 'p:xc') {
+    state.awaitingInput = null;
+    await saveBotState(env, state);
+    await answer('Cancelled');
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    return;
+  }
+
+  if (data === 'p:main') {
+    state.awaitingInput = null;
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+
+  if (data === 'p:go') {
+    const items = await listTelegramInbox(env);
+    if (!items.length) {
+      await answer('Inbox is empty — forward a video or link first', true);
+      return;
+    }
+    await answer(`Starting ${items.length} job(s)…`);
+    await triggerBotBatchStart(env, botToken, ownerId, state, allPresets, { editMessageId: msgId });
+    return;
+  }
+
+  // Album picker
+  if (data.startsWith('p:alb:')) {
+    const page = Number(data.slice(6)) || 0;
+    let albums: CachedAlbumLite[] = [];
+    let errMsg: string | undefined;
+    try {
+      albums = await getAlbumsCached(env, state, false);
+    } catch (e) {
+      errMsg = e instanceof Error ? e.message : 'Failed to fetch albums';
+    }
+    await showOrEditPanel(env, botToken, ownerId, state, buildAlbumMenu(state, albums, page, errMsg), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+
+  if (data === 'p:albref') {
+    let albums: CachedAlbumLite[] = [];
+    let errMsg: string | undefined;
+    try {
+      albums = await getAlbumsCached(env, state, true);
+      await answer(`Loaded ${albums.length} album(s)`);
+    } catch (e) {
+      errMsg = e instanceof Error ? e.message : 'Refresh failed';
+      await answer('Could not refresh Bunkr albums', true);
+    }
+    await showOrEditPanel(env, botToken, ownerId, state, buildAlbumMenu(state, albums, 0, errMsg), { editMessageId: msgId });
+    return;
+  }
+
+  if (data === 'p:aset:none') {
+    state.albumMode = 'none';
+    state.albumId = '';
+    state.albumName = '';
+    state.albumUrl = '';
+    await saveBotState(env, state);
+    await answer('Album: None (root)');
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    return;
+  }
+
+  if (data === 'p:aset:auto') {
+    state.albumMode = 'auto_per_batch';
+    await saveBotState(env, state);
+    await answer('Album: Auto per batch');
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    return;
+  }
+
+  if (data === 'p:aset:pub') {
+    state.newAlbumPublic = !state.newAlbumPublic;
+    await saveBotState(env, state);
+    const albums = state.albumCache;
+    await showOrEditPanel(env, botToken, ownerId, state, buildAlbumMenu(state, albums, 0), { editMessageId: msgId });
+    await answer(`New albums: ${state.newAlbumPublic ? 'Public' : 'Private'}`);
+    return;
+  }
+
+  if (data === 'p:aset:new') {
+    state.awaitingInput = { type: 'new_album' };
+    await saveBotState(env, state);
+    await answer();
+    await tgApi(botToken, 'sendMessage', {
+      chat_id: ownerId,
+      text: `🆕 Reply with the <b>new Bunkr album name</b> (${state.newAlbumPublic ? '🌐 Public' : '🔒 Private'}):`,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'p:xc' }]] },
+    });
+    return;
+  }
+
+  if (data.startsWith('p:aset:id:')) {
+    const aid = data.slice(10);
+    const found = state.albumCache.find((a) => a.id === aid);
+    state.albumMode = 'existing';
+    state.albumId = aid;
+    state.albumName = found?.name || `Album #${aid}`;
+    state.albumUrl = found?.url || '';
+    await saveBotState(env, state);
+    await answer(`Selected: ${trunc(state.albumName, 40)}`);
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    return;
+  }
+
+  // Preset picker
+  if (data.startsWith('p:pre:')) {
+    const page = Number(data.slice(6)) || 0;
+    await showOrEditPanel(env, botToken, ownerId, state, buildPresetMenu(state, allPresets, page), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+
+  if (data.startsWith('p:pset:') || data.startsWith('p:pseti:')) {
+    const chosen = data.startsWith('p:pseti:')
+      ? allPresets[Number(data.slice(8))]
+      : allPresets.find((p) => p.id === data.slice(7));
+    if (chosen) {
+      state.presetId = chosen.id;
+      state.crfOverride = null;
+      state.speedOverride = null;
+      state.audioMode = null;
+      state.maxResOverride = null;
+      state.filmGrainOverride = null;
+      await saveBotState(env, state);
+      await answer(`Preset: ${chosen.name}`);
+    } else {
+      await answer('Preset not found');
+    }
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    return;
+  }
+
+  // Tune menu
+  if (data === 'p:tune') {
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+
+  if (data.startsWith('p:tc:')) {
+    const delta = Number(data.slice(5)) || 0;
+    const { config } = resolveEffectiveConfig(state, allPresets);
+    const maxCrf = config.videoCodec === 'libsvtav1' ? 60 : 42;
+    state.crfOverride = Math.max(14, Math.min(maxCrf, config.crf + delta));
+    await saveBotState(env, state);
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer(`CRF → ${state.crfOverride}`);
+    return;
+  }
+
+  if (data === 'p:tcin') {
+    const { config } = resolveEffectiveConfig(state, allPresets);
+    const maxCrf = config.videoCodec === 'libsvtav1' ? 60 : 42;
+    state.awaitingInput = { type: 'crf' };
+    await saveBotState(env, state);
+    await answer();
+    await tgApi(botToken, 'sendMessage', {
+      chat_id: ownerId,
+      text: `🎚 Send a CRF value (<b>14–${maxCrf}</b>, current: <b>${config.crf}</b>):`,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'p:xc' }]] },
+    });
+    return;
+  }
+
+  if (data.startsWith('p:tsp:')) {
+    state.speedOverride = data.slice(6);
+    await saveBotState(env, state);
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer(`Speed → ${state.speedOverride}`);
+    return;
+  }
+
+  if (data.startsWith('p:tres:')) {
+    const r = data.slice(7);
+    if (r === 'source' || r === '1080' || r === '720') {
+      state.maxResOverride = r;
+      await saveBotState(env, state);
+    }
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer(`Max res → ${r === 'source' ? 'Original' : `${r}p`}`);
+    return;
+  }
+
+  if (data.startsWith('p:ta:')) {
+    const a = data.slice(5);
+    if (a === 'copy' || a === 'aac_192' || a === 'opus_128') {
+      state.audioMode = a;
+      await saveBotState(env, state);
+    }
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer(`Audio → ${a}`);
+    return;
+  }
+
+  if (data.startsWith('p:tfg:')) {
+    const fg = Number(data.slice(6));
+    if (Number.isFinite(fg) && fg >= 0 && fg <= 50) {
+      state.filmGrainOverride = Math.round(fg);
+      await saveBotState(env, state);
+    }
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer(fg === 0 ? 'Film grain off' : `Film grain → ${fg}`);
+    return;
+  }
+
+  if (data.startsWith('p:tpar:')) {
+    const delta = Number(data.slice(7)) || 0;
+    if (delta !== 0) {
+      state.maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, state.maxParallel + delta));
+      await saveBotState(env, state);
+      await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    }
+    await answer(`Max parallel: ${state.maxParallel}`);
+    return;
+  }
+
+  if (data === 'p:tauto') {
+    state.autoStart = !state.autoStart;
+    await saveBotState(env, state);
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer(`Auto-start ${state.autoStart ? 'ON' : 'OFF'}`);
+    return;
+  }
+
+  if (data === 'p:trst') {
+    state.crfOverride = null;
+    state.speedOverride = null;
+    state.audioMode = null;
+    state.maxResOverride = null;
+    state.filmGrainOverride = null;
+    await saveBotState(env, state);
+    await showOrEditPanel(env, botToken, ownerId, state, buildTuneMenu(state, allPresets), { editMessageId: msgId });
+    await answer('Reset overrides');
+    return;
+  }
+
+  // Delivery picker
+  if (data === 'p:dest') {
+    await showOrEditPanel(env, botToken, ownerId, state, buildDeliveryMenu(state), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+
+  if (data.startsWith('p:dset:')) {
+    const d = data.slice(7);
+    if (d === 'bunkr' || d === 'telegram' || d === 'both') {
+      state.delivery = d;
+      await saveBotState(env, state);
+      await answer(`Delivery: ${deliveryBadge(d)}`);
+    }
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    return;
+  }
+
+  // Manage queued items
+  if (data.startsWith('p:items:')) {
+    const page = Number(data.slice(8)) || 0;
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildItemsMenu(items, page), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+
+  if (data.startsWith('p:ren:')) {
+    const id = data.slice(6);
+    const items = await listTelegramInbox(env);
+    const found = items.find((i) => i.id === id);
+    if (!found) {
+      await answer('Item no longer in inbox');
+      return;
+    }
+    state.awaitingInput = { type: 'rename', itemId: id, itemTitle: found.title };
+    await saveBotState(env, state);
+    await answer();
+    await tgApi(botToken, 'sendMessage', {
+      chat_id: ownerId,
+      text: `✏️ Send the new output name for:\n<code>${escHtml(found.title)}</code>\n<i>(Send <code>-</code> to reset to original)</i>`,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'p:xc' }]] },
+    });
+    return;
+  }
+
+  if (data.startsWith('p:rm:')) {
+    const id = data.slice(5);
+    await removeTelegramInboxItem(env, id);
+    const items = await listTelegramInbox(env);
+    await answer('Removed');
+    if (items.length === 0) {
+      await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel([], state, allPresets), { editMessageId: msgId });
+    } else {
+      await showOrEditPanel(env, botToken, ownerId, state, buildItemsMenu(items, 0), { editMessageId: msgId });
+    }
+    return;
+  }
+
+  if (data.startsWith('p:run1:')) {
+    const id = data.slice(7);
+    await answer('Starting item…');
+    await triggerBotBatchStart(env, botToken, ownerId, state, allPresets, { itemIds: [id], editMessageId: msgId });
+    return;
+  }
+
+  if (data === 'p:clr') {
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(
+      env,
+      botToken,
+      ownerId,
+      state,
+      {
+        text: `🗑 Clear all <b>${items.length}</b> queued items from Inbox?`,
+        keyboard: [
+          [
+            { text: '✅ Yes, Clear All', callback_data: 'p:clr:ok' },
+            { text: '✖ Keep', callback_data: 'p:main' },
+          ],
+        ],
+      },
+      { editMessageId: msgId },
+    );
+    await answer();
+    return;
+  }
+
+  if (data === 'p:clr:ok') {
+    const n = await clearTelegramInbox(env);
+    await answer(`Cleared ${n} item(s)`);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel([], state, allPresets, `🗑 Cleared ${n} item(s)`), {
+      editMessageId: msgId,
+    });
+    return;
+  }
+
+  // Sync from web Composer
+  if (data === 'p:sync') {
+    await syncStateFromWebComposer(env, state);
+    await answer('Synced from Squash web app');
+    const items = await listTelegramInbox(env);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, '🔄 Synced defaults from web app'), {
+      editMessageId: msgId,
+    });
+    return;
+  }
+
+  // Status / Recent / Clean runs / Cancel / Retry / Live Move Album
+  if (data === 'p:stat') {
+    await hooks.reconcileActiveJobs(env).catch(() => {});
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await answer('Refreshed');
+    return;
+  }
+
+  if (data === 'p:recent') {
+    await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+
+  if (data === 'p:clean') {
+    const res = await hooks.purgeCompletedRuns(env);
+    await answer(res.deleted > 0 ? `Deleted ${res.deleted} finished run(s)` : 'No finished runs to delete', true);
+    return;
+  }
+
+  if (data.startsWith('p:cancel:')) {
+    const jid = data.slice(9);
+    const msg = await cancelJobFromBot(env, jid);
+    await answer(msg);
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    return;
+  }
+
+  if (data.startsWith('retry:')) {
+    const jid = data.slice(6);
+    const res = await hooks.retryJobById(env, jid);
+    if (res.ok) {
+      await answer(`🔁 Retrying ${trunc(res.title || jid, 30)}`);
+      await tgApi(botToken, 'sendMessage', {
+        chat_id: ownerId,
+        text: `🔁 <b>Retrying:</b> ${escHtml(res.title || jid)} (<code>${escHtml(res.newJobId || '')}</code>)`,
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '📊 Live Status', callback_data: 'p:stat' }]] },
+      });
+    } else {
+      await answer(res.error || 'Retry failed', true);
+    }
+    return;
+  }
+
+  if (data.startsWith('p:move:')) {
+    const parts = data.split(':');
+    const jid = parts[2];
+    const page = Number(parts[3]) || 0;
+    const albums = await getAlbumsCached(env, state, false).catch(() => state.albumCache);
+    const perPage = 6;
+    const totalPages = Math.max(1, Math.ceil(albums.length / perPage));
+    const p = Math.max(0, Math.min(totalPages - 1, page));
+    const slice = albums.slice(p * perPage, (p + 1) * perPage);
+
+    const kb: TgInlineButton[][] = [
+      [{ text: '🚫 No Album (root)', callback_data: `p:mset:${jid}:none` }],
+      ...slice.map((a) => [{ text: `📁 ${trunc(a.name, 36)}`, callback_data: `p:mset:${jid}:${a.id}` }]),
+    ];
+    if (totalPages > 1) {
+      const nav: TgInlineButton[] = [];
+      if (p > 0) nav.push({ text: '◀ Prev', callback_data: `p:move:${jid}:${p - 1}` });
+      if (p < totalPages - 1) nav.push({ text: 'Next ▶', callback_data: `p:move:${jid}:${p + 1}` });
+      if (nav.length) kb.push(nav);
+    }
+    kb.push([{ text: '⬅ Back to Status', callback_data: 'p:stat' }]);
+    await showOrEditPanel(
+      env,
+      botToken,
+      ownerId,
+      state,
+      { text: `📁 <b>Move active job</b> <code>${escHtml(jid)}</code> to Bunkr album:`, keyboard: kb },
+      { editMessageId: msgId },
+    );
+    await answer();
+    return;
+  }
+
+  if (data.startsWith('p:mset:')) {
+    const parts = data.split(':');
+    const jid = parts[2];
+    const target = parts[3];
+    const album =
+      target === 'none'
+        ? { id: null, name: null, url: null }
+        : (() => {
+            const f = state.albumCache.find((a) => a.id === target);
+            return { id: target, name: f?.name || `Album #${target}`, url: f?.url || null };
+          })();
+    const res = await hooks.reassignJobAlbum(env, jid, album);
+    await answer(res.ok ? `Moved to ${album.name || 'No Album'}` : res.error || 'Could not move', !res.ok);
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    return;
+  }
+
+  await answer();
+}
+
+// ---------------------------------------------------------------------------
+// Admin / Settings API Helpers
+// ---------------------------------------------------------------------------
+
+export function expectedWebhookUrl(env: Env, requestUrl?: string): string {
+  const base = (env.APP_BASE_URL || (requestUrl ? new URL(requestUrl).origin : 'https://squashvid.vercel.app'))
+    .trim()
+    .replace(/\/+$/, '');
+  return `${base}/api/telegram/webhook`;
+}
+
+export async function getTelegramBotStatus(env: Env, requestUrl?: string): Promise<TelegramBotStatus> {
+  await ensureTelegramInboxTable(env);
+  const { botToken, ownerId, webhookSecret } = await resolveTelegramCreds(env);
+  const expected = expectedWebhookUrl(env, requestUrl);
+  const cntRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM telegram_inbox WHERE status = 'queued'").first<{ n: number }>();
+  const inboxCount = Number(cntRow?.n || 0);
+
+  if (!botToken) {
+    return {
+      configured: false,
+      hasWebhookSecret: Boolean(webhookSecret),
+      webhookActive: false,
+      webhookUrl: '',
+      expectedWebhookUrl: expected,
+      pendingUpdates: 0,
+      lastError: null,
+      botUsername: null,
+      botName: null,
+      ownerIdLocked: Boolean(ownerId),
+      inboxCount,
+    };
+  }
+
+  const [me, wh] = await Promise.all([
+    tgApi<{ username?: string; first_name?: string }>(botToken, 'getMe'),
+    tgApi<{ url?: string; pending_update_count?: number; last_error_message?: string }>(botToken, 'getWebhookInfo'),
+  ]);
+
+  const whUrl = wh.ok ? String(wh.result?.url || '') : '';
+  return {
+    configured: Boolean(botToken && ownerId),
+    hasWebhookSecret: Boolean(webhookSecret),
+    webhookActive: Boolean(whUrl && whUrl === expected),
+    webhookUrl: whUrl,
+    expectedWebhookUrl: expected,
+    pendingUpdates: Number(wh.result?.pending_update_count || 0),
+    lastError: wh.result?.last_error_message || (!me.ok ? me.description || 'Bot API error' : null),
+    botUsername: me.result?.username || null,
+    botName: me.result?.first_name || null,
+    ownerIdLocked: Boolean(ownerId && /^\d+$/.test(ownerId)),
+    inboxCount,
+  };
+}
+
+export async function registerTelegramWebhook(
+  env: Env,
+  requestUrl?: string,
+): Promise<{ ok: boolean; webhookUrl?: string; error?: string }> {
+  const { botToken, ownerId, webhookSecret } = await resolveTelegramCreds(env);
+  if (!botToken) return { ok: false, error: 'Telegram Bot Token is not configured.' };
+  if (!ownerId || !/^\d+$/.test(ownerId)) {
+    return { ok: false, error: 'Telegram Chat / Owner ID must be a numeric user ID.' };
+  }
+  if (!webhookSecret) {
+    return { ok: false, error: 'TG_WEBHOOK_SECRET environment variable is missing on the server.' };
+  }
+
+  const hookUrl = expectedWebhookUrl(env, requestUrl);
+  const setRes = await tgApi(botToken, 'setWebhook', {
+    url: hookUrl,
+    secret_token: webhookSecret,
+    allowed_updates: ['message', 'callback_query'],
+    max_connections: 20,
+    drop_pending_updates: false,
+  });
+  if (!setRes.ok) {
+    return { ok: false, error: setRes.description || 'setWebhook failed' };
+  }
+
+  await tgApi(botToken, 'setMyCommands', { commands: BOT_COMMANDS });
+  return { ok: true, webhookUrl: hookUrl };
+}
+
+export async function deleteTelegramWebhook(env: Env): Promise<{ ok: boolean; error?: string }> {
+  const { botToken } = await resolveTelegramCreds(env);
+  if (!botToken) return { ok: false, error: 'Telegram Bot Token is not configured.' };
+  const res = await tgApi(botToken, 'deleteWebhook', { drop_pending_updates: false });
+  return res.ok ? { ok: true } : { ok: false, error: res.description || 'deleteWebhook failed' };
+}
+
+export async function sendTelegramTestPing(env: Env): Promise<{ ok: boolean; error?: string }> {
+  const { botToken, ownerId } = await resolveTelegramCreds(env);
+  if (!botToken || !ownerId) return { ok: false, error: 'Configure Telegram Bot Token & numeric Chat ID first.' };
+  const res = await tgApi(botToken, 'sendMessage', {
+    chat_id: ownerId,
+    text: '✅ <b>Squash Bot connected!</b>\nForward any large video (up to 2 GB free / 4 GB Premium) or paste links right here.\nTap /menu anytime to pick Bunkr albums, presets & tune settings.',
+    parse_mode: 'HTML',
+    reply_markup: { inline_keyboard: [[{ text: '🎬 Open Inbox Panel', callback_data: 'p:main' }]] },
+  });
+  return res.ok ? { ok: true } : { ok: false, error: res.description || 'Failed to send test message' };
+}
+
+export async function reassignSingleJobAlbum(
+  env: Env,
+  jobId: string,
+  album: { id: string | null; name: string | null; url: string | null },
+): Promise<{ ok: boolean; status?: string; error?: string }> {
+  const row = await env.DB.prepare('SELECT id, status FROM jobs WHERE id = ?')
+    .bind(jobId)
+    .first<{ id: string; status: string }>();
+  if (!row) return { ok: false, error: 'Job not found' };
+  if (['completed', 'failed', 'cancelled'].includes(row.status)) {
+    return { ok: false, error: `Job already ${row.status}` };
+  }
+  await env.DB.prepare('UPDATE jobs SET album_id = ?, album_name = ?, album_url = ?, updated_at = ? WHERE id = ?')
+    .bind(album.id, album.name, album.url, nowIso(), jobId)
+    .run();
+
+  const pRow = await env.DB.prepare("SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = 'job'")
+    .bind(jobId)
+    .first<{ payload_enc: string }>();
+  if (pRow?.payload_enc) {
+    try {
+      const dec = await decryptPayloadAesGcm<Record<string, unknown>>(pRow.payload_enc, env.PAYLOAD_SECRET);
+      dec.album_id = album.id;
+      dec.album_name = album.name;
+      dec.album_url = album.url;
+      const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+      await env.DB.prepare("UPDATE job_payloads SET payload_enc = ? WHERE id = ? AND kind = 'job'")
+        .bind(reEnc, jobId)
+        .run();
+    } catch {
+      // Non-fatal: runner refreshes destination right before upload anyway
+    }
+  }
+  return { ok: true, status: row.status };
+}

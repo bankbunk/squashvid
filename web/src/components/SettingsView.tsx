@@ -7,11 +7,12 @@ import {
   LogOut,
   RefreshCw,
   Save,
+  Send,
   Server,
   Shield,
   Trash2,
 } from 'lucide-react';
-import type { AppSettings, BunkrAlbum, PresetDefinition } from '@shared/types.ts';
+import type { AppSettings, BunkrAlbum, PresetDefinition, TelegramBotStatus } from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
 import { api, type BunkrHealth, type RepoInfo } from '../lib/api.ts';
 import { fmtRelativeTime } from '../lib/format.ts';
@@ -48,6 +49,9 @@ export function SettingsView({
   const [runs, setRuns] = useState<Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [purgingRuns, setPurgingRuns] = useState(false);
+  const [tgStatus, setTgStatus] = useState<TelegramBotStatus | null>(null);
+  const [tgBusy, setTgBusy] = useState<string | null>(null);
+  const [showTgToken, setShowTgToken] = useState(false);
 
   useEffect(() => {
     setDraft(settings);
@@ -56,10 +60,14 @@ export function SettingsView({
   const loadHealth = useCallback(async () => {
     setCheckingHealth(true);
     try {
-      const res = await api.systemHealth();
+      const [res, tgRes] = await Promise.all([
+        api.systemHealth(),
+        api.telegramStatus().catch(() => null),
+      ]);
       setBunkr(res.bunkrHealth);
       setRepo(res.repoInfo);
       setRuns(res.recentRuns);
+      if (tgRes?.ok) setTgStatus(tgRes.status);
     } catch {
       // ignore
     } finally {
@@ -93,6 +101,44 @@ export function SettingsView({
       }
     }
     setDraft((d) => ({ ...d, browserNotifications: enabled }));
+  }
+
+  async function handleTgSetup() {
+    setTgBusy('setup');
+    try {
+      const res = await api.telegramSetup();
+      setTgStatus(res.status);
+      notify('Telegram Bot webhook & commands registered!', 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to connect Telegram Bot', 'err');
+    } finally {
+      setTgBusy(null);
+    }
+  }
+
+  async function handleTgDisconnect() {
+    setTgBusy('disc');
+    try {
+      const res = await api.telegramDisconnect();
+      setTgStatus(res.status);
+      notify('Telegram Bot webhook disconnected (notifications still work)', 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to disconnect webhook', 'err');
+    } finally {
+      setTgBusy(null);
+    }
+  }
+
+  async function handleTgTest() {
+    setTgBusy('test');
+    try {
+      await api.telegramTest();
+      notify('Sent test message to your Telegram DM!', 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to send test message', 'err');
+    } finally {
+      setTgBusy(null);
+    }
   }
 
   async function handlePurgeRuns() {
@@ -300,10 +346,21 @@ export function SettingsView({
 
           <div className="form-grid-2">
             <div className="field">
-              <label htmlFor="set-tg-tok" className="field-label">Telegram Bot Token</label>
+              <div className="row-between">
+                <label htmlFor="set-tg-tok" className="field-label">Telegram Bot Token</label>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  style={{ padding: '0 6px', height: 20, fontSize: 10.5 }}
+                  onClick={() => setShowTgToken((v) => !v)}
+                >
+                  {showTgToken ? 'Hide' : 'Show'}
+                </button>
+              </div>
               <input
                 id="set-tg-tok"
-                type="text"
+                type={showTgToken ? 'text' : 'password'}
+                autoComplete="off"
                 className="input mono"
                 placeholder="123456:ABC-DEF..."
                 value={draft.telegramBotToken}
@@ -311,7 +368,7 @@ export function SettingsView({
               />
             </div>
             <div className="field">
-              <label htmlFor="set-tg-chat" className="field-label">Telegram Chat ID</label>
+              <label htmlFor="set-tg-chat" className="field-label">Telegram Owner / Chat ID</label>
               <input
                 id="set-tg-chat"
                 type="text"
@@ -321,6 +378,63 @@ export function SettingsView({
                 onChange={(e) => setDraft({ ...draft, telegramChatId: e.target.value })}
               />
             </div>
+          </div>
+
+          {/* Interactive Telegram Bot Intake Controls */}
+          <div className="pf-item" style={{ marginTop: 4 }}>
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div className="row-wrap" style={{ gap: 6 }}>
+                <Send size={13} />
+                <span style={{ fontWeight: 600 }}>
+                  Interactive Telegram Bot{tgStatus?.botUsername ? ` (@${tgStatus.botUsername})` : ''}
+                </span>
+                <span className={`badge ${tgStatus?.webhookActive ? 'green' : tgStatus?.configured ? 'amber' : ''}`}>
+                  {tgStatus?.webhookActive ? 'Webhook active' : tgStatus?.configured ? 'Webhook off' : 'Not configured'}
+                </span>
+                {tgStatus?.ownerIdLocked ? <span className="badge">Owner ID locked</span> : null}
+                {tgStatus && tgStatus.inboxCount > 0 ? (
+                  <span className="badge cyan">{tgStatus.inboxCount} queued in inbox</span>
+                ) : null}
+              </div>
+              <div className="row-wrap" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={tgBusy !== null || !draft.telegramBotToken.trim()}
+                  onClick={() => void handleTgSetup()}
+                >
+                  {tgBusy === 'setup' ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />}
+                  {tgStatus?.webhookActive ? 'Re-sync Webhook' : 'Connect Bot'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={tgBusy !== null || !draft.telegramBotToken.trim()}
+                  onClick={() => void handleTgTest()}
+                >
+                  {tgBusy === 'test' ? <Loader2 size={11} className="spin" /> : <Send size={11} />}
+                  Test DM
+                </button>
+                {tgStatus?.webhookActive ? (
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={tgBusy !== null}
+                    onClick={() => void handleTgDisconnect()}
+                  >
+                    Disconnect
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 6 }}>
+              Forward videos (up to 2 GB free / 4 GB Premium via MTProto), .torrents, or links directly to your bot. Only private DMs from your owner ID are accepted; everyone else is silently ignored.
+            </div>
+            {tgStatus?.lastError ? (
+              <div className="mono" style={{ fontSize: 11, color: 'var(--rose)', marginTop: 4 }}>
+                Last webhook error: {tgStatus.lastError}
+              </div>
+            ) : null}
           </div>
         </div>
       </section>

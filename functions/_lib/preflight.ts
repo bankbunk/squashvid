@@ -32,6 +32,7 @@ export function classifySourceUrl(rawUrl: string, override: SourceType = 'auto')
   const trimmed = rawUrl.trim();
   const low = trimmed.toLowerCase();
   if (low.startsWith('magnet:')) return 'magnet';
+  if (low.startsWith('telegram://')) return 'telegram';
 
   let u: URL;
   try {
@@ -78,6 +79,17 @@ export function extractMagnetName(uri: string): string | undefined {
 export function filenameFromUrl(url: string): string {
   if (url.toLowerCase().startsWith('magnet:')) {
     return extractMagnetName(url) || 'Magnet Torrent';
+  }
+  if (url.toLowerCase().startsWith('telegram://')) {
+    try {
+      const u = new URL(url);
+      const nm = u.searchParams.get('name');
+      if (nm) return decodeURIComponent(nm).slice(0, 140);
+      const seg = u.pathname.split('/').filter(Boolean).pop();
+      return seg ? `telegram_${seg}.mp4` : 'Telegram Video';
+    } catch {
+      return 'Telegram Video';
+    }
   }
   try {
     const u = new URL(url);

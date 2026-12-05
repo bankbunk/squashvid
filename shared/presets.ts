@@ -50,6 +50,7 @@ export const BASE_ENCODER_CONFIG: EncoderConfig = {
   referer: '',
   userAgent: '',
   sourceOverride: 'auto',
+  delivery: 'bunkr',
 };
 
 export const BUILTIN_PRESETS: PresetDefinition[] = [

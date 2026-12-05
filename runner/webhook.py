@@ -172,6 +172,19 @@ class WebhookClient:
             time.sleep(delay)
         print(f"[webhook] WARNING: unable to report final state: {last_err}", flush=True)
 
+    def tg_lease(self, action: str = "acquire", ttl_sec: int = 240) -> dict[str, Any] | None:
+        """Coordinate atomic 1-at-a-time Telegram MTProto download/upload slot across parallel runners."""
+        path = "/api/webhook/tg-lease"
+        body = json.dumps({"action": action, "job_id": self.job_id, "ttl_sec": int(ttl_sec)}, separators=(",", ":")).encode("utf-8")
+        try:
+            headers = self._signed_headers("POST", path, body)
+            resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=15)
+            if 200 <= resp.status_code < 300:
+                return resp.json()
+        except Exception:
+            pass
+        return None
+
     def complete_inspection(self, data: dict[str, Any]) -> None:
         """Send final inspect.yml result payload with retries."""
         payload = {

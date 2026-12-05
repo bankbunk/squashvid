@@ -790,7 +790,7 @@ export function EncoderTabs({
           <div className="enc-panel-inner stack-md">
             <div className="form-grid-3">
               <div className="field">
-                <label htmlFor={`${baseId}-over`} className="field-label">If Output &gt; 1,950 MB (Bunkr Limit)</label>
+                <label htmlFor={`${baseId}-over`} className="field-label">If Output &gt; 1,950 MB (Bunkr / TG Limit)</label>
                 <select
                   id={`${baseId}-over`}
                   className="select"
@@ -800,6 +800,20 @@ export function EncoderTabs({
                   <option value="reencode_1900">Auto 2-pass target ~1,880 MB (1 file)</option>
                   <option value="split_video">Lossless split into playable _part01.mp4</option>
                   <option value="split_zip">Stored split .zip archive (1,850 MB parts)</option>
+                </select>
+              </div>
+
+              <div className="field">
+                <label htmlFor={`${baseId}-delivery`} className="field-label">Output Destination</label>
+                <select
+                  id={`${baseId}-delivery`}
+                  className="select"
+                  value={config.delivery || 'bunkr'}
+                  onChange={(e) => onChange({ delivery: e.target.value as EncoderConfig['delivery'] })}
+                >
+                  <option value="bunkr">Bunkr (default · link in Telegram)</option>
+                  <option value="telegram">Telegram DM only (≤ 2 GB video)</option>
+                  <option value="both">Both Bunkr + Telegram DM</option>
                 </select>
               </div>
 
@@ -820,7 +834,9 @@ export function EncoderTabs({
                   <option value="magnet">Force Magnet URI</option>
                 </select>
               </div>
+            </div>
 
+            <div className="form-grid-3">
               <div className="field">
                 <label htmlFor={`${baseId}-ytq`} className="field-label">yt-dlp Source Quality</label>
                 <select
@@ -835,9 +851,7 @@ export function EncoderTabs({
                   <option value="720">Up to 720p</option>
                 </select>
               </div>
-            </div>
 
-            <div className="form-grid-3">
               <div className="field">
                 <label htmlFor={`${baseId}-nonvid`} className="field-label">Non-Video Files (Torrents / Zips)</label>
                 <select

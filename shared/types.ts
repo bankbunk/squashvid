@@ -12,7 +12,61 @@ export type SourceType =
   | 'bunkr'
   | 'archive'
   | 'torrent'
-  | 'magnet';
+  | 'magnet'
+  | 'telegram';
+
+export type DeliveryMode = 'bunkr' | 'telegram' | 'both';
+
+export interface TelegramSourceMeta {
+  chatId: string;
+  messageId: number;
+  fileId?: string;
+  fileUniqueId?: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number | null;
+  durationSec?: number | null;
+  replyToMessageId?: number | null;
+}
+
+export interface TelegramInboxItem {
+  id: string;
+  kind: 'media' | 'url';
+  chat_id: string;
+  message_id: number;
+  media_group_id?: string | null;
+  file_id?: string | null;
+  file_unique_id?: string | null;
+  source_url: string;
+  source_type: SourceType;
+  title: string;
+  custom_name?: string | null;
+  mime_type?: string | null;
+  size_bytes?: number | null;
+  duration_sec?: number | null;
+  width?: number | null;
+  height?: number | null;
+  inspection_id?: string | null;
+  is_duplicate: boolean;
+  duplicate_url?: string | null;
+  status: 'queued' | 'dispatched' | 'removed';
+  job_id?: string | null;
+  created_at: string;
+}
+
+export interface TelegramBotStatus {
+  configured: boolean;
+  hasWebhookSecret: boolean;
+  webhookActive: boolean;
+  webhookUrl: string;
+  expectedWebhookUrl: string;
+  pendingUpdates: number;
+  lastError: string | null;
+  botUsername: string | null;
+  botName: string | null;
+  ownerIdLocked: boolean;
+  inboxCount: number;
+}
 
 export type VideoCodec = 'libx265' | 'libsvtav1' | 'libx264' | 'copy' | 'none';
 export type RateControl = 'crf' | 'abr' | 'target_mb';
@@ -82,6 +136,8 @@ export interface EncoderConfig {
   referer: string;
   userAgent: string;
   sourceOverride: SourceType;
+  delivery?: DeliveryMode;
+  tgMeta?: TelegramSourceMeta;
 }
 
 export interface PresetDefinition {
@@ -170,7 +226,7 @@ export interface JobFileRecord {
   duration_sec?: number | null;
   url: string;
   album_url?: string | null;
-  destination: 'bunkr' | 'github_release';
+  destination: 'bunkr' | 'github_release' | 'telegram' | 'both';
   part_index: number;
   part_total: number;
   skipped_reencode: number;
@@ -206,7 +262,7 @@ export interface JobRecord {
   input_info?: MediaStreamInfo | null;
   output_info?: MediaStreamInfo | null;
   probe_est?: ProbeEstimate | null;
-  destination: 'bunkr' | 'github_release';
+  destination: 'bunkr' | 'github_release' | 'telegram' | 'both';
   release_tag?: string | null;
   gh_run_id?: number | null;
   gh_run_url?: string | null;

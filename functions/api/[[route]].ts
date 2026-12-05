@@ -44,6 +44,19 @@ import {
 } from '../_lib/db.ts';
 import { classifySourceUrl, filenameFromUrl, runPreflightForUrl } from '../_lib/preflight.ts';
 import {
+  clearTelegramInbox,
+  deleteTelegramWebhook,
+  dispatchTelegramInbox,
+  getTelegramBotStatus,
+  handleTelegramWebhook,
+  listTelegramInbox,
+  reassignSingleJobAlbum,
+  registerTelegramWebhook,
+  removeTelegramInboxItem,
+  renameTelegramInboxItem,
+  sendTelegramTestPing,
+} from '../_lib/telegram.ts';
+import {
   BASE_ENCODER_CONFIG,
   BUILTIN_PRESETS,
   DEFAULT_APP_SETTINGS,
@@ -472,7 +485,9 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
           typeof f.duration_sec === 'number' ? f.duration_sec : null,
           String(f.url || ''),
           f.album_url ? String(f.album_url) : null,
-          f.destination === 'github_release' ? 'github_release' : 'bunkr',
+          f.destination === 'github_release' || f.destination === 'telegram' || f.destination === 'both'
+            ? f.destination
+            : 'bunkr',
           Number(f.part_index || 1),
           Number(f.part_total || 1),
           Number(f.skipped_reencode || 0),
@@ -485,28 +500,84 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     // Always wipe transient encrypted payload (cookies/headers) once finished
     await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId).run();
 
-    const jobRow = await env.DB.prepare('SELECT title, album_url, gh_run_id FROM jobs WHERE id = ?')
+    const jobRow = await env.DB.prepare('SELECT title, album_name, album_url, gh_run_id, destination FROM jobs WHERE id = ?')
       .bind(jobId)
-      .first<{ title: string; album_url: string | null; gh_run_id: number | null }>();
+      .first<{ title: string; album_name: string | null; album_url: string | null; gh_run_id: number | null; destination: string | null }>();
     const settings = await getAppSettings(env);
 
     ctx.waitUntil(
       (async () => {
-        await sendCompletionNotifications(settings, {
-          jobId,
-          title: jobRow?.title || jobId,
-          status,
-          inputBytes: typeof d.input_size_bytes === 'number' ? d.input_size_bytes : null,
-          outputBytes: typeof d.output_size_bytes === 'number' ? d.output_size_bytes : null,
-          firstUrl: files[0]?.url ? String(files[0].url) : null,
-          albumUrl: (d.album_url as string | null) || jobRow?.album_url || null,
-          error: d.error_message ? String(d.error_message) : null,
-          fileCount: files.length,
-        });
+        await sendCompletionNotifications(
+          settings,
+          {
+            jobId,
+            title: jobRow?.title || jobId,
+            status,
+            inputBytes: typeof d.input_size_bytes === 'number' ? d.input_size_bytes : null,
+            outputBytes: typeof d.output_size_bytes === 'number' ? d.output_size_bytes : null,
+            firstUrl: files[0]?.url ? String(files[0].url) : null,
+            albumUrl: (d.album_url as string | null) || jobRow?.album_url || null,
+            albumName: (d.album_name as string | null) || jobRow?.album_name || null,
+            error: d.error_message ? String(d.error_message) : null,
+            fileCount: files.length,
+            durationWallSec: typeof d.gh_duration_sec === 'number' ? d.gh_duration_sec : null,
+            destination: (typeof d.destination === 'string' ? d.destination : jobRow?.destination) || 'bunkr',
+            telegramDelivered: Boolean(d.telegram_delivered),
+          },
+          { botToken: env.TG_BOT_TOKEN, chatId: env.TG_OWNER_ID },
+        );
       })(),
     );
 
     return json({ ok: true });
+  }
+
+  // POST /api/webhook/tg-lease — atomic 1-at-a-time MTProto lease so parallel runners never collide
+  if (request.method === 'POST' && path === '/api/webhook/tg-lease') {
+    const d = JSON.parse(td.decode(bodyBytes) || '{}') as { action?: string; job_id?: string; ttl_sec?: number };
+    const action = String(d.action || 'acquire');
+    const jid = String(d.job_id || '').trim().slice(0, 64);
+    if (!jid) return errorJson('Missing job_id');
+    const ttlMs = Math.max(60, Math.min(600, Number(d.ttl_sec || 240))) * 1000;
+    const now = Date.now();
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO settings (key, value_json, updated_at)
+       VALUES ('tg_mtproto_lease', '{"holder":"","expiresAt":0}', datetime('now'))`,
+    ).run();
+
+    if (action === 'release') {
+      await env.DB.prepare(
+        `UPDATE settings SET value_json = '{"holder":"","expiresAt":0}', updated_at = ?
+         WHERE key = 'tg_mtproto_lease' AND json_extract(value_json, '$.holder') = ?`,
+      )
+        .bind(nowIso(), jid)
+        .run();
+      return json({ ok: true, released: true });
+    }
+
+    if (action === 'renew') {
+      const upd = await env.DB.prepare(
+        `UPDATE settings SET value_json = ?, updated_at = ?
+         WHERE key = 'tg_mtproto_lease' AND json_extract(value_json, '$.holder') = ?`,
+      )
+        .bind(JSON.stringify({ holder: jid, expiresAt: now + ttlMs }), nowIso(), jid)
+        .run();
+      return json({ ok: true, acquired: Number(upd.meta?.changes || 0) > 0, expiresAt: now + ttlMs });
+    }
+
+    const upd = await env.DB.prepare(
+      `UPDATE settings SET value_json = ?, updated_at = ?
+       WHERE key = 'tg_mtproto_lease'
+         AND (
+           COALESCE(json_extract(value_json, '$.holder'), '') = ''
+           OR json_extract(value_json, '$.holder') = ?
+           OR CAST(COALESCE(json_extract(value_json, '$.expiresAt'), 0) AS INTEGER) < ?
+         )`,
+    )
+      .bind(JSON.stringify({ holder: jid, expiresAt: now + ttlMs }), nowIso(), jid, now)
+      .run();
+    const acquired = Number(upd.meta?.changes || 0) > 0;
+    return json({ ok: true, acquired, retryAfterSec: acquired ? 0 : 8 });
   }
 
   // POST /api/webhook/inspect
@@ -557,6 +628,87 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     // 1. Runner webhooks (HMAC-authenticated, separate from browser cookie)
     if (path.startsWith('/api/webhook/')) {
       return await handleWebhook(ctx, path);
+    }
+
+    // 1b. Telegram Bot webhook (verified via X-Telegram-Bot-Api-Secret-Token + strict owner ID + private DM)
+    if (path === '/api/telegram/webhook' && request.method === 'POST') {
+      return await handleTelegramWebhook(env, request, {
+        reconcileActiveJobs,
+        purgeCompletedRuns: async (e) => {
+          const r = await purgeCompletedWorkflowRuns(e, { maxAgeHours: 0, limit: 50 });
+          if (r.remaining === 0) {
+            await saveSettingKey(e, 'last_run_purge_at', nowIso()).catch(() => {});
+            lastRunSweepMemMs = Date.now();
+          }
+          return { deleted: r.deleted, failed: r.failed, remaining: r.remaining };
+        },
+        listCustomPresets,
+        retryJobById: async (e, origId) => {
+          const orig = await e.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(origId).first<Record<string, unknown>>();
+          if (!orig) return { ok: false, error: 'Job not found' };
+          const nextCfg: EncoderConfig = {
+            ...BASE_ENCODER_CONFIG,
+            ...safeJsonParse<Partial<EncoderConfig>>(orig.config_json as string, {}),
+          };
+          const appSettings = await getAppSettings(e);
+          const newId = randomId('j');
+          const ts = nowIso();
+          const delivery = nextCfg.delivery || (orig.destination === 'telegram' || orig.destination === 'both' ? orig.destination : 'bunkr');
+          await e.DB.prepare(
+            `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
+             progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
+             selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              newId,
+              String(orig.title),
+              String(orig.source_url),
+              String(orig.source_url_hash),
+              String(orig.source_type),
+              String(orig.preset_id),
+              String(orig.preset_name),
+              JSON.stringify(nextCfg),
+              orig.album_id ?? null,
+              orig.album_name ?? null,
+              orig.album_url ?? null,
+              orig.selected_files ?? null,
+              orig.inspection_id ?? null,
+              orig.input_size_bytes ?? null,
+              delivery,
+              ts,
+              ts,
+            )
+            .run();
+          const enc = await encryptPayloadAesGcm(
+            {
+              job_id: newId,
+              title: String(orig.title),
+              source_url: String(orig.source_url),
+              source_type: String(orig.source_type),
+              config: nextCfg,
+              file_names: (nextCfg as EncoderConfig & { fileNames?: Record<string, string> }).fileNames || null,
+              cookies: null,
+              selected_files: orig.selected_files ?? null,
+              inspection_id: orig.inspection_id ?? null,
+              known_size_bytes: orig.input_size_bytes ?? null,
+              album_id: orig.album_id ?? null,
+              album_name: orig.album_name ?? null,
+              album_url: orig.album_url ?? null,
+              delivery,
+              tg_meta: nextCfg.tgMeta || null,
+              bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+            },
+            e.PAYLOAD_SECRET,
+          );
+          await e.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
+            .bind(newId, 'job', enc, ts)
+            .run();
+          await dispatchCompressWorkflow(e, [newId], 1);
+          return { ok: true, newJobId: newId, title: String(orig.title) };
+        },
+        reassignJobAlbum: reassignSingleJobAlbum,
+      });
     }
 
     // 2. Auth endpoints
@@ -985,12 +1137,14 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       let albumName: string | null = null;
       let albumUrl: string | null = null;
       let createdAlbum: Awaited<ReturnType<typeof bunkrCreateAlbum>> | null = null;
+      const delivery = config.delivery === 'telegram' || config.delivery === 'both' ? config.delivery : 'bunkr';
+      const needsBunkrAlbum = delivery !== 'telegram';
       const mode = body.albumMode || 'none';
-      if (mode === 'existing' && body.albumId) {
+      if (needsBunkrAlbum && mode === 'existing' && body.albumId) {
         albumId = String(body.albumId);
         albumName = body.albumName || null;
         albumUrl = body.albumUrl || null;
-      } else if (mode === 'create_new' || mode === 'auto_per_batch') {
+      } else if (needsBunkrAlbum && (mode === 'create_new' || mode === 'auto_per_batch')) {
         const autoTitle =
           mode === 'create_new' && body.newAlbumName?.trim()
             ? body.newAlbumName.trim()
@@ -1040,8 +1194,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         await env.DB.prepare(
           `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
            progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-           selected_files, inspection_id, input_size_bytes, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
           .bind(
             jobId,
@@ -1059,6 +1213,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             item.selectedFiles || null,
             item.inspectionId || null,
             item.knownSizeBytes ?? null,
+            delivery,
             ts,
             ts,
           )
@@ -1079,6 +1234,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             album_id: albumId,
             album_name: albumName,
             album_url: albumUrl,
+            delivery,
+            tg_meta: itemConfig.tgMeta || null,
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
           },
           env.PAYLOAD_SECRET,
@@ -1256,11 +1413,18 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const newId = randomId('j');
       const ts = nowIso();
 
+      const retryDelivery =
+        nextCfg.delivery === 'telegram' || nextCfg.delivery === 'both'
+          ? nextCfg.delivery
+          : orig.destination === 'telegram' || orig.destination === 'both'
+            ? orig.destination
+            : 'bunkr';
+
       await env.DB.prepare(
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-         selected_files, inspection_id, input_size_bytes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
         .bind(
           newId,
@@ -1277,6 +1441,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           orig.selected_files ?? null,
           orig.inspection_id ?? null,
           orig.input_size_bytes ?? null,
+          retryDelivery,
           ts,
           ts,
         )
@@ -1297,6 +1462,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           album_id: orig.album_id ?? null,
           album_name: orig.album_name ?? null,
           album_url: orig.album_url ?? null,
+          delivery: retryDelivery,
+          tg_meta: nextCfg.tgMeta || null,
           bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
         },
         env.PAYLOAD_SECRET,
@@ -1363,6 +1530,85 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const body = await readJsonBody<{ id?: number }>(request);
       if (!body.id || !Number.isInteger(body.id)) return errorJson('Valid file ID is required');
       await bunkrDeleteFile(env, body.id);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
+    // 11b. Telegram Bot Management & Shared Inbox
+    if (path === '/api/telegram/status' && request.method === 'GET') {
+      return withCookie(json({ ok: true, status: await getTelegramBotStatus(env, request.url) }), slidingCookie);
+    }
+    if (path === '/api/telegram/setup' && request.method === 'POST') {
+      const res = await registerTelegramWebhook(env, request.url);
+      if (!res.ok) return errorJson(res.error || 'Webhook setup failed', 400);
+      return withCookie(
+        json({ ok: true, webhookUrl: res.webhookUrl, status: await getTelegramBotStatus(env, request.url) }),
+        slidingCookie,
+      );
+    }
+    if (path === '/api/telegram/disconnect' && request.method === 'POST') {
+      const res = await deleteTelegramWebhook(env);
+      if (!res.ok) return errorJson(res.error || 'Webhook disconnect failed', 400);
+      return withCookie(json({ ok: true, status: await getTelegramBotStatus(env, request.url) }), slidingCookie);
+    }
+    if (path === '/api/telegram/test' && request.method === 'POST') {
+      const res = await sendTelegramTestPing(env);
+      if (!res.ok) return errorJson(res.error || 'Failed to send test ping', 400);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (path === '/api/telegram/inbox' && request.method === 'GET') {
+      return withCookie(json({ ok: true, items: await listTelegramInbox(env) }), slidingCookie);
+    }
+    if (path === '/api/telegram/inbox' && request.method === 'DELETE') {
+      const cleared = await clearTelegramInbox(env);
+      return withCookie(json({ ok: true, cleared }), slidingCookie);
+    }
+    if (path === '/api/telegram/inbox/start' && request.method === 'POST') {
+      const body = await readJsonBody<{
+        itemIds?: string[];
+        presetId?: string;
+        presetName?: string;
+        config?: Partial<EncoderConfig>;
+        albumMode?: 'none' | 'existing' | 'create_new' | 'auto_per_batch';
+        albumId?: string;
+        albumName?: string;
+        albumUrl?: string;
+        newAlbumName?: string;
+        newAlbumPublic?: boolean;
+        maxParallel?: number;
+        cookies?: string;
+      }>(request);
+      const config: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
+      const customPresets = await listCustomPresets(env);
+      const presetId = body.presetId || 'custom';
+      const presetObj = BUILTIN_PRESETS.find((p) => p.id === presetId) || customPresets.find((p) => p.id === presetId);
+      const presetName = body.presetName || presetObj?.name || 'Custom';
+      const launched = await dispatchTelegramInbox(env, {
+        itemIds: body.itemIds,
+        presetId,
+        presetName,
+        config,
+        albumMode: body.albumMode || 'none',
+        albumId: body.albumId || null,
+        albumName: body.albumName || null,
+        albumUrl: body.albumUrl || null,
+        newAlbumName: body.newAlbumName || null,
+        newAlbumPublic: Boolean(body.newAlbumPublic),
+        maxParallel: Number(body.maxParallel || 4),
+        cookies: body.cookies,
+        rememberCreatedAlbumInBot: false,
+      });
+      return withCookie(json({ ok: true, ...launched }), slidingCookie);
+    }
+    const mTgItem = path.match(/^\/api\/telegram\/inbox\/([A-Za-z0-9_-]+)$/);
+    if (mTgItem && request.method === 'PATCH') {
+      const body = await readJsonBody<{ customName?: string }>(request);
+      const ok = await renameTelegramInboxItem(env, mTgItem[1], String(body.customName || ''));
+      if (!ok) return errorJson('Inbox item not found', 404);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (mTgItem && request.method === 'DELETE') {
+      const ok = await removeTelegramInboxItem(env, mTgItem[1]);
+      if (!ok) return errorJson('Inbox item not found', 404);
       return withCookie(json({ ok: true }), slidingCookie);
     }
 

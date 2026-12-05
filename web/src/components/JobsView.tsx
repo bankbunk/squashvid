@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import type { BunkrAlbum, DashboardStats, JobRecord, JobStatus } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
-import { copyToClipboard, fmtBytes, fmtDuration, fmtRelativeTime, sourceLabel } from '../lib/format.ts';
+import { copyToClipboard, fmtBytes, fmtDuration, fmtRelativeTime, fmtSourceDisplay, sourceLabel } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
 
 const STAGES: Array<{ key: string; label: string; statuses: JobStatus[] }> = [
@@ -423,7 +423,7 @@ export function JobsView({
               job.input_size_bytes && job.output_size_bytes && job.input_size_bytes > 0
                 ? Math.max(2, Math.min(100, (job.output_size_bytes / job.input_size_bytes) * 100))
                 : 0;
-            const allLinks = job.files.map((f) => f.url).filter(Boolean);
+            const allLinks = job.files.map((f) => f.url).filter((u) => Boolean(u && /^https?:\/\//i.test(u)));
 
             const isSelected = active && selectedIds.has(job.id);
 
@@ -475,6 +475,10 @@ export function JobsView({
                       ) : null}
                       {job.destination === 'github_release' ? (
                         <span className="badge amber">GitHub Release fallback</span>
+                      ) : job.destination === 'telegram' ? (
+                        <span className="badge cyan">Telegram DM</span>
+                      ) : job.destination === 'both' ? (
+                        <span className="badge cyan">Bunkr + Telegram</span>
                       ) : null}
                       <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
                         {fmtRelativeTime(job.created_at)}
@@ -482,7 +486,7 @@ export function JobsView({
                       </span>
                     </div>
                     <div className="job-title">{job.title}</div>
-                    <div className="job-url" title={job.source_url}>{job.source_url}</div>
+                    <div className="job-url" title={fmtSourceDisplay(job.source_url)}>{fmtSourceDisplay(job.source_url)}</div>
                   </div>
 
                   {/* Action Buttons */}
@@ -694,17 +698,23 @@ export function JobsView({
                           </span>
                         </div>
                         <div className="row" style={{ gap: 5, flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            onClick={() => void doCopy(f.id, f.url, 'Copied URL')}
-                          >
-                            {copiedKey === f.id ? <Check size={11} /> : <Copy size={11} />}
-                            Copy
-                          </button>
-                          <a href={f.url} target="_blank" rel="noreferrer" className="btn btn-xs btn-primary">
-                            Open <ExternalLink size={10} />
-                          </a>
+                          {/^https?:\/\//i.test(f.url) ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                onClick={() => void doCopy(f.id, f.url, 'Copied URL')}
+                              >
+                                {copiedKey === f.id ? <Check size={11} /> : <Copy size={11} />}
+                                Copy
+                              </button>
+                              <a href={f.url} target="_blank" rel="noreferrer" className="btn btn-xs btn-primary">
+                                Open <ExternalLink size={10} />
+                              </a>
+                            </>
+                          ) : (
+                            <span className="badge cyan">Sent in Telegram</span>
+                          )}
                         </div>
                       </div>
                     ))}

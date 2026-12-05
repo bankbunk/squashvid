@@ -71,7 +71,10 @@ export function hydrateJobRow(row: Record<string, unknown>, files: JobFileRecord
     input_info: safeJsonParse(row.input_info_json as string, null),
     output_info: safeJsonParse(row.output_info_json as string, null),
     probe_est: safeJsonParse(row.probe_est_json as string, null),
-    destination: (row.destination === 'github_release' ? 'github_release' : 'bunkr'),
+    destination:
+      row.destination === 'github_release' || row.destination === 'telegram' || row.destination === 'both'
+        ? row.destination
+        : 'bunkr',
     release_tag: (row.release_tag as string | null) ?? null,
     gh_run_id: row.gh_run_id !== null && row.gh_run_id !== undefined ? Number(row.gh_run_id) : null,
     gh_run_url: (row.gh_run_url as string | null) ?? null,
@@ -144,18 +147,38 @@ export async function sendCompletionNotifications(
     outputBytes?: number | null;
     firstUrl?: string | null;
     albumUrl?: string | null;
+    albumName?: string | null;
     error?: string | null;
     fileCount?: number;
+    durationWallSec?: number | null;
+    destination?: string | null;
+    telegramDelivered?: boolean;
   },
+  fallbackCreds?: { botToken?: string; chatId?: string },
 ): Promise<void> {
-  const fmtMb = (b?: number | null) => (b && b > 0 ? `${(b / 1_000_000).toFixed(1)} MB` : '?');
+  const fmtSize = (b?: number | null) => {
+    if (!b || b <= 0) return '?';
+    if (b >= 1_000_000_000) return `${(b / 1_000_000_000).toFixed(2)} GB`;
+    return `${(b / 1_000_000).toFixed(1)} MB`;
+  };
+  const fmtWall = (sec?: number | null) => {
+    if (!sec || sec <= 0) return '';
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    if (m >= 60) return ` · ${Math.floor(m / 60)}h ${m % 60}m`;
+    if (m > 0) return ` · ${m}m ${s}s`;
+    return ` · ${s}s`;
+  };
+  const escHtml = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
   const isOk = summary.status === 'completed';
   const pct =
     summary.inputBytes && summary.outputBytes && summary.inputBytes > 0
       ? ` (-${(((summary.inputBytes - summary.outputBytes) / summary.inputBytes) * 100).toFixed(1)}%)`
       : '';
   const line = isOk
-    ? `✅ **Compressed:** ${summary.title}\n${fmtMb(summary.inputBytes)} → ${fmtMb(summary.outputBytes)}${pct} · ${summary.fileCount || 1} file(s)\n${summary.albumUrl || summary.firstUrl || ''}`
+    ? `✅ **Compressed:** ${summary.title}\n${fmtSize(summary.inputBytes)} → ${fmtSize(summary.outputBytes)}${pct} · ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}\n${summary.albumUrl || summary.firstUrl || ''}`
     : `❌ **Failed:** ${summary.title}\n${summary.error || 'Unknown error'}`;
 
   const tasks: Promise<unknown>[] = [];
@@ -168,15 +191,52 @@ export async function sendCompletionNotifications(
       }).catch(() => {}),
     );
   }
-  if (settings.telegramBotToken && settings.telegramChatId) {
+
+  const botToken = (settings.telegramBotToken || fallbackCreds?.botToken || '').trim();
+  const chatId = (settings.telegramChatId || fallbackCreds?.chatId || '').trim();
+  // Skip redundant plain-text success ping when the runner already delivered the compressed video to Telegram
+  const skipTg = isOk && Boolean(summary.telegramDelivered);
+  if (botToken && chatId && !skipTg) {
+    const fileUrl = summary.firstUrl && /^https?:\/\//i.test(summary.firstUrl) ? summary.firstUrl : null;
+    const albumUrl = summary.albumUrl && /^https?:\/\//i.test(summary.albumUrl) ? summary.albumUrl : null;
+    const html = isOk
+      ? [
+          `✅ <b>Compressed:</b> ${escHtml(summary.title)}`,
+          `📦 <code>${fmtSize(summary.inputBytes)} → ${fmtSize(summary.outputBytes)}${pct}</code> · ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}`,
+          summary.albumName ? `📁 Album: <b>${escHtml(summary.albumName)}</b>` : '',
+          fileUrl ? `🔗 ${escHtml(fileUrl)}` : '',
+          albumUrl && albumUrl !== fileUrl ? `📂 ${escHtml(albumUrl)}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : [
+          `❌ <b>Failed:</b> ${escHtml(summary.title)}`,
+          `<code>${escHtml((summary.error || 'Unknown error').slice(0, 450))}</code>`,
+        ].join('\n');
+
+    const buttons: Array<Array<{ text: string; url?: string; callback_data?: string }>> = [];
+    if (isOk) {
+      const row: Array<{ text: string; url?: string }> = [];
+      if (fileUrl) row.push({ text: '🔗 Direct Link', url: fileUrl });
+      if (albumUrl) row.push({ text: '📂 Open Album', url: albumUrl });
+      if (row.length) buttons.push(row);
+    } else if (/^[A-Za-z0-9_-]{4,48}$/.test(summary.jobId)) {
+      buttons.push([
+        { text: '🔁 Retry Job', callback_data: `retry:${summary.jobId}` },
+        { text: '📊 Status', callback_data: 'p:stat' },
+      ]);
+    }
+
     tasks.push(
-      fetch(`https://api.telegram.org/bot${settings.telegramBotToken.trim()}/sendMessage`, {
+      fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          chat_id: settings.telegramChatId.trim(),
-          text: line.replace(/\*\*/g, ''),
+          chat_id: chatId,
+          text: html.slice(0, 4000),
+          parse_mode: 'HTML',
           disable_web_page_preview: true,
+          ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
         }),
       }).catch(() => {}),
     );

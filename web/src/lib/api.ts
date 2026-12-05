@@ -10,6 +10,8 @@ import type {
   PreflightItemResult,
   PresetDefinition,
   SourceType,
+  TelegramBotStatus,
+  TelegramInboxItem,
 } from '@shared/types.ts';
 
 export class ApiError extends Error {
@@ -279,4 +281,41 @@ export const api = {
       '/api/actions/purge',
       { method: 'POST', body: JSON.stringify({ maxAgeHours }) },
     ),
+
+  telegramStatus: () => req<{ ok: boolean; status: TelegramBotStatus }>('/api/telegram/status'),
+  telegramSetup: () =>
+    req<{ ok: boolean; webhookUrl: string; status: TelegramBotStatus }>('/api/telegram/setup', { method: 'POST' }),
+  telegramDisconnect: () =>
+    req<{ ok: boolean; status: TelegramBotStatus }>('/api/telegram/disconnect', { method: 'POST' }),
+  telegramTest: () => req<{ ok: boolean }>('/api/telegram/test', { method: 'POST' }),
+  telegramInbox: () => req<{ ok: boolean; items: TelegramInboxItem[] }>('/api/telegram/inbox'),
+  telegramRenameItem: (id: string, customName: string) =>
+    req<{ ok: boolean }>(`/api/telegram/inbox/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ customName }),
+    }),
+  telegramRemoveItem: (id: string) =>
+    req<{ ok: boolean }>(`/api/telegram/inbox/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  telegramClearInbox: () => req<{ ok: boolean; cleared: number }>('/api/telegram/inbox', { method: 'DELETE' }),
+  telegramStartInbox: (payload: {
+    itemIds?: string[];
+    presetId: string;
+    presetName: string;
+    config: EncoderConfig;
+    albumMode: 'none' | 'existing' | 'create_new' | 'auto_per_batch';
+    albumId?: string;
+    albumName?: string;
+    albumUrl?: string;
+    newAlbumName?: string;
+    newAlbumPublic?: boolean;
+    maxParallel: number;
+    cookies?: string;
+  }) =>
+    req<{
+      ok: boolean;
+      batchId: string | null;
+      jobIds: string[];
+      album: { id: string; name: string; url: string } | null;
+      createdAlbum?: BunkrAlbum | null;
+    }>('/api/telegram/inbox/start', { method: 'POST', body: JSON.stringify(payload) }),
 };
