@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Check,
   Cloud,
   FolderOpen,
   Loader2,
+  RefreshCw,
   Settings,
   Zap,
 } from 'lucide-react';
@@ -18,7 +20,7 @@ import type {
   JobRecord,
   PresetDefinition,
 } from '@shared/types.ts';
-import { api, ApiError, type BunkrHealth, type RepoInfo } from './lib/api.ts';
+import { api, ApiError, VERIFY_NEEDED_EVENT, VERIFY_OK_EVENT, type BunkrHealth, type RepoInfo } from './lib/api.ts';
 import { LoginView } from './components/LoginView.tsx';
 import { ComposerView } from './components/ComposerView.tsx';
 import { JobsView } from './components/JobsView.tsx';
@@ -66,11 +68,27 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [prefillUrl, setPrefillUrl] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [verifyNeeded, setVerifyNeeded] = useState(false);
 
   const bootstrappedRef = useRef(false);
+  const filterInitRef = useRef(false);
+  const jobsInFlightRef = useRef(false);
+  const pollTickRef = useRef(0);
+  const lastVisFetchRef = useRef(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const toastSeq = useRef(1);
+
+  useEffect(() => {
+    const onNeed = () => setVerifyNeeded(true);
+    const onOk = () => setVerifyNeeded(false);
+    window.addEventListener(VERIFY_NEEDED_EVENT, onNeed);
+    window.addEventListener(VERIFY_OK_EVENT, onOk);
+    return () => {
+      window.removeEventListener(VERIFY_NEEDED_EVENT, onNeed);
+      window.removeEventListener(VERIFY_OK_EVENT, onOk);
+    };
+  }, []);
 
   const notify = useCallback((msg: string, type: 'ok' | 'err' | 'info' = 'info') => {
     const id = toastSeq.current++;
@@ -82,6 +100,8 @@ export function App() {
 
   const loadJobs = useCallback(
     async (opts?: { silent?: boolean; reconcile?: boolean }) => {
+      if (opts?.silent && jobsInFlightRef.current) return;
+      jobsInFlightRef.current = true;
       if (!opts?.silent) setJobsLoading(true);
       try {
         const res = await api.listJobs({
@@ -112,10 +132,13 @@ export function App() {
             .map((j) => j.id),
         );
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && err.isChallenge) {
+          setVerifyNeeded(true);
+        } else if (err instanceof ApiError && err.status === 401) {
           setAuthState('anon');
         }
       } finally {
+        jobsInFlightRef.current = false;
         if (!opts?.silent) setJobsLoading(false);
       }
     },
@@ -160,25 +183,47 @@ export function App() {
     })();
   }, [loadBootstrap]);
 
-  // Re-fetch jobs when filter or search changes
+  // Re-fetch jobs when filter or search changes (skip duplicate fetch on initial bootstrap)
   useEffect(() => {
-    if (authState !== 'authed') return;
+    if (authState !== 'authed') {
+      filterInitRef.current = false;
+      return;
+    }
+    if (!filterInitRef.current) {
+      filterInitRef.current = true;
+      return;
+    }
     const t = setTimeout(() => {
       void loadJobs({ silent: false, reconcile: false });
-    }, 150);
+    }, 350);
     return () => clearTimeout(t);
   }, [authState, statusFilter, searchQuery, loadJobs]);
 
-  // Live 4-second polling while any job is active (stops automatically when idle!)
+  // Gentle 15-second polling while jobs are active (matches 12s runner heartbeat,
+  // pauses when tab is hidden or verification is needed, and reconciles GitHub only ~1/min)
   useEffect(() => {
-    if (authState !== 'authed' || stats.activeJobs === 0) return;
+    if (authState !== 'authed' || stats.activeJobs === 0 || verifyNeeded) return;
     const t = setInterval(() => {
+      if (document.hidden) return;
+      pollTickRef.current += 1;
+      const shouldReconcile = pollTickRef.current % 4 === 0;
+      void loadJobs({ silent: true, reconcile: shouldReconcile });
+    }, 15_000);
+    const onVisibility = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastVisFetchRef.current < 8_000) return;
+      lastVisFetchRef.current = now;
       void loadJobs({ silent: true, reconcile: true });
-    }, 4000);
-    return () => clearInterval(t);
-  }, [authState, stats.activeJobs, loadJobs]);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [authState, stats.activeJobs, verifyNeeded, loadJobs]);
 
-  // Auto-save GUI composer state to Cloudflare D1 (debounced 450ms)
+  // Auto-save GUI composer state to Cloudflare D1 (debounced 900ms to prevent slider bursts)
   const handleComposerStateChange = useCallback((next: ComposerSavedState) => {
     setComposerState(next);
     if (!bootstrappedRef.current) return;
@@ -191,7 +236,7 @@ export function App() {
       } catch {
         setSyncStatus('error');
       }
-    }, 450);
+    }, 900);
   }, []);
 
   const refreshAlbums = useCallback(async () => {
@@ -370,6 +415,32 @@ export function App() {
       </header>
 
       <main className="main-wrap">
+        {verifyNeeded ? (
+          <div className="alert warn" style={{ marginBottom: 14, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+              <span>
+                <strong>Browser verification expired</strong> — live polling is paused. Reload once to complete Vercel&apos;s quick check and resume updates.
+              </span>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                onClick={() => window.location.reload()}
+              >
+                <RefreshCw size={11} /> Reload Page
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => setVerifyNeeded(false)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        ) : null}
         {page === 'compress' ? (
           <ComposerView
             state={composerState}

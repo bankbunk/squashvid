@@ -14,11 +14,16 @@ import type {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  isChallenge: boolean;
+  constructor(message: string, status: number, isChallenge = false) {
     super(message);
     this.status = status;
+    this.isChallenge = isChallenge;
   }
 }
+
+export const VERIFY_NEEDED_EVENT = 'squash:verify-needed';
+export const VERIFY_OK_EVENT = 'squash:verify-ok';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -30,9 +35,32 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  const mitigated = (res.headers.get('x-vercel-mitigated') || '').toLowerCase();
+  const rawText = await res.text();
+  let data = {} as { error?: string; code?: string } & T;
+  if (rawText && !ctype.includes('text/html')) {
+    try {
+      data = JSON.parse(rawText) as { error?: string; code?: string } & T;
+    } catch {
+      // Non-JSON payload handled below
+    }
+  }
+  const looksLikeChallenge =
+    mitigated === 'challenge' ||
+    ((res.status === 403 || res.status === 429 || res.status === 503) &&
+      (ctype.includes('text/html') || data.code === 'challenge' || rawText.includes('Vercel Security Checkpoint')));
+  if (looksLikeChallenge) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(VERIFY_NEEDED_EVENT, { detail: { status: res.status } }));
+    }
+    throw new ApiError('Browser verification required — reload the page to continue.', res.status, true);
+  }
   if (!res.ok) {
     throw new ApiError(data.error || `Request failed (${res.status})`, res.status);
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(VERIFY_OK_EVENT));
   }
   return data;
 }

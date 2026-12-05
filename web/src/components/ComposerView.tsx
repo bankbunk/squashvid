@@ -137,7 +137,7 @@ export function ComposerView({
     if (key === lastCheckedKey) return;
     const timer = setTimeout(() => {
       void runPreflight(parsedUrls, true);
-    }, 750);
+    }, 1100);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [parsedUrls, state.config.sourceOverride]);
@@ -149,6 +149,7 @@ export function ComposerView({
     );
     if (!pending.length) return;
     const timer = setInterval(async () => {
+      if (document.hidden) return;
       for (const [url, insp] of pending) {
         try {
           const res = await api.getInspection(insp.id);
@@ -166,7 +167,7 @@ export function ComposerView({
           // keep polling
         }
       }
-    }, 4000);
+    }, 8000);
     return () => clearInterval(timer);
   }, [remoteInspections, notify]);
 
