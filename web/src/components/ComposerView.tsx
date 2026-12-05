@@ -784,6 +784,7 @@ export function ComposerView({
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="row-wrap" style={{ gap: 5 }}>
                         <span className="badge">{sourceLabel(it.source_type)}</span>
+                        {it.sender_label ? <span className="badge cyan">{it.sender_label}</span> : null}
                         {it.size_bytes ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)' }}>{fmtBytes(it.size_bytes)}</span> : null}
                         {it.duration_sec ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtDuration(it.duration_sec)}</span> : null}
                         {it.is_duplicate ? <span className="badge amber">duplicate</span> : null}

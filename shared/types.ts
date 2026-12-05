@@ -51,7 +51,18 @@ export interface TelegramInboxItem {
   duplicate_url?: string | null;
   status: 'queued' | 'dispatched' | 'removed';
   job_id?: string | null;
+  sender_label?: string | null;
   created_at: string;
+}
+
+export interface TelegramAllowedUser {
+  id: string;
+  label?: string;
+  username?: string;
+  firstName?: string;
+  addedVia: 'password' | 'admin';
+  addedAt: string;
+  lastSeenAt?: string;
 }
 
 export interface TelegramBotStatus {
@@ -65,6 +76,9 @@ export interface TelegramBotStatus {
   botUsername: string | null;
   botName: string | null;
   ownerIdLocked: boolean;
+  ownerId: string | null;
+  allowPasswordLogin: boolean;
+  allowedUsers: TelegramAllowedUser[];
   inboxCount: number;
 }
 

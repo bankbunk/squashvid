@@ -959,7 +959,7 @@ ${summary.error || "Unknown error"}`;
     );
   }
   const botToken = (settings.telegramBotToken || fallbackCreds?.botToken || "").trim();
-  const chatId = (settings.telegramChatId || fallbackCreds?.chatId || "").trim();
+  const chatId = (summary.targetChatId || settings.telegramChatId || fallbackCreds?.chatId || "").trim();
   const skipTg = isOk && Boolean(summary.telegramDelivered);
   if (botToken && chatId && !skipTg) {
     const fileUrl = summary.firstUrl && /^https?:\/\//i.test(summary.firstUrl) ? summary.firstUrl : null;
@@ -1729,9 +1729,13 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
 // functions/_lib/telegram.ts
 var TG_API_BASE = "https://api.telegram.org";
 var BOT_STATE_KEY = "telegram_bot_state";
+var ALLOWED_USERS_KEY = "telegram_allowed_users";
+var AUTH_CONFIG_KEY = "telegram_auth_config";
+var AUTH_ATTEMPTS_KEY = "telegram_auth_attempts";
 var ALBUM_CACHE_TTL_MS = 5 * 6e4;
 var MAX_INBOX_ITEMS = 50;
 var MAX_TG_FILE_BYTES = 43e8;
+var MAX_ALLOWED_USERS = 100;
 var AUDIO_EXTS = /* @__PURE__ */ new Set([".mp3", ".m4a", ".aac", ".flac", ".wav", ".opus", ".ogg", ".wma"]);
 var BOT_COMMANDS = [
   { command: "start", description: "Open Inbox & control panel" },
@@ -1748,7 +1752,8 @@ var BOT_COMMANDS = [
   { command: "clear", description: "Clear queued inbox" },
   { command: "autostart", description: "Toggle instant auto-start for single sends" },
   { command: "sync", description: "Sync preset & album from Squash web app" },
-  { command: "cleanruns", description: "Delete finished GitHub Actions runs now" },
+  { command: "cleanruns", description: "Delete finished GitHub Actions runs (owner)" },
+  { command: "users", description: "Manage allowed Telegram accounts (owner)" },
   { command: "help", description: "Show usage guide & shortcuts" }
 ];
 var tableEnsured = false;
@@ -1892,38 +1897,183 @@ function hydrateInboxRow(r) {
     created_at: String(r.created_at)
   };
 }
-async function listTelegramInbox(env) {
-  await ensureTelegramInboxTable(env);
-  const { results } = await env.DB.prepare(
-    "SELECT * FROM telegram_inbox WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?"
-  ).bind(MAX_INBOX_ITEMS).all();
-  return (results || []).map(hydrateInboxRow);
+function normalizeTelegramUserId(raw) {
+  const clean = String(raw || "").trim();
+  if (!/^\d{5,16}$/.test(clean)) return null;
+  return clean;
 }
-async function renameTelegramInboxItem(env, id, customName) {
+async function listTelegramAllowedUsers(env) {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(ALLOWED_USERS_KEY).first();
+  if (!row) return [];
+  const raw = safeJsonParse(row.value_json, []);
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const u = item;
+    const id = normalizeTelegramUserId(String(u.id || ""));
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      label: typeof u.label === "string" && u.label.trim() ? u.label.trim().slice(0, 60) : void 0,
+      username: typeof u.username === "string" && u.username.trim() ? u.username.trim().slice(0, 60) : void 0,
+      firstName: typeof u.firstName === "string" && u.firstName.trim() ? u.firstName.trim().slice(0, 80) : void 0,
+      addedVia: u.addedVia === "password" ? "password" : "admin",
+      addedAt: typeof u.addedAt === "string" && u.addedAt ? u.addedAt : nowIso(),
+      lastSeenAt: typeof u.lastSeenAt === "string" && u.lastSeenAt ? u.lastSeenAt : void 0
+    });
+  }
+  return out;
+}
+async function addTelegramAllowedUser(env, rawId, opts) {
+  const id = normalizeTelegramUserId(rawId);
+  const current = await listTelegramAllowedUsers(env);
+  if (!id) {
+    return { ok: false, error: "Enter a valid numeric Telegram User ID (5\u201316 digits).", users: current };
+  }
+  const { ownerId } = await resolveTelegramCreds(env);
+  if (ownerId && id === ownerId) {
+    return { ok: false, error: "That ID is already the permanent bot owner.", users: current };
+  }
+  const label = opts?.label?.trim() ? opts.label.trim().slice(0, 60) : void 0;
+  const username = opts?.username?.replace(/^@+/, "").trim().slice(0, 60) || void 0;
+  const firstName = opts?.firstName?.trim().slice(0, 80) || void 0;
+  const now = nowIso();
+  const existingIdx = current.findIndex((u) => u.id === id);
+  let saved;
+  if (existingIdx >= 0) {
+    const prev = current[existingIdx];
+    saved = {
+      ...prev,
+      ...label !== void 0 ? { label } : {},
+      ...username ? { username } : {},
+      ...firstName ? { firstName } : {},
+      lastSeenAt: opts?.addedVia === "password" ? now : prev.lastSeenAt
+    };
+    current[existingIdx] = saved;
+  } else {
+    if (current.length >= MAX_ALLOWED_USERS) {
+      return { ok: false, error: `Maximum of ${MAX_ALLOWED_USERS} allowed users reached.`, users: current };
+    }
+    saved = {
+      id,
+      label,
+      username,
+      firstName,
+      addedVia: opts?.addedVia === "password" ? "password" : "admin",
+      addedAt: now,
+      lastSeenAt: opts?.addedVia === "password" ? now : void 0
+    };
+    current.push(saved);
+  }
+  await saveSettingKey(env, ALLOWED_USERS_KEY, current);
+  return { ok: true, user: saved, users: current };
+}
+async function removeTelegramAllowedUser(env, rawId) {
+  const id = normalizeTelegramUserId(rawId);
+  const current = await listTelegramAllowedUsers(env);
+  if (!id) return { ok: false, removed: false, error: "Invalid user ID.", users: current };
+  const { ownerId } = await resolveTelegramCreds(env);
+  if (ownerId && id === ownerId) {
+    return { ok: false, removed: false, error: "Cannot remove the primary owner account.", users: current };
+  }
+  const next = current.filter((u) => u.id !== id);
+  const removed = next.length !== current.length;
+  if (removed) {
+    await saveSettingKey(env, ALLOWED_USERS_KEY, next);
+  }
+  return { ok: true, removed, users: next };
+}
+async function getTelegramAuthConfig(env) {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(AUTH_CONFIG_KEY).first();
+  if (!row) return { allowPasswordLogin: true };
+  const parsed = safeJsonParse(row.value_json, {});
+  return { allowPasswordLogin: parsed.allowPasswordLogin !== false };
+}
+async function setTelegramAuthConfig(env, allowPasswordLogin) {
+  const next = { allowPasswordLogin: Boolean(allowPasswordLogin) };
+  await saveSettingKey(env, AUTH_CONFIG_KEY, next);
+  return next;
+}
+async function touchAllowedUserProfile(env, user, allowed) {
+  const uid = String(user.id);
+  const idx = allowed.findIndex((u) => u.id === uid);
+  if (idx < 0) return;
+  const cur = allowed[idx];
+  const nextUname = user.username?.trim().slice(0, 60) || cur.username;
+  const nextFirst = user.first_name?.trim().slice(0, 80) || cur.firstName;
+  const lastMs = cur.lastSeenAt ? Date.parse(cur.lastSeenAt) : 0;
+  const changed = nextUname !== cur.username || nextFirst !== cur.firstName;
+  if (!changed && Number.isFinite(lastMs) && Date.now() - lastMs < 36e5) return;
+  allowed[idx] = { ...cur, username: nextUname, firstName: nextFirst, lastSeenAt: nowIso() };
+  await saveSettingKey(env, ALLOWED_USERS_KEY, allowed).catch(() => {
+  });
+}
+function formatAllowedUserDisplay(u) {
+  const name = u.label || u.firstName || (u.username ? `@${u.username}` : `ID ${u.id}`);
+  const extra = u.username && !name.includes(`@${u.username}`) ? ` (@${u.username})` : "";
+  return `${name}${extra}`;
+}
+async function listTelegramInbox(env, chatId) {
+  await ensureTelegramInboxTable(env);
+  const stmt = chatId ? env.DB.prepare(
+    "SELECT * FROM telegram_inbox WHERE status = 'queued' AND chat_id = ? ORDER BY created_at ASC LIMIT ?"
+  ).bind(String(chatId), MAX_INBOX_ITEMS) : env.DB.prepare(
+    "SELECT * FROM telegram_inbox WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?"
+  ).bind(MAX_INBOX_ITEMS);
+  const { results } = await stmt.all();
+  const rows = (results || []).map(hydrateInboxRow);
+  if (!chatId && rows.length > 0) {
+    const [{ ownerId }, allowed] = await Promise.all([resolveTelegramCreds(env), listTelegramAllowedUsers(env)]);
+    const labelMap = /* @__PURE__ */ new Map();
+    for (const u of allowed) labelMap.set(u.id, formatAllowedUserDisplay(u));
+    for (const r of rows) {
+      if (ownerId && r.chat_id === ownerId) {
+        r.sender_label = null;
+      } else {
+        r.sender_label = labelMap.get(r.chat_id) || `ID ${r.chat_id}`;
+      }
+    }
+  }
+  return rows;
+}
+async function renameTelegramInboxItem(env, id, customName, chatId) {
   await ensureTelegramInboxTable(env);
   const clean = customName.trim().slice(0, 160) || null;
-  const res = await env.DB.prepare(
+  const res = chatId ? await env.DB.prepare(
+    "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND chat_id = ? AND status = 'queued'"
+  ).bind(clean, id, String(chatId)).run() : await env.DB.prepare(
     "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND status = 'queued'"
   ).bind(clean, id).run();
   return Boolean(res.meta?.changes);
 }
-async function removeTelegramInboxItem(env, id) {
+async function removeTelegramInboxItem(env, id, chatId) {
   await ensureTelegramInboxTable(env);
-  const res = await env.DB.prepare(
+  const res = chatId ? await env.DB.prepare(
+    "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND chat_id = ? AND status = 'queued'"
+  ).bind(id, String(chatId)).run() : await env.DB.prepare(
     "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND status = 'queued'"
   ).bind(id).run();
   return Boolean(res.meta?.changes);
 }
-async function clearTelegramInbox(env) {
+async function clearTelegramInbox(env, chatId) {
   await ensureTelegramInboxTable(env);
-  const res = await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued'").run();
+  const res = chatId ? await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued' AND chat_id = ?").bind(String(chatId)).run() : await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued'").run();
   return Number(res.meta?.changes || 0);
 }
-async function getBotState(env) {
-  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(BOT_STATE_KEY).first();
+function botStateStorageKey(chatId, isOwner = true) {
+  if (isOwner || !chatId) return BOT_STATE_KEY;
+  return `${BOT_STATE_KEY}:${chatId}`;
+}
+async function getBotState(env, chatId, isOwner = true) {
+  const storageKey = botStateStorageKey(chatId, isOwner);
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(storageKey).first();
   if (row) {
     const p = safeJsonParse(row.value_json, {});
     return {
+      stateKey: storageKey,
       presetId: p.presetId || "asmr-av1-essential",
       crfOverride: typeof p.crfOverride === "number" && Number.isFinite(p.crfOverride) ? p.crfOverride : null,
       speedOverride: typeof p.speedOverride === "string" && p.speedOverride ? p.speedOverride : null,
@@ -1946,6 +2096,34 @@ async function getBotState(env) {
       albumCache: Array.isArray(p.albumCache) ? p.albumCache : [],
       albumCacheAt: Number(p.albumCacheAt || 0)
     };
+  }
+  if (!isOwner) {
+    const initUser = {
+      stateKey: storageKey,
+      presetId: "asmr-av1-essential",
+      crfOverride: null,
+      speedOverride: null,
+      audioMode: null,
+      maxResOverride: null,
+      filmGrainOverride: null,
+      albumMode: "none",
+      albumId: "",
+      albumName: "",
+      albumUrl: "",
+      newAlbumName: "",
+      newAlbumPublic: false,
+      delivery: "bunkr",
+      maxParallel: 4,
+      autoStart: false,
+      awaitingInput: null,
+      panelMessageId: null,
+      lastPanelAt: 0,
+      lastMessageId: null,
+      albumCache: [],
+      albumCacheAt: 0
+    };
+    await saveSettingKey(env, storageKey, initUser);
+    return initUser;
   }
   const comp = await getComposerState(env);
   let albumName = "";
@@ -1971,6 +2149,7 @@ async function getBotState(env) {
     }
   }
   const init = {
+    stateKey: storageKey,
     presetId: comp.presetId || "asmr-av1-essential",
     crfOverride: null,
     speedOverride: null,
@@ -1993,11 +2172,11 @@ async function getBotState(env) {
     albumCache,
     albumCacheAt
   };
-  await saveSettingKey(env, BOT_STATE_KEY, init);
+  await saveSettingKey(env, storageKey, init);
   return init;
 }
 async function saveBotState(env, state) {
-  await saveSettingKey(env, BOT_STATE_KEY, state);
+  await saveSettingKey(env, state.stateKey || BOT_STATE_KEY, state);
 }
 async function getAlbumsCached(env, state, force = false) {
   if (!force && state.albumCache.length > 0 && Date.now() - state.albumCacheAt < ALBUM_CACHE_TTL_MS) {
@@ -2092,7 +2271,7 @@ function deliveryBadge(d) {
 }
 async function dispatchTelegramInbox(env, opts) {
   await ensureTelegramInboxTable(env);
-  const allQueued = await listTelegramInbox(env);
+  const allQueued = await listTelegramInbox(env, opts.chatId);
   const wanted = opts.itemIds?.length ? new Set(opts.itemIds) : null;
   const items = wanted ? allQueued.filter((it) => wanted.has(it.id)) : allQueued;
   if (!items.length) {
@@ -2151,11 +2330,11 @@ async function dispatchTelegramInbox(env, opts) {
       sizeBytes: item.size_bytes ?? null,
       durationSec: item.duration_sec ?? null,
       replyToMessageId: item.message_id
-    } : delivery !== "bunkr" ? {
+    } : {
       chatId: item.chat_id,
       messageId: item.message_id,
       replyToMessageId: opts.replyToMessageId || item.message_id
-    } : void 0;
+    };
     const itemConfig = {
       ...BASE_ENCODER_CONFIG,
       ...opts.config,
@@ -2230,7 +2409,7 @@ async function dispatchTelegramInbox(env, opts) {
     throw new Error(msg);
   }
   if (createdAlbum && opts.rememberCreatedAlbumInBot && opts.albumMode === "create_new") {
-    const st = await getBotState(env);
+    const st = await getBotState(env, opts.chatId, opts.isOwner !== false);
     st.albumMode = "existing";
     st.albumId = String(createdAlbum.id);
     st.albumName = createdAlbum.name;
@@ -2760,6 +2939,152 @@ async function checkDuplicate(env, hashInput) {
   }
   return { isDup: false, url: null };
 }
+async function buildUsersView(env, realOwnerId) {
+  const [users, authCfg] = await Promise.all([listTelegramAllowedUsers(env), getTelegramAuthConfig(env)]);
+  const lines = [
+    "\u{1F465} <b>Allowed Telegram Accounts</b>",
+    `Password unlock in bot DM: <b>${authCfg.allowPasswordLogin ? "\u{1F513} ON" : "\u{1F512} OFF"}</b>`,
+    "",
+    `\u2022 <b>Owner:</b> <code>${escHtml(realOwnerId)}</code> <i>(permanent)</i>`
+  ];
+  const kb = [];
+  if (!users.length) {
+    lines.push("<i>No extra accounts added yet. Send the Squash password from another account, or add a User ID in Settings.</i>");
+  } else {
+    for (const u of users) {
+      const via = u.addedVia === "password" ? "password" : "admin";
+      lines.push(`\u2022 <b>${escHtml(formatAllowedUserDisplay(u))}</b> \xB7 <code>${escHtml(u.id)}</code> <i>(${via})</i>`);
+      if (kb.length < 12) {
+        kb.push([{ text: `\u{1F6AB} Revoke ${trunc(formatAllowedUserDisplay(u), 24)}`, callback_data: `u:rev:${u.id}` }]);
+      }
+    }
+  }
+  kb.push([
+    {
+      text: authCfg.allowPasswordLogin ? "\u{1F512} Disable Password Login" : "\u{1F513} Enable Password Login",
+      callback_data: "u:pw"
+    }
+  ]);
+  kb.push([{ text: "\u2B05 Back to Inbox", callback_data: "p:main" }]);
+  return { text: lines.join("\n"), keyboard: kb };
+}
+async function getAuthAttempts(env) {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(AUTH_ATTEMPTS_KEY).first();
+  if (!row) return {};
+  return safeJsonParse(row.value_json, {});
+}
+async function saveAuthAttempts(env, map) {
+  const now = Date.now();
+  const pruned = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (v && (v.lockedUntil > now || v.count > 0)) {
+      pruned[k] = v;
+    }
+  }
+  const keys = Object.keys(pruned);
+  if (keys.length > 200) {
+    for (const k of keys.slice(0, keys.length - 200)) delete pruned[k];
+  }
+  await saveSettingKey(env, AUTH_ATTEMPTS_KEY, pruned);
+}
+async function handleUnauthorizedDm(env, botToken, realOwnerId, msg, hooks) {
+  if (!msg.from || msg.from.is_bot) return;
+  const uid = String(msg.from.id);
+  const text = (msg.text || "").trim();
+  const authCfg = await getTelegramAuthConfig(env);
+  if (!authCfg.allowPasswordLogin) {
+    if (text.startsWith("/start")) {
+      await tgApi(botToken, "sendMessage", {
+        chat_id: uid,
+        text: `\u{1F512} <b>Private Squash Bot</b>
+Password unlock is disabled. Share your Telegram User ID with the owner to request access:
+<code>${escHtml(uid)}</code>`,
+        parse_mode: "HTML"
+      });
+    }
+    return;
+  }
+  const attempts = await getAuthAttempts(env);
+  const rec = attempts[uid] || { count: 0, lockedUntil: 0 };
+  const now = Date.now();
+  if (rec.lockedUntil > now) {
+    return;
+  }
+  if (!text || text.startsWith("/")) {
+    await tgApi(botToken, "sendMessage", {
+      chat_id: uid,
+      text: [
+        "\u{1F512} <b>Private Squash Bot</b>",
+        "",
+        "Send the <b>Squash password</b> to unlock permanent access for this account.",
+        "",
+        `<i>Or send this User ID to the owner so they can add you in Settings:</i>
+<code>${escHtml(uid)}</code>`
+      ].join("\n"),
+      parse_mode: "HTML"
+    });
+    return;
+  }
+  await tgApi(botToken, "deleteMessage", { chat_id: uid, message_id: msg.message_id }).catch(() => {
+  });
+  const ok = env.APP_PASSWORD_HASH ? await verifyPassword(text, env.APP_PASSWORD_HASH) : false;
+  if (!ok) {
+    await new Promise((r) => setTimeout(r, 450));
+    const nextCount = rec.count + 1;
+    let lockedUntil = 0;
+    let reply = "";
+    if (nextCount >= 10) {
+      lockedUntil = now + 24 * 60 * 6e4;
+      reply = "\u{1F6AB} Too many wrong passwords. Locked for 24 hours.";
+    } else if (nextCount >= 5) {
+      lockedUntil = now + 30 * 6e4;
+      reply = "\u{1F6AB} Too many wrong passwords. Locked for 30 minutes.";
+    } else {
+      const left = 5 - nextCount;
+      reply = `\u274C Incorrect password. <b>${left}</b> attempt${left === 1 ? "" : "s"} left before cooldown.`;
+    }
+    attempts[uid] = { count: nextCount, lockedUntil };
+    await saveAuthAttempts(env, attempts);
+    await tgApi(botToken, "sendMessage", { chat_id: uid, text: reply, parse_mode: "HTML" });
+    return;
+  }
+  if (attempts[uid]) {
+    delete attempts[uid];
+    await saveAuthAttempts(env, attempts);
+  }
+  await addTelegramAllowedUser(env, uid, {
+    username: msg.from.username,
+    firstName: msg.from.first_name,
+    addedVia: "password"
+  });
+  const whoParts = [
+    msg.from.first_name ? escHtml(msg.from.first_name) : "Telegram user",
+    msg.from.username ? `(@${escHtml(msg.from.username)})` : ""
+  ].filter(Boolean);
+  await tgApi(botToken, "sendMessage", {
+    chat_id: realOwnerId,
+    text: `\u{1F513} <b>New Telegram account unlocked Squash</b>
+\u2022 ${whoParts.join(" ")}
+\u2022 ID: <code>${escHtml(uid)}</code>
+\u2022 Method: password`,
+    parse_mode: "HTML",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "\u{1F6AB} Revoke Access", callback_data: `u:rev:${uid}` },
+          { text: "\u{1F465} View Users", callback_data: "u:list" }
+        ]
+      ]
+    }
+  }).catch(() => {
+  });
+  const state = await getBotState(env, uid, false);
+  const customPresets = await hooks.listCustomPresets(env);
+  const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+  const items = await listTelegramInbox(env, uid);
+  const view = buildMainPanel(items, state, allPresets, "\u2705 Unlocked! You now have permanent access to Squash Bot.");
+  await showOrEditPanel(env, botToken, uid, state, view, { forceNew: true });
+}
 async function handleTelegramWebhook(env, request, hooks) {
   const { botToken, ownerId, webhookSecret } = await resolveTelegramCreds(env);
   if (!botToken || !ownerId || !webhookSecret) {
@@ -2782,24 +3107,64 @@ async function handleTelegramWebhook(env, request, hooks) {
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
   }
   await ensureTelegramInboxTable(env);
+  let activeChatId = ownerId;
   try {
     if (update.callback_query) {
       const cq = update.callback_query;
-      if (String(cq.from?.id || "") !== ownerId || cq.message?.chat?.type !== "private") {
+      if (cq.message?.chat?.type !== "private" || !cq.from || cq.from.is_bot) {
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
-      await handleCallback(env, botToken, ownerId, cq, hooks);
+      const senderId = String(cq.from.id);
+      if (String(cq.message.chat.id) !== senderId) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const isOwner = senderId === ownerId;
+      let isAllowed = isOwner;
+      if (!isOwner) {
+        const allowed = await listTelegramAllowedUsers(env);
+        isAllowed = allowed.some((u) => u.id === senderId);
+        if (isAllowed) await touchAllowedUserProfile(env, cq.from, allowed);
+      }
+      if (!isAllowed) {
+        const authCfg = await getTelegramAuthConfig(env);
+        if (authCfg.allowPasswordLogin) {
+          await tgApi(botToken, "answerCallbackQuery", {
+            callback_query_id: cq.id,
+            text: "\u{1F512} Send /start and enter the Squash password first.",
+            show_alert: true
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      activeChatId = senderId;
+      await handleCallback(env, botToken, senderId, cq, hooks, isOwner, ownerId);
     } else if (update.message) {
       const msg = update.message;
-      if (String(msg.from?.id || "") !== ownerId || msg.chat?.type !== "private" || String(msg.chat?.id || "") !== ownerId) {
+      if (msg.chat?.type !== "private" || !msg.from || msg.from.is_bot) {
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
-      await handleMessage(env, botToken, ownerId, msg, hooks);
+      const senderId = String(msg.from.id);
+      if (String(msg.chat.id) !== senderId) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const isOwner = senderId === ownerId;
+      let isAllowed = isOwner;
+      if (!isOwner) {
+        const allowed = await listTelegramAllowedUsers(env);
+        isAllowed = allowed.some((u) => u.id === senderId);
+        if (isAllowed) await touchAllowedUserProfile(env, msg.from, allowed);
+      }
+      if (!isAllowed) {
+        await handleUnauthorizedDm(env, botToken, ownerId, msg, hooks);
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      activeChatId = senderId;
+      await handleMessage(env, botToken, senderId, msg, hooks, isOwner, ownerId);
     }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : "Unexpected error";
     await tgApi(botToken, "sendMessage", {
-      chat_id: ownerId,
+      chat_id: activeChatId,
       text: `\u26A0\uFE0F <b>Squash Bot Error:</b> <code>${escHtml(errMsg.slice(0, 350))}</code>`,
       parse_mode: "HTML"
     }).catch(() => {
@@ -2807,8 +3172,8 @@ async function handleTelegramWebhook(env, request, hooks) {
   }
   return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
 }
-async function handleMessage(env, botToken, ownerId, msg, hooks) {
-  const state = await getBotState(env);
+async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true, realOwnerId = ownerId) {
+  const state = await getBotState(env, ownerId, isOwner);
   state.lastMessageId = msg.message_id;
   const customPresets = await hooks.listCustomPresets(env);
   const allPresets = [...BUILTIN_PRESETS, ...customPresets];
@@ -2833,7 +3198,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
       });
       return;
     }
-    const currentInbox = await listTelegramInbox(env);
+    const currentInbox = await listTelegramInbox(env, ownerId);
     if (currentInbox.length >= MAX_INBOX_ITEMS) {
       await tgApi(botToken, "sendMessage", {
         chat_id: ownerId,
@@ -2885,7 +3250,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
         inspId,
         ts
       ).run();
-      const updated2 = await listTelegramInbox(env);
+      const updated2 = await listTelegramInbox(env, ownerId);
       const view2 = buildMainPanel(updated2, state, allPresets, `\u{1F9F2} Added torrent (${parsed.files.length} files, ${fmtSize(parsed.totalSizeBytes)})`);
       await showOrEditPanel(env, botToken, ownerId, state, view2, { forceNew: updated2.length === 1 });
       return;
@@ -2943,7 +3308,9 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
         newAlbumPublic: state.newAlbumPublic,
         maxParallel: state.maxParallel,
         rememberCreatedAlbumInBot: true,
-        replyToMessageId: msg.message_id
+        replyToMessageId: msg.message_id,
+        chatId: ownerId,
+        isOwner
       });
       await tgApi(botToken, "sendMessage", {
         chat_id: ownerId,
@@ -2956,7 +3323,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
       });
       return;
     }
-    const updated = await listTelegramInbox(env);
+    const updated = await listTelegramInbox(env, ownerId);
     const note = dup.isDup ? `\u26A0\uFE0F Note: "${trunc(mediaInfo.fileName, 26)}" was compressed before.` : autoCustomName ? `\u270F\uFE0F Added & renamed \u2192 ${trunc(autoCustomName, 30)}` : `\u2795 Queued ${trunc(mediaInfo.fileName, 34)}`;
     const isStalePanel = !state.panelMessageId || Date.now() - state.lastPanelAt > 12e4 && !msg.media_group_id;
     const view = buildMainPanel(updated, state, allPresets, note);
@@ -2970,7 +3337,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
     const arg = restParts.join(" ").trim();
     state.awaitingInput = null;
     if (cmd === "/start" || cmd === "/menu" || cmd === "/panel" || cmd === "/inbox") {
-      const items = await listTelegramInbox(env);
+      const items = await listTelegramInbox(env, ownerId);
       const view = buildMainPanel(items, state, allPresets);
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
@@ -3023,7 +3390,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
           state.newAlbumName = arg.slice(0, 80);
         }
         await saveBotState(env, state);
-        const items = await listTelegramInbox(env);
+        const items = await listTelegramInbox(env, ownerId);
         const view = buildMainPanel(items, state, allPresets, arg.toLowerCase() === "none" ? "\u{1F6AB} Cleared album" : `\u{1F195} New album: ${state.newAlbumName}`);
         await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
         return;
@@ -3081,7 +3448,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
       return;
     }
     if (cmd === "/clear") {
-      const n = await clearTelegramInbox(env);
+      const n = await clearTelegramInbox(env, ownerId);
       const view = buildMainPanel([], state, allPresets, n > 0 ? `\u{1F5D1} Cleared ${n} item(s)` : "Inbox was already empty");
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
@@ -3089,19 +3456,23 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
     if (cmd === "/autostart") {
       state.autoStart = !state.autoStart;
       await saveBotState(env, state);
-      const items = await listTelegramInbox(env);
+      const items = await listTelegramInbox(env, ownerId);
       const view = buildMainPanel(items, state, allPresets, `\u{1F680} Auto-start is now ${state.autoStart ? "ON" : "OFF"}`);
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
     }
     if (cmd === "/sync") {
       await syncStateFromWebComposer(env, state);
-      const items = await listTelegramInbox(env);
+      const items = await listTelegramInbox(env, ownerId);
       const view = buildMainPanel(items, state, allPresets, "\u{1F504} Synced preset, album & runners from Squash web app");
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
     }
     if (cmd === "/cleanruns") {
+      if (!isOwner) {
+        await tgApi(botToken, "sendMessage", { chat_id: ownerId, text: "\u{1F512} Owner-only command." });
+        return;
+      }
       const res = await hooks.purgeCompletedRuns(env);
       await tgApi(botToken, "sendMessage", {
         chat_id: ownerId,
@@ -3110,9 +3481,17 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
       });
       return;
     }
+    if (cmd === "/users") {
+      if (!isOwner) {
+        await tgApi(botToken, "sendMessage", { chat_id: ownerId, text: "\u{1F512} Owner-only command." });
+        return;
+      }
+      await showOrEditPanel(env, botToken, ownerId, state, await buildUsersView(env, realOwnerId), { forceNew: true });
+      return;
+    }
     if (cmd === "/rename") {
       const m = arg.match(/^(\d+)\s+(.+)$/);
-      const items = await listTelegramInbox(env);
+      const items = await listTelegramInbox(env, ownerId);
       if (!m) {
         await tgApi(botToken, "sendMessage", { chat_id: ownerId, text: "Usage: <code>/rename 1 New Output Name</code>", parse_mode: "HTML" });
         return;
@@ -3123,21 +3502,21 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
         await tgApi(botToken, "sendMessage", { chat_id: ownerId, text: `No queued item #${m[1]} (have ${items.length}).` });
         return;
       }
-      await renameTelegramInboxItem(env, items[idx].id, newName);
-      const updated = await listTelegramInbox(env);
+      await renameTelegramInboxItem(env, items[idx].id, newName, ownerId);
+      const updated = await listTelegramInbox(env, ownerId);
       await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(updated, state, allPresets, `\u270F\uFE0F Renamed #${m[1]} \u2192 ${trunc(newName, 30)}`), { forceNew: true });
       return;
     }
     if (cmd === "/remove") {
       const idx = Number(arg) - 1;
-      const items = await listTelegramInbox(env);
+      const items = await listTelegramInbox(env, ownerId);
       if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
         await tgApi(botToken, "sendMessage", { chat_id: ownerId, text: `Usage: <code>/remove 1</code> (1\u2013${items.length})`, parse_mode: "HTML" });
         return;
       }
       const removedTitle = items[idx].title;
-      await removeTelegramInboxItem(env, items[idx].id);
-      const updated = await listTelegramInbox(env);
+      await removeTelegramInboxItem(env, items[idx].id, ownerId);
+      const updated = await listTelegramInbox(env, ownerId);
       await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(updated, state, allPresets, `\u274C Removed ${trunc(removedTitle, 32)}`), { forceNew: true });
       return;
     }
@@ -3156,7 +3535,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
       state.albumMode = "create_new";
       state.newAlbumName = text.slice(0, 80);
       await saveBotState(env, state);
-      const items = await listTelegramInbox(env);
+      const items = await listTelegramInbox(env, ownerId);
       await showOrEditPanel(
         env,
         botToken,
@@ -3169,9 +3548,9 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
     }
     if (prompt.type === "rename") {
       const clear = text === "-" || text.toLowerCase() === "reset";
-      await renameTelegramInboxItem(env, prompt.itemId, clear ? "" : text);
+      await renameTelegramInboxItem(env, prompt.itemId, clear ? "" : text, ownerId);
       await saveBotState(env, state);
-      const items = await listTelegramInbox(env);
+      const items = await listTelegramInbox(env, ownerId);
       await showOrEditPanel(
         env,
         botToken,
@@ -3209,8 +3588,8 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
     ).bind(ownerId, msg.reply_to_message.message_id).first();
     if (target) {
       const clear = text === "-" || text.toLowerCase() === "reset";
-      await renameTelegramInboxItem(env, target.id, clear ? "" : text);
-      const items = await listTelegramInbox(env);
+      await renameTelegramInboxItem(env, target.id, clear ? "" : text, ownerId);
+      const items = await listTelegramInbox(env, ownerId);
       await showOrEditPanel(
         env,
         botToken,
@@ -3223,7 +3602,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
   }
   const urls = extractUrlsWithNames(text);
   if (urls.length > 0) {
-    const currentInbox = await listTelegramInbox(env);
+    const currentInbox = await listTelegramInbox(env, ownerId);
     const existingSet = new Set(currentInbox.map((it) => it.source_url));
     const room = Math.max(0, MAX_INBOX_ITEMS - currentInbox.length);
     const addedIds = [];
@@ -3260,7 +3639,9 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
         newAlbumPublic: state.newAlbumPublic,
         maxParallel: state.maxParallel,
         rememberCreatedAlbumInBot: true,
-        replyToMessageId: msg.message_id
+        replyToMessageId: msg.message_id,
+        chatId: ownerId,
+        isOwner
       });
       await tgApi(botToken, "sendMessage", {
         chat_id: ownerId,
@@ -3272,7 +3653,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks) {
       });
       return;
     }
-    const updated = await listTelegramInbox(env);
+    const updated = await listTelegramInbox(env, ownerId);
     const note = addedIds.length > 0 ? `\u{1F517} Added ${addedIds.length} link${addedIds.length === 1 ? "" : "s"}${skippedDup ? ` (${skippedDup} already queued)` : ""}` : "\u2139\uFE0F Link(s) already in inbox";
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(updated, state, allPresets, note), {
       forceNew: !state.panelMessageId || Date.now() - state.lastPanelAt > 12e4
@@ -3338,6 +3719,7 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
     });
     return;
   }
+  const isOwner = !state.stateKey || state.stateKey === BOT_STATE_KEY;
   const { preset, config } = resolveEffectiveConfig(state, allPresets);
   const launched = await dispatchTelegramInbox(env, {
     itemIds: opts?.itemIds,
@@ -3352,10 +3734,12 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
     newAlbumPublic: state.newAlbumPublic,
     maxParallel: state.maxParallel,
     rememberCreatedAlbumInBot: true,
-    replyToMessageId: state.lastMessageId
+    replyToMessageId: state.lastMessageId,
+    chatId: ownerId,
+    isOwner
   });
-  const freshState = await getBotState(env);
-  const remaining = await listTelegramInbox(env);
+  const freshState = await getBotState(env, ownerId, isOwner);
+  const remaining = await listTelegramInbox(env, ownerId);
   const summary = [
     `\u{1F680} <b>Started ${launched.jobIds.length} job${launched.jobIds.length === 1 ? "" : "s"}!</b>`,
     `\u{1F39B} <b>${escHtml(preset.name)}</b> \xB7 <code>${escHtml(summarizeShortConfig(config))}</code>`,
@@ -3397,7 +3781,7 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
     }
   }
 }
-async function handleCallback(env, botToken, ownerId, cq, hooks) {
+async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true, realOwnerId = ownerId) {
   const data = String(cq.data || "");
   const msgId = cq.message?.message_id;
   const answer = (text, alert = false) => tgApi(botToken, "answerCallbackQuery", {
@@ -3405,26 +3789,26 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     ...text ? { text: text.slice(0, 190) } : {},
     ...alert ? { show_alert: true } : {}
   });
-  const state = await getBotState(env);
+  const state = await getBotState(env, ownerId, isOwner);
   const customPresets = await hooks.listCustomPresets(env);
   const allPresets = [...BUILTIN_PRESETS, ...customPresets];
   if (data === "p:xc") {
     state.awaitingInput = null;
     await saveBotState(env, state);
     await answer("Cancelled");
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
     return;
   }
   if (data === "p:main") {
     state.awaitingInput = null;
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
     await answer();
     return;
   }
   if (data === "p:go") {
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     if (!items.length) {
       await answer("Inbox is empty \u2014 forward a video or link first", true);
       return;
@@ -3466,7 +3850,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     state.albumUrl = "";
     await saveBotState(env, state);
     await answer("Album: None (root)");
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
     return;
   }
@@ -3474,7 +3858,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     state.albumMode = "auto_per_batch";
     await saveBotState(env, state);
     await answer("Album: Auto per batch");
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
     return;
   }
@@ -3507,7 +3891,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     state.albumUrl = found?.url || "";
     await saveBotState(env, state);
     await answer(`Selected: ${trunc(state.albumName, 40)}`);
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
     return;
   }
@@ -3531,7 +3915,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     } else {
       await answer("Preset not found");
     }
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
     return;
   }
@@ -3641,20 +4025,20 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
       await saveBotState(env, state);
       await answer(`Delivery: ${deliveryBadge(d)}`);
     }
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
     return;
   }
   if (data.startsWith("p:items:")) {
     const page = Number(data.slice(8)) || 0;
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildItemsMenu(items, page), { editMessageId: msgId });
     await answer();
     return;
   }
   if (data.startsWith("p:ren:")) {
     const id = data.slice(6);
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     const found = items.find((i) => i.id === id);
     if (!found) {
       await answer("Item no longer in inbox");
@@ -3675,8 +4059,8 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
   }
   if (data.startsWith("p:rm:")) {
     const id = data.slice(5);
-    await removeTelegramInboxItem(env, id);
-    const items = await listTelegramInbox(env);
+    await removeTelegramInboxItem(env, id, ownerId);
+    const items = await listTelegramInbox(env, ownerId);
     await answer("Removed");
     if (items.length === 0) {
       await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel([], state, allPresets), { editMessageId: msgId });
@@ -3692,7 +4076,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     return;
   }
   if (data === "p:clr") {
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(
       env,
       botToken,
@@ -3713,7 +4097,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     return;
   }
   if (data === "p:clr:ok") {
-    const n = await clearTelegramInbox(env);
+    const n = await clearTelegramInbox(env, ownerId);
     await answer(`Cleared ${n} item(s)`);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel([], state, allPresets, `\u{1F5D1} Cleared ${n} item(s)`), {
       editMessageId: msgId
@@ -3723,7 +4107,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
   if (data === "p:sync") {
     await syncStateFromWebComposer(env, state);
     await answer("Synced from Squash web app");
-    const items = await listTelegramInbox(env);
+    const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, "\u{1F504} Synced defaults from web app"), {
       editMessageId: msgId
     });
@@ -3742,8 +4126,43 @@ async function handleCallback(env, botToken, ownerId, cq, hooks) {
     return;
   }
   if (data === "p:clean") {
+    if (!isOwner) {
+      await answer("\u{1F512} Owner only", true);
+      return;
+    }
     const res = await hooks.purgeCompletedRuns(env);
     await answer(res.deleted > 0 ? `Deleted ${res.deleted} finished run(s)` : "No finished runs to delete", true);
+    return;
+  }
+  if (data === "u:list") {
+    if (!isOwner) {
+      await answer("\u{1F512} Owner only", true);
+      return;
+    }
+    await showOrEditPanel(env, botToken, ownerId, state, await buildUsersView(env, realOwnerId), { editMessageId: msgId });
+    await answer();
+    return;
+  }
+  if (data === "u:pw") {
+    if (!isOwner) {
+      await answer("\u{1F512} Owner only", true);
+      return;
+    }
+    const cur = await getTelegramAuthConfig(env);
+    const next = await setTelegramAuthConfig(env, !cur.allowPasswordLogin);
+    await showOrEditPanel(env, botToken, ownerId, state, await buildUsersView(env, realOwnerId), { editMessageId: msgId });
+    await answer(`Password login ${next.allowPasswordLogin ? "enabled" : "disabled"}`);
+    return;
+  }
+  if (data.startsWith("u:rev:")) {
+    if (!isOwner) {
+      await answer("\u{1F512} Owner only", true);
+      return;
+    }
+    const targetId = data.slice(6);
+    const res = await removeTelegramAllowedUser(env, targetId);
+    await answer(res.removed ? `Revoked ID ${targetId}` : res.error || "Already removed", !res.ok);
+    await showOrEditPanel(env, botToken, ownerId, state, await buildUsersView(env, realOwnerId), { editMessageId: msgId });
     return;
   }
   if (data.startsWith("p:cancel:")) {
@@ -3821,7 +4240,11 @@ function expectedWebhookUrl(env, requestUrl) {
 }
 async function getTelegramBotStatus(env, requestUrl) {
   await ensureTelegramInboxTable(env);
-  const { botToken, ownerId, webhookSecret } = await resolveTelegramCreds(env);
+  const [{ botToken, ownerId, webhookSecret }, allowedUsers, authCfg] = await Promise.all([
+    resolveTelegramCreds(env),
+    listTelegramAllowedUsers(env),
+    getTelegramAuthConfig(env)
+  ]);
   const expected = expectedWebhookUrl(env, requestUrl);
   const cntRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM telegram_inbox WHERE status = 'queued'").first();
   const inboxCount = Number(cntRow?.n || 0);
@@ -3837,6 +4260,9 @@ async function getTelegramBotStatus(env, requestUrl) {
       botUsername: null,
       botName: null,
       ownerIdLocked: Boolean(ownerId),
+      ownerId: ownerId || null,
+      allowPasswordLogin: authCfg.allowPasswordLogin,
+      allowedUsers,
       inboxCount
     };
   }
@@ -3856,6 +4282,9 @@ async function getTelegramBotStatus(env, requestUrl) {
     botUsername: me.result?.username || null,
     botName: me.result?.first_name || null,
     ownerIdLocked: Boolean(ownerId && /^\d+$/.test(ownerId)),
+    ownerId: ownerId || null,
+    allowPasswordLogin: authCfg.allowPasswordLogin,
+    allowedUsers,
     inboxCount
   };
 }
@@ -4254,7 +4683,9 @@ async function handleWebhook(ctx, path) {
       await env.DB.batch(stmts);
     }
     await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
-    const jobRow = await env.DB.prepare("SELECT title, album_name, album_url, gh_run_id, destination FROM jobs WHERE id = ?").bind(jobId).first();
+    const jobRow = await env.DB.prepare("SELECT title, album_name, album_url, gh_run_id, destination, config_json FROM jobs WHERE id = ?").bind(jobId).first();
+    const jobCfg = safeJsonParse(jobRow?.config_json, {});
+    const targetChatId = jobCfg.tgMeta?.chatId ? String(jobCfg.tgMeta.chatId).trim() : null;
     const settings = await getAppSettings(env);
     ctx.waitUntil(
       (async () => {
@@ -4273,7 +4704,8 @@ async function handleWebhook(ctx, path) {
             fileCount: files.length,
             durationWallSec: typeof d.gh_duration_sec === "number" ? d.gh_duration_sec : null,
             destination: (typeof d.destination === "string" ? d.destination : jobRow?.destination) || "bunkr",
-            telegramDelivered: Boolean(d.telegram_delivered)
+            telegramDelivered: Boolean(d.telegram_delivered),
+            targetChatId
           },
           { botToken: env.TG_BOT_TOKEN, chatId: env.TG_OWNER_ID }
         );
@@ -5113,6 +5545,30 @@ var onRequest = async (ctx) => {
       const res = await sendTelegramTestPing(env);
       if (!res.ok) return errorJson(res.error || "Failed to send test ping", 400);
       return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (path === "/api/telegram/users" && request.method === "GET") {
+      const [users, authCfg] = await Promise.all([listTelegramAllowedUsers(env), getTelegramAuthConfig(env)]);
+      return withCookie(json({ ok: true, users, allowPasswordLogin: authCfg.allowPasswordLogin }), slidingCookie);
+    }
+    if (path === "/api/telegram/users" && request.method === "POST") {
+      const body = await readJsonBody(request);
+      const res = await addTelegramAllowedUser(env, String(body.id || ""), {
+        label: typeof body.label === "string" ? body.label : void 0,
+        addedVia: "admin"
+      });
+      if (!res.ok) return errorJson(res.error || "Could not add Telegram user ID", 400);
+      return withCookie(json({ ok: true, user: res.user, users: res.users }), slidingCookie);
+    }
+    if (path === "/api/telegram/users/config" && request.method === "PATCH") {
+      const body = await readJsonBody(request);
+      const next = await setTelegramAuthConfig(env, body.allowPasswordLogin !== false);
+      return withCookie(json({ ok: true, ...next }), slidingCookie);
+    }
+    const mTgUser = path.match(/^\/api\/telegram\/users\/(\d{5,16})$/);
+    if (mTgUser && request.method === "DELETE") {
+      const res = await removeTelegramAllowedUser(env, mTgUser[1]);
+      if (!res.ok) return errorJson(res.error || "Could not remove user", 400);
+      return withCookie(json({ ok: true, removed: res.removed, users: res.users }), slidingCookie);
     }
     if (path === "/api/telegram/inbox" && request.method === "GET") {
       return withCookie(json({ ok: true, items: await listTelegramInbox(env) }), slidingCookie);

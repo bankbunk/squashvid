@@ -11,6 +11,8 @@ import {
   Server,
   Shield,
   Trash2,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import type { AppSettings, BunkrAlbum, PresetDefinition, TelegramBotStatus } from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
@@ -52,6 +54,8 @@ export function SettingsView({
   const [tgStatus, setTgStatus] = useState<TelegramBotStatus | null>(null);
   const [tgBusy, setTgBusy] = useState<string | null>(null);
   const [showTgToken, setShowTgToken] = useState(false);
+  const [newTgUserId, setNewTgUserId] = useState('');
+  const [newTgUserLabel, setNewTgUserLabel] = useState('');
 
   useEffect(() => {
     setDraft(settings);
@@ -136,6 +140,57 @@ export function SettingsView({
       notify('Sent test message to your Telegram DM!', 'ok');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to send test message', 'err');
+    } finally {
+      setTgBusy(null);
+    }
+  }
+
+  async function handleAddTgUser() {
+    const cleanId = newTgUserId.trim();
+    if (!/^\d{5,16}$/.test(cleanId)) {
+      notify('Enter a valid numeric Telegram User ID (5–16 digits)', 'err');
+      return;
+    }
+    setTgBusy('add-user');
+    try {
+      const res = await api.telegramAddUser(cleanId, newTgUserLabel.trim() || undefined);
+      setTgStatus((prev) => (prev ? { ...prev, allowedUsers: res.users } : prev));
+      setNewTgUserId('');
+      setNewTgUserLabel('');
+      notify(`Allowed Telegram user ${cleanId}`, 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to add user ID', 'err');
+    } finally {
+      setTgBusy(null);
+    }
+  }
+
+  async function handleRemoveTgUser(id: string) {
+    setTgBusy(`rm-${id}`);
+    try {
+      const res = await api.telegramRemoveUser(id);
+      setTgStatus((prev) => (prev ? { ...prev, allowedUsers: res.users } : prev));
+      notify(`Revoked Telegram access for ${id}`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to remove user', 'err');
+    } finally {
+      setTgBusy(null);
+    }
+  }
+
+  async function handleToggleTgPasswordLogin(enabled: boolean) {
+    setTgBusy('pw-cfg');
+    try {
+      const res = await api.telegramSetAuthConfig(enabled);
+      setTgStatus((prev) => (prev ? { ...prev, allowPasswordLogin: res.allowPasswordLogin } : prev));
+      notify(
+        res.allowPasswordLogin
+          ? 'Bot password unlock enabled (new accounts can unlock with your Squash password)'
+          : 'Bot password unlock disabled (only listed User IDs can use the bot)',
+        'info',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update bot auth setting', 'err');
     } finally {
       setTgBusy(null);
     }
@@ -391,7 +446,11 @@ export function SettingsView({
                 <span className={`badge ${tgStatus?.webhookActive ? 'green' : tgStatus?.configured ? 'amber' : ''}`}>
                   {tgStatus?.webhookActive ? 'Webhook active' : tgStatus?.configured ? 'Webhook off' : 'Not configured'}
                 </span>
-                {tgStatus?.ownerIdLocked ? <span className="badge">Owner ID locked</span> : null}
+                {tgStatus?.ownerIdLocked ? (
+                  <span className="badge">
+                    <Users size={10} /> {(tgStatus.allowedUsers?.length || 0) + 1} allowed
+                  </span>
+                ) : null}
                 {tgStatus && tgStatus.inboxCount > 0 ? (
                   <span className="badge cyan">{tgStatus.inboxCount} queued in inbox</span>
                 ) : null}
@@ -428,13 +487,124 @@ export function SettingsView({
               </div>
             </div>
             <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 6 }}>
-              Forward videos (up to 2 GB free / 4 GB Premium via MTProto), .torrents, or links directly to your bot. Only private DMs from your owner ID are accepted; everyone else is silently ignored.
+              Forward videos (up to 2 GB free / 4 GB Premium via MTProto), .torrents, or links directly to your bot. Each account gets its own independent inbox &amp; bot settings (separate from this website).
             </div>
             {tgStatus?.lastError ? (
               <div className="mono" style={{ fontSize: 11, color: 'var(--rose)', marginTop: 4 }}>
                 Last webhook error: {tgStatus.lastError}
               </div>
             ) : null}
+
+            {/* Allowed Telegram Accounts & Password Unlock */}
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }} className="stack-sm">
+              <label className="check-row" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  disabled={tgBusy === 'pw-cfg'}
+                  checked={tgStatus ? tgStatus.allowPasswordLogin : true}
+                  onChange={(e) => void handleToggleTgPasswordLogin(e.target.checked)}
+                />
+                <span>
+                  Allow password unlock in bot DM
+                  <span className="check-sub">
+                    Other Telegram accounts can send /start and enter your Squash password once for permanent access (5 wrong tries → 30 min lock; you get a DM alert with one-tap Revoke)
+                  </span>
+                </span>
+              </label>
+
+              <div className="row-between" style={{ marginTop: 4 }}>
+                <span className="field-label" style={{ margin: 0 }}>Allowed Telegram Accounts</span>
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                  Group chats always ignored
+                </span>
+              </div>
+
+              <div className="stack-sm" style={{ gap: 5 }}>
+                {(tgStatus?.ownerId || draft.telegramChatId.trim()) ? (
+                  <div className="out-file-row" style={{ padding: '5px 9px' }}>
+                    <div className="row-wrap" style={{ gap: 6, minWidth: 0 }}>
+                      <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                        {tgStatus?.ownerId || draft.telegramChatId.trim()}
+                      </span>
+                      <span className="badge green">owner</span>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                        permanent · admin commands
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+
+                {(tgStatus?.allowedUsers || []).map((u) => {
+                  const display = u.label || u.firstName || (u.username ? `@${u.username}` : 'Allowed user');
+                  return (
+                    <div key={u.id} className="out-file-row" style={{ padding: '5px 9px' }}>
+                      <div className="row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                        <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{u.id}</span>
+                        <span style={{ fontSize: 12, color: 'var(--text-1)' }}>{display}</span>
+                        {u.username && !display.includes(`@${u.username}`) ? (
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>@{u.username}</span>
+                        ) : null}
+                        <span className={`badge ${u.addedVia === 'password' ? 'cyan' : ''}`}>
+                          {u.addedVia === 'password' ? 'via password' : 'added manually'}
+                        </span>
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                          {fmtRelativeTime(u.addedAt)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-danger"
+                        disabled={tgBusy !== null}
+                        onClick={() => void handleRemoveTgUser(u.id)}
+                        title={`Revoke access for ${u.id}`}
+                      >
+                        {tgBusy === `rm-${u.id}` ? <Loader2 size={10} className="spin" /> : <Trash2 size={10} />}
+                        Remove
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="row-wrap" style={{ gap: 6, marginTop: 4 }}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className="input mono"
+                  style={{ flex: '1 1 150px', height: 30, fontSize: 12 }}
+                  placeholder="User ID (e.g. 123456789)"
+                  value={newTgUserId}
+                  onChange={(e) => setNewTgUserId(e.target.value.replace(/[^\d]/g, ''))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleAddTgUser();
+                  }}
+                />
+                <input
+                  type="text"
+                  className="input"
+                  style={{ flex: '1 1 160px', height: 30, fontSize: 12 }}
+                  placeholder="Label (optional, e.g. Alt / Friend)"
+                  value={newTgUserLabel}
+                  onChange={(e) => setNewTgUserLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleAddTgUser();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  style={{ height: 30, padding: '0 10px' }}
+                  disabled={tgBusy !== null || !newTgUserId.trim()}
+                  onClick={() => void handleAddTgUser()}
+                >
+                  {tgBusy === 'add-user' ? <Loader2 size={11} className="spin" /> : <UserPlus size={11} />}
+                  Add User ID
+                </button>
+              </div>
+              <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                Tip: Anyone can send <code>/start</code> to {tgStatus?.botUsername ? `@${tgStatus.botUsername}` : 'the bot'} to see their numeric User ID (or unlock immediately with your Squash password).
+              </div>
+            </div>
           </div>
         </div>
       </section>

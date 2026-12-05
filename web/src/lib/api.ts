@@ -10,6 +10,7 @@ import type {
   PreflightItemResult,
   PresetDefinition,
   SourceType,
+  TelegramAllowedUser,
   TelegramBotStatus,
   TelegramInboxItem,
 } from '@shared/types.ts';
@@ -288,6 +289,21 @@ export const api = {
   telegramDisconnect: () =>
     req<{ ok: boolean; status: TelegramBotStatus }>('/api/telegram/disconnect', { method: 'POST' }),
   telegramTest: () => req<{ ok: boolean }>('/api/telegram/test', { method: 'POST' }),
+  telegramAddUser: (id: string, label?: string) =>
+    req<{ ok: boolean; user: TelegramAllowedUser; users: TelegramAllowedUser[] }>('/api/telegram/users', {
+      method: 'POST',
+      body: JSON.stringify({ id, label }),
+    }),
+  telegramRemoveUser: (id: string) =>
+    req<{ ok: boolean; removed: boolean; users: TelegramAllowedUser[] }>(
+      `/api/telegram/users/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  telegramSetAuthConfig: (allowPasswordLogin: boolean) =>
+    req<{ ok: boolean; allowPasswordLogin: boolean }>('/api/telegram/users/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ allowPasswordLogin }),
+    }),
   telegramInbox: () => req<{ ok: boolean; items: TelegramInboxItem[] }>('/api/telegram/inbox'),
   telegramRenameItem: (id: string, customName: string) =>
     req<{ ok: boolean }>(`/api/telegram/inbox/${encodeURIComponent(id)}`, {

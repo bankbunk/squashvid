@@ -44,17 +44,22 @@ import {
 } from '../_lib/db.ts';
 import { classifySourceUrl, filenameFromUrl, runPreflightForUrl } from '../_lib/preflight.ts';
 import {
+  addTelegramAllowedUser,
   clearTelegramInbox,
   deleteTelegramWebhook,
   dispatchTelegramInbox,
+  getTelegramAuthConfig,
   getTelegramBotStatus,
   handleTelegramWebhook,
+  listTelegramAllowedUsers,
   listTelegramInbox,
   reassignSingleJobAlbum,
   registerTelegramWebhook,
+  removeTelegramAllowedUser,
   removeTelegramInboxItem,
   renameTelegramInboxItem,
   sendTelegramTestPing,
+  setTelegramAuthConfig,
 } from '../_lib/telegram.ts';
 import {
   BASE_ENCODER_CONFIG,
@@ -500,9 +505,18 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     // Always wipe transient encrypted payload (cookies/headers) once finished
     await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId).run();
 
-    const jobRow = await env.DB.prepare('SELECT title, album_name, album_url, gh_run_id, destination FROM jobs WHERE id = ?')
+    const jobRow = await env.DB.prepare('SELECT title, album_name, album_url, gh_run_id, destination, config_json FROM jobs WHERE id = ?')
       .bind(jobId)
-      .first<{ title: string; album_name: string | null; album_url: string | null; gh_run_id: number | null; destination: string | null }>();
+      .first<{
+        title: string;
+        album_name: string | null;
+        album_url: string | null;
+        gh_run_id: number | null;
+        destination: string | null;
+        config_json: string | null;
+      }>();
+    const jobCfg = safeJsonParse<Partial<EncoderConfig>>(jobRow?.config_json, {});
+    const targetChatId = jobCfg.tgMeta?.chatId ? String(jobCfg.tgMeta.chatId).trim() : null;
     const settings = await getAppSettings(env);
 
     ctx.waitUntil(
@@ -523,6 +537,7 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
             durationWallSec: typeof d.gh_duration_sec === 'number' ? d.gh_duration_sec : null,
             destination: (typeof d.destination === 'string' ? d.destination : jobRow?.destination) || 'bunkr',
             telegramDelivered: Boolean(d.telegram_delivered),
+            targetChatId,
           },
           { botToken: env.TG_BOT_TOKEN, chatId: env.TG_OWNER_ID },
         );
@@ -1554,6 +1569,30 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const res = await sendTelegramTestPing(env);
       if (!res.ok) return errorJson(res.error || 'Failed to send test ping', 400);
       return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (path === '/api/telegram/users' && request.method === 'GET') {
+      const [users, authCfg] = await Promise.all([listTelegramAllowedUsers(env), getTelegramAuthConfig(env)]);
+      return withCookie(json({ ok: true, users, allowPasswordLogin: authCfg.allowPasswordLogin }), slidingCookie);
+    }
+    if (path === '/api/telegram/users' && request.method === 'POST') {
+      const body = await readJsonBody<{ id?: string; label?: string }>(request);
+      const res = await addTelegramAllowedUser(env, String(body.id || ''), {
+        label: typeof body.label === 'string' ? body.label : undefined,
+        addedVia: 'admin',
+      });
+      if (!res.ok) return errorJson(res.error || 'Could not add Telegram user ID', 400);
+      return withCookie(json({ ok: true, user: res.user, users: res.users }), slidingCookie);
+    }
+    if (path === '/api/telegram/users/config' && request.method === 'PATCH') {
+      const body = await readJsonBody<{ allowPasswordLogin?: boolean }>(request);
+      const next = await setTelegramAuthConfig(env, body.allowPasswordLogin !== false);
+      return withCookie(json({ ok: true, ...next }), slidingCookie);
+    }
+    const mTgUser = path.match(/^\/api\/telegram\/users\/(\d{5,16})$/);
+    if (mTgUser && request.method === 'DELETE') {
+      const res = await removeTelegramAllowedUser(env, mTgUser[1]);
+      if (!res.ok) return errorJson(res.error || 'Could not remove user', 400);
+      return withCookie(json({ ok: true, removed: res.removed, users: res.users }), slidingCookie);
     }
     if (path === '/api/telegram/inbox' && request.method === 'GET') {
       return withCookie(json({ ok: true, items: await listTelegramInbox(env) }), slidingCookie);

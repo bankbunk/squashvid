@@ -153,6 +153,7 @@ export async function sendCompletionNotifications(
     durationWallSec?: number | null;
     destination?: string | null;
     telegramDelivered?: boolean;
+    targetChatId?: string | null;
   },
   fallbackCreds?: { botToken?: string; chatId?: string },
 ): Promise<void> {
@@ -193,7 +194,7 @@ export async function sendCompletionNotifications(
   }
 
   const botToken = (settings.telegramBotToken || fallbackCreds?.botToken || '').trim();
-  const chatId = (settings.telegramChatId || fallbackCreds?.chatId || '').trim();
+  const chatId = (summary.targetChatId || settings.telegramChatId || fallbackCreds?.chatId || '').trim();
   // Skip redundant plain-text success ping when the runner already delivered the compressed video to Telegram
   const skipTg = isOk && Boolean(summary.telegramDelivered);
   if (botToken && chatId && !skipTg) {
