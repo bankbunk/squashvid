@@ -411,24 +411,30 @@ export function EncoderTabs({
                   </div>
                 </div>
 
-                <div className="row-wrap" style={{ gap: 20, alignItems: 'center' }}>
+                <div className="row-wrap" style={{ gap: 20, alignItems: 'flex-start' }}>
                   {isAv1 ? (
-                    <label className="row" style={{ gap: 8, fontSize: 12, color: 'var(--text-2)' }}>
-                      <span>Film Grain Synthesis:</span>
+                    <div className="field" style={{ flex: '1 1 320px', maxWidth: 460 }}>
+                      <label htmlFor={`${baseId}-fg`} className="field-label">
+                        <span>Film Grain Synthesis (<code className="mono">AV1</code>)</span>
+                        <span className="field-hint">Adds ~35% encode time when ON</span>
+                      </label>
                       <select
-                        aria-label="AV1 film grain synthesis"
+                        id={`${baseId}-fg`}
                         className="select mono"
-                        style={{ height: 28, padding: '0 8px', fontSize: 11.5, width: 'auto' }}
+                        style={{ height: 30, fontSize: 11.5 }}
                         value={Number(config.av1FilmGrain || 0)}
                         onChange={(e) => onChange({ av1FilmGrain: Number(e.target.value) })}
                       >
-                        <option value={0}>Off (0 · fastest)</option>
-                        <option value={4}>Subtle (4)</option>
-                        <option value={6}>Light (6)</option>
-                        <option value={8}>Medium (8 · noisy dark)</option>
-                        <option value={12}>Heavy (12 · high-ISO)</option>
+                        <option value={0}>Off (0) — Clean / well-lit / normal videos (default, fastest)</option>
+                        <option value={4}>Subtle (4) — Lightly dim video or slightly smooth skin</option>
+                        <option value={6}>Light (6) — Dim bedroom lighting with mild camera fuzz</option>
+                        <option value={8}>Medium (8) — Dark noisy high-ISO camera / visible grain</option>
+                        <option value={12}>Heavy (12) — Very grainy low-light or classic film grain</option>
                       </select>
-                    </label>
+                      <span className="check-sub" style={{ marginTop: 2 }}>
+                        Keep <strong>Off</strong> for normal clean videos. Turn on (<strong>4–6</strong> mild, <strong>8–12</strong> noisy) only when footage is visibly dark/grainy or faces look overly smooth/waxy — it strips raw noise to shrink size, then reconstructs natural grain on playback.
+                      </span>
+                    </div>
                   ) : null}
                   {isHevc ? (
                     <label className="check-row">
