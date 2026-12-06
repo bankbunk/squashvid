@@ -113,7 +113,7 @@ def telegram_mtproto_lease(
     label: str,
     stage: str,
     base_pct: float,
-    max_wait_sec: int = 2700,
+    max_wait_sec: int = 7200,
 ) -> Iterator[Callable[[], None]]:
     """Acquire atomic 1-at-a-time MTProto lease from D1 so parallel runners never collide."""
     if webhook_client is None or not hasattr(webhook_client, "tg_lease"):
@@ -284,7 +284,7 @@ async def _parallel_download_document(
     total = int(doc.size)
     dc_id = int(doc.dc_id)
     part_count = max(1, math.ceil(total / PART_SIZE))
-    num_workers = min(part_count, 6 if total >= 80_000_000 else 4)
+    num_workers = min(part_count, 8 if total >= 80_000_000 else 4)
 
     offsets: asyncio.Queue[int] = asyncio.Queue()
     for i in range(part_count):

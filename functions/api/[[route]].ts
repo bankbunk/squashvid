@@ -547,52 +547,115 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     return json({ ok: true });
   }
 
-  // POST /api/webhook/tg-lease — atomic 1-at-a-time MTProto lease so parallel runners never collide
+  // POST /api/webhook/tg-lease — atomic multi-slot staggered MTProto semaphore (3 concurrent downloads, 6s login stagger)
   if (request.method === 'POST' && path === '/api/webhook/tg-lease') {
     const d = JSON.parse(td.decode(bodyBytes) || '{}') as { action?: string; job_id?: string; ttl_sec?: number };
     const action = String(d.action || 'acquire');
     const jid = String(d.job_id || '').trim().slice(0, 64);
     if (!jid) return errorJson('Missing job_id');
     const ttlMs = Math.max(60, Math.min(600, Number(d.ttl_sec || 240))) * 1000;
-    const now = Date.now();
+    const MAX_TG_SLOTS = 3;
+    const TG_LOGIN_STAGGER_MS = 6_000;
+    const initJson = '{"slots":[],"lastAcquireAt":0}';
     await env.DB.prepare(
-      `INSERT OR IGNORE INTO settings (key, value_json, updated_at)
-       VALUES ('tg_mtproto_lease', '{"holder":"","expiresAt":0}', datetime('now'))`,
-    ).run();
-
-    if (action === 'release') {
-      await env.DB.prepare(
-        `UPDATE settings SET value_json = '{"holder":"","expiresAt":0}', updated_at = ?
-         WHERE key = 'tg_mtproto_lease' AND json_extract(value_json, '$.holder') = ?`,
-      )
-        .bind(nowIso(), jid)
-        .run();
-      return json({ ok: true, released: true });
-    }
-
-    if (action === 'renew') {
-      const upd = await env.DB.prepare(
-        `UPDATE settings SET value_json = ?, updated_at = ?
-         WHERE key = 'tg_mtproto_lease' AND json_extract(value_json, '$.holder') = ?`,
-      )
-        .bind(JSON.stringify({ holder: jid, expiresAt: now + ttlMs }), nowIso(), jid)
-        .run();
-      return json({ ok: true, acquired: Number(upd.meta?.changes || 0) > 0, expiresAt: now + ttlMs });
-    }
-
-    const upd = await env.DB.prepare(
-      `UPDATE settings SET value_json = ?, updated_at = ?
-       WHERE key = 'tg_mtproto_lease'
-         AND (
-           COALESCE(json_extract(value_json, '$.holder'), '') = ''
-           OR json_extract(value_json, '$.holder') = ?
-           OR CAST(COALESCE(json_extract(value_json, '$.expiresAt'), 0) AS INTEGER) < ?
-         )`,
+      `INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('tg_mtproto_lease', ?, datetime('now'))`,
     )
-      .bind(JSON.stringify({ holder: jid, expiresAt: now + ttlMs }), nowIso(), jid, now)
+      .bind(initJson)
       .run();
-    const acquired = Number(upd.meta?.changes || 0) > 0;
-    return json({ ok: true, acquired, retryAfterSec: acquired ? 0 : 8 });
+
+    interface LeaseSlot {
+      holder: string;
+      expiresAt: number;
+    }
+    const parseLease = (raw: string, nowMs: number): { slots: LeaseSlot[]; lastAcquireAt: number } => {
+      const obj = safeJsonParse<{ slots?: LeaseSlot[]; holder?: string; expiresAt?: number; lastAcquireAt?: number }>(raw, {});
+      let slots: LeaseSlot[] = [];
+      if (Array.isArray(obj.slots)) {
+        slots = obj.slots.filter((s) => s && typeof s.holder === 'string' && s.holder && Number(s.expiresAt) > nowMs);
+      } else if (obj.holder && Number(obj.expiresAt || 0) > nowMs) {
+        // Seamless live migration from legacy single-holder JSON
+        slots = [{ holder: String(obj.holder), expiresAt: Number(obj.expiresAt) }];
+      }
+      return { slots, lastAcquireAt: Number(obj.lastAcquireAt || 0) };
+    };
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const now = Date.now();
+      const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'tg_mtproto_lease'")
+        .first<{ value_json: string }>();
+      const rawVal = row?.value_json ?? initJson;
+      const cur = parseLease(rawVal, now);
+
+      if (action === 'release') {
+        const nextSlots = cur.slots.filter((s) => s.holder !== jid);
+        if (nextSlots.length === cur.slots.length) {
+          return json({ ok: true, released: true });
+        }
+        const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: cur.lastAcquireAt });
+        const upd = await env.DB.prepare(
+          "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
+        )
+          .bind(nextJson, nowIso(), rawVal)
+          .run();
+        if (Number(upd.meta?.changes || 0) > 0) {
+          return json({ ok: true, released: true });
+        }
+        continue;
+      }
+
+      if (action === 'renew') {
+        const idx = cur.slots.findIndex((s) => s.holder === jid);
+        if (idx < 0) return json({ ok: true, acquired: false });
+        const nextSlots = cur.slots.map((s) => (s.holder === jid ? { holder: jid, expiresAt: now + ttlMs } : s));
+        const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: cur.lastAcquireAt });
+        const upd = await env.DB.prepare(
+          "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
+        )
+          .bind(nextJson, nowIso(), rawVal)
+          .run();
+        if (Number(upd.meta?.changes || 0) > 0) {
+          return json({ ok: true, acquired: true, expiresAt: now + ttlMs, activeSlots: nextSlots.length, maxSlots: MAX_TG_SLOTS });
+        }
+        continue;
+      }
+
+      // action === 'acquire'
+      const existing = cur.slots.find((s) => s.holder === jid);
+      if (existing) {
+        const nextSlots = cur.slots.map((s) => (s.holder === jid ? { holder: jid, expiresAt: now + ttlMs } : s));
+        const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: cur.lastAcquireAt });
+        const upd = await env.DB.prepare(
+          "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
+        )
+          .bind(nextJson, nowIso(), rawVal)
+          .run();
+        if (Number(upd.meta?.changes || 0) > 0) {
+          return json({ ok: true, acquired: true, retryAfterSec: 0, activeSlots: nextSlots.length, maxSlots: MAX_TG_SLOTS });
+        }
+        continue;
+      }
+
+      if (cur.slots.length >= MAX_TG_SLOTS) {
+        return json({ ok: true, acquired: false, retryAfterSec: 8, activeSlots: cur.slots.length, maxSlots: MAX_TG_SLOTS });
+      }
+      const sinceLast = now - cur.lastAcquireAt;
+      if (cur.slots.length > 0 && sinceLast < TG_LOGIN_STAGGER_MS) {
+        const waitSec = Math.max(2, Math.ceil((TG_LOGIN_STAGGER_MS - sinceLast) / 1000));
+        return json({ ok: true, acquired: false, retryAfterSec: waitSec, activeSlots: cur.slots.length, maxSlots: MAX_TG_SLOTS });
+      }
+
+      const nextSlots = [...cur.slots, { holder: jid, expiresAt: now + ttlMs }];
+      const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: now });
+      const upd = await env.DB.prepare(
+        "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
+      )
+        .bind(nextJson, nowIso(), rawVal)
+        .run();
+      if (Number(upd.meta?.changes || 0) > 0) {
+        return json({ ok: true, acquired: true, retryAfterSec: 0, activeSlots: nextSlots.length, maxSlots: MAX_TG_SLOTS });
+      }
+    }
+    return json({ ok: true, acquired: false, retryAfterSec: 4 });
   }
 
   // POST /api/webhook/inspect
@@ -645,9 +708,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       return await handleWebhook(ctx, path);
     }
 
-    // 1b. Telegram Bot webhook (verified via X-Telegram-Bot-Api-Secret-Token + strict owner ID + private DM)
+    // 1b. Telegram Bot webhook (verified via X-Telegram-Bot-Api-Secret-Token + strict owner/allowlist private DM)
     if (path === '/api/telegram/webhook' && request.method === 'POST') {
       return await handleTelegramWebhook(env, request, {
+        waitUntil: (p) => ctx.waitUntil(p),
         reconcileActiveJobs,
         purgeCompletedRuns: async (e) => {
           const r = await purgeCompletedWorkflowRuns(e, { maxAgeHours: 0, limit: 50 });

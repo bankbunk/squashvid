@@ -141,6 +141,7 @@ export interface TgUpdate {
 }
 
 export interface TelegramRuntimeHooks {
+  waitUntil?: (promise: Promise<unknown>) => void;
   reconcileActiveJobs: (env: Env) => Promise<void>;
   purgeCompletedRuns: (env: Env) => Promise<{ deleted: number; failed: number; remaining: number }>;
   listCustomPresets: (env: Env) => Promise<PresetDefinition[]>;
@@ -281,15 +282,50 @@ function extFromMime(mime?: string): string {
   return '.mp4';
 }
 
+let credsCache: { botToken: string; ownerId: string; webhookSecret: string; at: number } | null = null;
+let allowedUsersCache: { list: TelegramAllowedUser[]; at: number } | null = null;
+
 export async function resolveTelegramCreds(
   env: Env,
   existingSettings?: AppSettings,
 ): Promise<{ botToken: string; ownerId: string; webhookSecret: string }> {
+  if (!existingSettings && credsCache && Date.now() - credsCache.at < 60_000) {
+    return { botToken: credsCache.botToken, ownerId: credsCache.ownerId, webhookSecret: credsCache.webhookSecret };
+  }
+  // Fast zero-D1 path when Vercel secrets are configured (still allows settings override on cold start)
+  if (!existingSettings && env.TG_BOT_TOKEN && env.TG_OWNER_ID && env.TG_WEBHOOK_SECRET) {
+    const out = {
+      botToken: env.TG_BOT_TOKEN.trim(),
+      ownerId: env.TG_OWNER_ID.trim(),
+      webhookSecret: env.TG_WEBHOOK_SECRET.trim(),
+    };
+    credsCache = { ...out, at: Date.now() };
+    return out;
+  }
   const settings = existingSettings || (await getAppSettings(env));
   const botToken = (settings.telegramBotToken || env.TG_BOT_TOKEN || '').trim();
   const ownerId = (settings.telegramChatId || env.TG_OWNER_ID || '').trim();
   const webhookSecret = (env.TG_WEBHOOK_SECRET || '').trim();
+  credsCache = { botToken, ownerId, webhookSecret, at: Date.now() };
   return { botToken, ownerId, webhookSecret };
+}
+
+async function setMessageReaction(botToken: string, chatId: string, messageId: number, emoji: string): Promise<void> {
+  await tgApi(botToken, 'setMessageReaction', {
+    chat_id: chatId,
+    message_id: messageId,
+    reaction: [{ type: 'emoji', emoji }],
+    is_big: false,
+  }).catch(() => {});
+}
+
+function runBackground(hooks: TelegramRuntimeHooks, task: () => Promise<void>): Promise<void> {
+  const safe = task().catch(() => {});
+  if (hooks.waitUntil) {
+    hooks.waitUntil(safe);
+    return Promise.resolve();
+  }
+  return safe;
 }
 
 export async function tgApi<T = unknown>(
@@ -357,13 +393,22 @@ export function normalizeTelegramUserId(raw: string): string | null {
   return clean;
 }
 
-export async function listTelegramAllowedUsers(env: Env): Promise<TelegramAllowedUser[]> {
+export async function listTelegramAllowedUsers(env: Env, skipCache = false): Promise<TelegramAllowedUser[]> {
+  if (!skipCache && allowedUsersCache && Date.now() - allowedUsersCache.at < 15_000) {
+    return allowedUsersCache.list.map((u) => ({ ...u }));
+  }
   const row = await env.DB.prepare('SELECT value_json FROM settings WHERE key = ?')
     .bind(ALLOWED_USERS_KEY)
     .first<{ value_json: string }>();
-  if (!row) return [];
+  if (!row) {
+    allowedUsersCache = { list: [], at: Date.now() };
+    return [];
+  }
   const raw = safeJsonParse<unknown[]>(row.value_json, []);
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) {
+    allowedUsersCache = { list: [], at: Date.now() };
+    return [];
+  }
   const out: TelegramAllowedUser[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
@@ -382,6 +427,7 @@ export async function listTelegramAllowedUsers(env: Env): Promise<TelegramAllowe
       lastSeenAt: typeof u.lastSeenAt === 'string' && u.lastSeenAt ? u.lastSeenAt : undefined,
     });
   }
+  allowedUsersCache = { list: out.map((u) => ({ ...u })), at: Date.now() };
   return out;
 }
 
@@ -432,6 +478,7 @@ export async function addTelegramAllowedUser(
     current.push(saved);
   }
   await saveSettingKey(env, ALLOWED_USERS_KEY, current);
+  allowedUsersCache = { list: current.map((u) => ({ ...u })), at: Date.now() };
   return { ok: true, user: saved, users: current };
 }
 
@@ -450,6 +497,7 @@ export async function removeTelegramAllowedUser(
   const removed = next.length !== current.length;
   if (removed) {
     await saveSettingKey(env, ALLOWED_USERS_KEY, next);
+    allowedUsersCache = { list: next.map((u) => ({ ...u })), at: Date.now() };
   }
   return { ok: true, removed, users: next };
 }
@@ -1024,13 +1072,32 @@ export async function dispatchTelegramInbox(
 // Panel Rendering Helpers
 // ---------------------------------------------------------------------------
 
+async function removeDuplicateInboxItems(env: Env, chatId: string): Promise<number> {
+  await ensureTelegramInboxTable(env);
+  const res = await env.DB.prepare(
+    "UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued' AND chat_id = ? AND is_duplicate = 1",
+  )
+    .bind(String(chatId))
+    .run();
+  return Number(res.meta?.changes || 0);
+}
+
+async function countActiveJobs(env: Env): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM jobs WHERE status NOT IN ('completed','failed','cancelled')",
+  ).first<{ n: number }>();
+  return Number(row?.n || 0);
+}
+
 function buildMainPanel(
   items: TelegramInboxItem[],
   state: TelegramBotState,
   allPresets: PresetDefinition[],
   notice?: string,
+  activeJobCount = 0,
 ): { text: string; keyboard: TgInlineButton[][] } {
   const { preset, config, tuned } = resolveEffectiveConfig(state, allPresets);
+  const dupCount = items.filter((it) => it.is_duplicate).length;
   const lines: string[] = [];
   lines.push(`🎬 <b>Squash Inbox</b>${items.length ? ` · <b>${items.length}</b> queued` : ' · <i>empty</i>'}`);
   if (notice) lines.push(`<i>${escHtml(notice)}</i>`);
@@ -1038,18 +1105,19 @@ function buildMainPanel(
 
   if (items.length === 0) {
     lines.push('Forward/send any <b>video</b> (up to 2 GB free / 4 GB Premium), <b>.torrent</b>, or paste <b>URLs</b> (Gofile, Pixeldrain, yt-dlp, direct).');
-    lines.push('<i>Tip: Reply to any queued video to rename it, or paste <code>url | Custom Name</code>.</i>');
+    lines.push('<i>Tip: Multi-select &amp; forward as many videos as you want — Squash silently reacts 👍 (🔁 on duplicates) and posts one Start panel at the bottom once your batch lands.</i>');
   } else {
     let totalBytes = 0;
     let totalEstOut = 0;
     let totalEstMin = 0;
     let haveEstCount = 0;
-    const shown = items.slice(0, 12);
+    const maxVisible = items.length > 10 ? 8 : 10;
+    const shown = items.slice(0, maxVisible);
     shown.forEach((it, idx) => {
-      const icon = it.kind === 'media' ? '📹' : it.source_type === 'torrent' || it.source_type === 'magnet' ? '🧲' : '🔗';
+      const icon = it.is_duplicate ? '🔁' : it.kind === 'media' ? '📹' : it.source_type === 'torrent' || it.source_type === 'magnet' ? '🧲' : '🔗';
       const label = it.custom_name
-        ? `<b>${escHtml(trunc(it.custom_name, 34))}</b> <i>(renamed)</i>`
-        : escHtml(trunc(it.title, 38));
+        ? `<b>${escHtml(trunc(it.custom_name, 30))}</b> ✏️`
+        : escHtml(trunc(it.title, 34));
       const metaParts: string[] = [];
       if (it.size_bytes) {
         metaParts.push(fmtSize(it.size_bytes));
@@ -1061,7 +1129,7 @@ function buildMainPanel(
         totalEstMin += estimateEncodeMinutes(config, it.duration_sec, 4);
         haveEstCount++;
       }
-      if (it.is_duplicate) metaParts.push('⚠️dup');
+      if (it.is_duplicate) metaParts.push('dup');
       const meta = metaParts.length ? ` <code>[${metaParts.join(' · ')}]</code>` : '';
       lines.push(`${idx + 1}. ${icon} ${label}${meta}`);
     });
@@ -1074,7 +1142,7 @@ function buildMainPanel(
           haveEstCount++;
         }
       }
-      lines.push(`<i>…and ${items.length - shown.length} more queued</i>`);
+      lines.push(`<i>…and ${items.length - shown.length} more queued (tap ✏️ Items to browse/rename)</i>`);
     }
     const totParts: string[] = [];
     if (totalBytes > 0) totParts.push(`In: <b>${fmtSize(totalBytes)}</b>`);
@@ -1084,6 +1152,7 @@ function buildMainPanel(
       const wallEst = Math.max(1, Math.ceil(totalEstMin / Math.max(1, effPar)));
       totParts.push(`~${wallEst}m wall`);
     }
+    if (dupCount > 0) totParts.push(`⚠️ <b>${dupCount} dup${dupCount === 1 ? '' : 's'}</b>`);
     if (totParts.length) lines.push(`\n📦 ${totParts.join(' · ')}`);
   }
 
@@ -1101,6 +1170,14 @@ function buildMainPanel(
     const startLabel =
       items.length === 1 ? '▶️ Start Compression (1 item)' : `▶️ Start Batch (${items.length} items)`;
     kb.push([{ text: startLabel, callback_data: 'p:go' }]);
+    if (dupCount > 0) {
+      kb.push([
+        {
+          text: `🧹 Remove ${dupCount} Duplicate${dupCount === 1 ? '' : 's'}`,
+          callback_data: 'p:rmdups',
+        },
+      ]);
+    }
   }
   kb.push([
     { text: '📁 Album', callback_data: 'p:alb:0' },
@@ -1118,7 +1195,7 @@ function buildMainPanel(
   }
   kb.push(row3);
   kb.push([
-    { text: '📊 Live Jobs', callback_data: 'p:stat' },
+    { text: activeJobCount > 0 ? `📊 Live Jobs (${activeJobCount})` : '📊 Live Jobs', callback_data: 'p:stat' },
     { text: '📜 Recent', callback_data: 'p:recent' },
   ]);
 
@@ -1366,11 +1443,11 @@ function buildItemsMenu(items: TelegramInboxItem[], page: number): { text: strin
 }
 
 async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgInlineButton[][] }> {
-  const { results: active } = await env.DB.prepare(
+  const { results: allActive } = await env.DB.prepare(
     `SELECT id, title, status, stage_label, progress_pct, speed_text, eta_sec, album_name, input_size_bytes
      FROM jobs
      WHERE status NOT IN ('completed','failed','cancelled')
-     ORDER BY created_at DESC LIMIT 8`,
+     ORDER BY progress_pct DESC, created_at ASC LIMIT 60`,
   ).all<Record<string, unknown>>();
 
   const { results: recentFailed } = await env.DB.prepare(
@@ -1380,29 +1457,73 @@ async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgIn
      ORDER BY updated_at DESC LIMIT 3`,
   ).all<Record<string, unknown>>();
 
-  const lines: string[] = ['📊 <b>Live Squash Status</b>', ''];
+  const active = allActive || [];
+  const hhmmss = new Date().toISOString().slice(11, 19);
+  const lines: string[] = [`📊 <b>Live Squash Status</b> · <code>${hhmmss} UTC</code>`, ''];
   const kb: TgInlineButton[][] = [];
 
-  if (!active?.length) {
+  if (!active.length) {
     lines.push('✅ <i>No active jobs running right now.</i>');
   } else {
-    lines.push(`<b>Active (${active.length}):</b>`);
+    let nUp = 0;
+    let nEnc = 0;
+    let nDl = 0;
+    let nWait = 0;
     for (const j of active) {
+      const st = String(j.status || '');
+      const lbl = String(j.stage_label || '').toLowerCase();
+      if (st === 'uploading') nUp++;
+      else if (st === 'encoding' || st === 'splitting' || st === 'probing') nEnc++;
+      else if (st === 'downloading' && !lbl.includes('waiting')) nDl++;
+      else nWait++;
+    }
+    const pills = [
+      nUp ? `☁️ ${nUp} uploading` : '',
+      nEnc ? `🎬 ${nEnc} encoding` : '',
+      nDl ? `⬇️ ${nDl} downloading` : '',
+      nWait ? `⏳ ${nWait} waiting` : '',
+    ].filter(Boolean);
+    lines.push(`<b>⚡ ${active.length} Active</b>${pills.length ? ` · ${pills.join(' · ')}` : ''}`);
+
+    // Show furthest-along / actively working jobs at the top
+    const stageRank = (j: Record<string, unknown>): number => {
+      const st = String(j.status || '');
+      const lbl = String(j.stage_label || '').toLowerCase();
+      if (st === 'uploading') return 5;
+      if (st === 'encoding' || st === 'splitting') return 4;
+      if (st === 'probing') return 3;
+      if (st === 'downloading' && !lbl.includes('waiting')) return 2;
+      return 1;
+    };
+    const sorted = [...active].sort((a, b) => stageRank(b) - stageRank(a) || Number(b.progress_pct || 0) - Number(a.progress_pct || 0));
+    const shown = sorted.slice(0, 8);
+    for (const j of shown) {
       const pct = Number(j.progress_pct || 0);
+      const lbl = String(j.stage_label || '');
+      const shortStage = lbl.toLowerCase().includes('waiting') ? 'waiting slot' : String(j.status);
       const spd = j.speed_text ? ` · ${j.speed_text}` : '';
       const eta = j.eta_sec ? ` · ETA ${fmtDur(Number(j.eta_sec))}` : '';
-      const alb = j.album_name ? ` · 📁 ${escHtml(trunc(String(j.album_name), 20))}` : '';
+      const alb = j.album_name ? ` · 📁 ${escHtml(trunc(String(j.album_name), 18))}` : '';
       lines.push(
-        `• <b>${escHtml(trunc(String(j.title), 36))}</b>\n` +
-          `  <code>[${fmtBar(pct)}] ${pct.toFixed(0)}%</code> ${escHtml(String(j.status))}${escHtml(spd)}${escHtml(eta)}${alb}`,
+        `• <b>${escHtml(trunc(String(j.title), 34))}</b>\n` +
+          `  <code>[${fmtBar(pct)}] ${pct.toFixed(0)}%</code> ${escHtml(shortStage)}${escHtml(spd)}${escHtml(eta)}${alb}`,
       );
       const jid = String(j.id);
-      if (kb.length < 4) {
+      if (kb.length < 3) {
         kb.push([
           { text: `📁 Move: ${trunc(String(j.title), 14)}`, callback_data: `p:move:${jid}:0` },
           { text: '🛑 Cancel', callback_data: `p:cancel:${jid}` },
         ]);
       }
+    }
+    if (sorted.length > shown.length) {
+      lines.push(`<i>…and ${sorted.length - shown.length} more active/waiting</i>`);
+    }
+    if (active.length > 1) {
+      kb.push([
+        { text: `📁 Move All (${active.length}) Album`, callback_data: 'p:moveall:0' },
+        { text: `🛑 Cancel All (${active.length})`, callback_data: 'p:canall' },
+      ]);
     }
   }
 
@@ -1528,21 +1649,50 @@ async function claimLatestPanel(
 }
 
 /**
- * Brief settle delay for multi-file forward bursts / Telegram media groups.
- * Returns false if a newer queued message already arrived for this chat so only
- * the LAST message in a burst posts a single Start panel below all videos.
+ * Adaptive sliding silence window for multi-file forward bursts / Telegram albums.
+ * Because Vercel returns HTTP 200 immediately and runs this in waitUntil(), Telegram
+ * delivers all 20 forwarded videos back-to-back (~200 ms apart). Every earlier video
+ * sees `max_mid > myMessageId` and exits silently; ONLY the very last video waits for
+ * ~2 seconds of silence and posts ONE crisp Start panel at the bottom.
  */
-async function waitIfBurstSuperseded(env: Env, chatId: string, myMessageId: number, delayMs = 550): Promise<boolean> {
-  if (delayMs > 0) {
-    await new Promise((r) => setTimeout(r, delayMs));
+async function waitForBurstQuiet(
+  env: Env,
+  chatId: string,
+  myMessageId: number,
+  opts: { isBurstHint: boolean; checkMaxAgainstSelf?: boolean },
+): Promise<boolean> {
+  const initialMs = opts.isBurstHint ? 1700 : 900;
+  const requiredQuietMs = opts.isBurstHint ? 2100 : 900;
+  await new Promise((r) => setTimeout(r, initialMs));
+
+  for (let pass = 0; pass < 4; pass++) {
+    const row = await env.DB.prepare(
+      "SELECT MAX(message_id) AS max_mid, MAX(created_at) AS max_ts, COUNT(*) AS cnt FROM telegram_inbox WHERE chat_id = ? AND status = 'queued'",
+    )
+      .bind(chatId)
+      .first<{ max_mid: number | null; max_ts: string | null; cnt: number }>();
+    const maxMid = Number(row?.max_mid || 0);
+    if (opts.checkMaxAgainstSelf !== false && maxMid > myMessageId) {
+      return true; // Superseded by a newer message in the same burst — exit quietly!
+    }
+    const cnt = Number(row?.cnt || 0);
+    const quietNeed = cnt >= 2 || opts.isBurstHint ? Math.max(requiredQuietMs, 2000) : requiredQuietMs;
+    const latestMs = row?.max_ts ? Date.parse(row.max_ts) : 0;
+    const elapsed = latestMs ? Date.now() - latestMs : quietNeed;
+    if (elapsed >= quietNeed) {
+      return false; // Silence confirmed — this is the final message of the burst!
+    }
+    const waitMore = Math.max(250, Math.min(1800, quietNeed - elapsed + 150));
+    await new Promise((r) => setTimeout(r, waitMore));
   }
-  const row = await env.DB.prepare(
+
+  // Final check after sliding wait
+  const last = await env.DB.prepare(
     "SELECT MAX(message_id) AS max_mid FROM telegram_inbox WHERE chat_id = ? AND status = 'queued'",
   )
     .bind(chatId)
     .first<{ max_mid: number | null }>();
-  const maxMid = Number(row?.max_mid || 0);
-  return maxMid > myMessageId;
+  return opts.checkMaxAgainstSelf !== false && Number(last?.max_mid || 0) > myMessageId;
 }
 
 async function showOrEditPanel(
@@ -1551,7 +1701,7 @@ async function showOrEditPanel(
   chatId: string,
   state: TelegramBotState,
   view: { text: string; keyboard: TgInlineButton[][] },
-  opts?: { forceNew?: boolean; editMessageId?: number },
+  opts?: { forceNew?: boolean; editMessageId?: number; silent?: boolean },
 ): Promise<void> {
   const payloadBase = {
     chat_id: chatId,
@@ -1579,7 +1729,10 @@ async function showOrEditPanel(
 
   // Spawn fresh panel at the bottom of the chat and atomically delete any previous panel
   const fallbackPrevId = state.panelMessageId;
-  const sent = await tgApi<{ message_id: number }>(botToken, 'sendMessage', payloadBase);
+  const sent = await tgApi<{ message_id: number }>(botToken, 'sendMessage', {
+    ...payloadBase,
+    ...(opts?.silent ? { disable_notification: true } : {}),
+  });
   if (sent.ok && sent.result?.message_id) {
     const newId = sent.result.message_id;
     const claim = await claimLatestPanel(env, chatId, newId, fallbackPrevId);
@@ -1963,46 +2116,46 @@ async function handleMessage(
   isOwner = true,
   realOwnerId = ownerId,
 ): Promise<void> {
-  const state = await getBotState(env, ownerId, isOwner);
-  state.lastMessageId = msg.message_id;
-  const customPresets = await hooks.listCustomPresets(env);
-  const allPresets = [...BUILTIN_PRESETS, ...customPresets];
   const text = (msg.text || '').trim();
 
   // 1. Incoming media (video, video document, audio, archive, .torrent)
+  // Fast-path BEFORE reading botState/presets so 20-video forward bursts return HTTP 200 in ~200ms!
   const mediaInfo = extractMediaFromMessage(msg);
   if (mediaInfo) {
     if (!mediaInfo.isSupported) {
-      await tgApi(botToken, 'sendMessage', {
-        chat_id: ownerId,
-        reply_to_message_id: msg.message_id,
-        text: `ℹ️ Skipped unsupported file <code>${escHtml(trunc(mediaInfo.fileName, 60))}</code>. Send a video, audio, archive (.zip/.7z/.rar), or .torrent file.`,
-        parse_mode: 'HTML',
+      await runBackground(hooks, async () => {
+        await tgApi(botToken, 'sendMessage', {
+          chat_id: ownerId,
+          reply_to_message_id: msg.message_id,
+          text: `ℹ️ Skipped unsupported file <code>${escHtml(trunc(mediaInfo.fileName, 60))}</code>. Send a video, audio, archive (.zip/.7z/.rar), or .torrent file.`,
+          parse_mode: 'HTML',
+        });
       });
       return;
     }
 
     const sz = typeof mediaInfo.media.file_size === 'number' ? mediaInfo.media.file_size : null;
     if (sz && sz > MAX_TG_FILE_BYTES) {
-      await tgApi(botToken, 'sendMessage', {
-        chat_id: ownerId,
-        reply_to_message_id: msg.message_id,
-        text: `⚠️ File exceeds Telegram's 4 GB limit (${fmtSize(sz)}). Upload to Gofile and paste the link here instead.`,
-      });
-      return;
-    }
-
-    const currentInbox = await listTelegramInbox(env, ownerId);
-    if (currentInbox.length >= MAX_INBOX_ITEMS) {
-      await tgApi(botToken, 'sendMessage', {
-        chat_id: ownerId,
-        text: `⚠️ Inbox full (${MAX_INBOX_ITEMS} items max). Start or clear the current batch first.`,
+      await runBackground(hooks, async () => {
+        await tgApi(botToken, 'sendMessage', {
+          chat_id: ownerId,
+          reply_to_message_id: msg.message_id,
+          text: `⚠️ File exceeds Telegram's 4 GB limit (${fmtSize(sz)}). Upload to Gofile and paste the link here instead.`,
+        });
       });
       return;
     }
 
     // Handle .torrent files right inside Vercel via standard Bot API getFile
     if (mediaInfo.isTorrent) {
+      const currentInbox = await listTelegramInbox(env, ownerId);
+      if (currentInbox.length >= MAX_INBOX_ITEMS) {
+        await tgApi(botToken, 'sendMessage', {
+          chat_id: ownerId,
+          text: `⚠️ Inbox full (${MAX_INBOX_ITEMS} items max). Start or clear the current batch first.`,
+        });
+        return;
+      }
       if (sz && sz > 18_000_000) {
         await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: '⚠️ .torrent file too large (>18 MB).' });
         return;
@@ -2018,11 +2171,11 @@ async function handleMessage(
       const inspId = randomId('insp');
       const torrentUri = `torrent://${inspId}/${encodeURIComponent(parsed.name || mediaInfo.fileName)}`;
       const ts = nowIso();
-      await env.DB.prepare(
-        `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
-         VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`,
-      )
-        .bind(
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
+           VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`,
+        ).bind(
           inspId,
           torrentUri,
           parsed.name || mediaInfo.fileName,
@@ -2031,16 +2184,12 @@ async function handleMessage(
           parsed.totalSizeBytes,
           ts,
           ts,
-        )
-        .run();
-
-      const itemId = randomId('tgi');
-      await env.DB.prepare(
-        `INSERT INTO telegram_inbox (id, kind, chat_id, message_id, file_unique_id, source_url, source_type, title, size_bytes, inspection_id, status, created_at)
-         VALUES (?, 'url', ?, ?, ?, ?, 'torrent', ?, ?, ?, 'queued', ?)`,
-      )
-        .bind(
-          itemId,
+        ),
+        env.DB.prepare(
+          `INSERT INTO telegram_inbox (id, kind, chat_id, message_id, file_unique_id, source_url, source_type, title, size_bytes, inspection_id, status, created_at)
+           VALUES (?, 'url', ?, ?, ?, ?, 'torrent', ?, ?, ?, 'queued', ?)`,
+        ).bind(
+          randomId('tgi'),
           ownerId,
           msg.message_id,
           mediaInfo.media.file_unique_id,
@@ -2049,29 +2198,97 @@ async function handleMessage(
           parsed.totalSizeBytes,
           inspId,
           ts,
-        )
-        .run();
+        ),
+      ]);
 
-      if (await waitIfBurstSuperseded(env, ownerId, msg.message_id, 450)) return;
-      const freshState = await getBotState(env, ownerId, isOwner);
-      const updated = await listTelegramInbox(env, ownerId);
-      const view = buildMainPanel(updated, freshState, allPresets, `🧲 Added torrent (${parsed.files.length} files, ${fmtSize(parsed.totalSizeBytes)})`);
-      await showOrEditPanel(env, botToken, ownerId, freshState, view, { forceNew: true });
+      await runBackground(hooks, async () => {
+        await setMessageReaction(botToken, ownerId, msg.message_id, '👍');
+        if (await waitForBurstQuiet(env, ownerId, msg.message_id, { isBurstHint: true })) return;
+        const [freshState, customPresets, updated, activeCnt] = await Promise.all([
+          getBotState(env, ownerId, isOwner),
+          hooks.listCustomPresets(env),
+          listTelegramInbox(env, ownerId),
+          countActiveJobs(env),
+        ]);
+        const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+        const view = buildMainPanel(
+          updated,
+          freshState,
+          allPresets,
+          `🧲 Added torrent (${parsed.files.length} files, ${fmtSize(parsed.totalSizeBytes)})`,
+          activeCnt,
+        );
+        await showOrEditPanel(env, botToken, ownerId, freshState, view, { forceNew: true, silent: true });
+      });
       return;
     }
 
-    // Deduplicate against already-queued inbox items (same message or exact same file_unique_id)
-    const alreadyQueued = currentInbox.find(
+    // Ultra-fast 1-batch D1 check (queued inbox + completed duplicate check in ONE HTTP round-trip!)
+    const uniqHash = await sha256Hex(`tg:uniq:${mediaInfo.media.file_unique_id}`);
+    const batchRes = await env.DB.batch([
+      env.DB.prepare(
+        "SELECT id, message_id, file_unique_id, title, created_at FROM telegram_inbox WHERE chat_id = ? AND status = 'queued' ORDER BY created_at DESC LIMIT ?",
+      ).bind(ownerId, MAX_INBOX_ITEMS),
+      env.DB.prepare(
+        `SELECT j.album_url,
+                (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
+         FROM jobs j
+         WHERE j.source_url_hash = ? AND j.status = 'completed'
+         ORDER BY j.completed_at DESC LIMIT 1`,
+      ).bind(uniqHash),
+    ]);
+    const queuedRows = (batchRes[0]?.results || []) as Array<{
+      id: string;
+      message_id: number;
+      file_unique_id: string | null;
+      title: string;
+      created_at: string;
+    }>;
+    const dupRow = (batchRes[1]?.results?.[0] || null) as { album_url: string | null; first_url: string | null } | null;
+
+    if (queuedRows.length >= MAX_INBOX_ITEMS) {
+      await runBackground(hooks, async () => {
+        await tgApi(botToken, 'sendMessage', {
+          chat_id: ownerId,
+          text: `⚠️ Inbox full (${MAX_INBOX_ITEMS} items max). Start or clear the current batch first.`,
+        });
+      });
+      return;
+    }
+
+    const isForwarded = Boolean(msg.forward_origin || msg.forward_date || msg.forward_from || msg.forward_from_chat);
+    const hadRecentItem = queuedRows.length > 0 && Date.now() - Date.parse(queuedRows[0].created_at) < 12_000;
+    const isBurstHint = isForwarded || Boolean(msg.media_group_id) || hadRecentItem;
+
+    // Deduplicate against already-queued inbox items
+    const alreadyQueued = queuedRows.find(
       (it) => it.message_id === msg.message_id || (it.file_unique_id && it.file_unique_id === mediaInfo.media.file_unique_id),
     );
     if (alreadyQueued) {
-      const view = buildMainPanel(currentInbox, state, allPresets, `ℹ️ Already in inbox: ${trunc(alreadyQueued.title, 32)}`);
-      await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
+      await runBackground(hooks, async () => {
+        await setMessageReaction(botToken, ownerId, msg.message_id, '👌');
+        if (await waitForBurstQuiet(env, ownerId, msg.message_id, { isBurstHint: true })) return;
+        const [freshState, customPresets, updated, activeCnt] = await Promise.all([
+          getBotState(env, ownerId, isOwner),
+          hooks.listCustomPresets(env),
+          listTelegramInbox(env, ownerId),
+          countActiveJobs(env),
+        ]);
+        const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+        const view = buildMainPanel(
+          updated,
+          freshState,
+          allPresets,
+          `👌 Already in inbox: ${trunc(alreadyQueued.title, 32)}`,
+          activeCnt,
+        );
+        await showOrEditPanel(env, botToken, ownerId, freshState, view, { forceNew: true, silent: true });
+      });
       return;
     }
 
-    const dup = await checkDuplicate(env, `tg:uniq:${mediaInfo.media.file_unique_id}`);
-    const isForwarded = Boolean(msg.forward_origin || msg.forward_date || msg.forward_from || msg.forward_from_chat);
+    const isDup = Boolean(dupRow);
+    const dupUrl = dupRow ? dupRow.first_url || dupRow.album_url || null : null;
     const rawCaption = (msg.caption || '').trim();
     // Auto-use short clean single-line captions as custom rename ONLY on direct (non-forwarded) uploads
     const autoCustomName =
@@ -2107,64 +2324,62 @@ async function handleMessage(
         typeof mediaInfo.media.duration === 'number' ? mediaInfo.media.duration : null,
         typeof mediaInfo.media.width === 'number' ? mediaInfo.media.width : null,
         typeof mediaInfo.media.height === 'number' ? mediaInfo.media.height : null,
-        dup.isDup ? 1 : 0,
-        dup.url,
+        isDup ? 1 : 0,
+        dupUrl,
         nowIso(),
       )
       .run();
 
-    // Auto-start immediately ONLY when user explicitly enabled /autostart and not sending a media group
-    if (state.autoStart && !msg.media_group_id && !(state.albumMode === 'create_new' && !state.newAlbumName.trim())) {
-      const { preset, config } = resolveEffectiveConfig(state, allPresets);
-      const launched = await dispatchTelegramInbox(env, {
-        itemIds: [itemId],
-        presetId: preset.id,
-        presetName: preset.name,
-        config,
-        albumMode: state.albumMode,
-        albumId: state.albumId || null,
-        albumName: state.albumName || null,
-        albumUrl: state.albumUrl || null,
-        newAlbumName: state.newAlbumName || null,
-        newAlbumPublic: state.newAlbumPublic,
-        maxParallel: MAX_PARALLEL_RUNNERS,
-        rememberCreatedAlbumInBot: true,
-        replyToMessageId: msg.message_id,
-        chatId: ownerId,
-        isOwner,
-      });
-      await tgApi(botToken, 'sendMessage', {
-        chat_id: ownerId,
-        reply_to_message_id: msg.message_id,
-        text: `🚀 <b>Auto-started:</b> ${escHtml(launched.titles[0])}\n🎛 ${escHtml(preset.name)} · ${albumSummaryText(state)}\n📤 ${deliveryBadge(state.delivery)}`,
-        parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: [[{ text: '📊 Live Status', callback_data: 'p:stat' }]] },
-      });
-      return;
-    }
+    // Return HTTP 200 to Telegram IMMEDIATELY so all remaining forwards arrive in ~200ms each!
+    // Reaction + sliding burst settle + ONE bottom panel run cleanly in Vercel waitUntil().
+    await runBackground(hooks, async () => {
+      await setMessageReaction(botToken, ownerId, msg.message_id, isDup ? '🔁' : '👍');
 
-    // Collapse rapid multi-select forward bursts / media groups so ONLY the last message posts one panel at the very bottom
-    if (await waitIfBurstSuperseded(env, ownerId, msg.message_id, msg.media_group_id ? 700 : 550)) {
-      return;
-    }
+      if (await waitForBurstQuiet(env, ownerId, msg.message_id, { isBurstHint })) {
+        return; // Newer forward arrived — stay 100% silent (zero flicker!)
+      }
 
-    const freshState = await getBotState(env, ownerId, isOwner);
-    freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
-    const updated = await listTelegramInbox(env, ownerId);
-    const recentBurstCount = updated.filter((it) => Date.now() - Date.parse(it.created_at) <= 4_000).length;
-    const note = dup.isDup
-      ? `⚠️ Note: "${trunc(mediaInfo.fileName, 26)}" was compressed before.`
-      : autoCustomName
-        ? `✏️ Added & renamed → ${trunc(autoCustomName, 30)}`
-        : recentBurstCount > 1
-          ? `➕ Queued ${recentBurstCount} files (${updated.length} total)`
-          : `➕ Queued ${trunc(mediaInfo.fileName, 34)}`;
-    const view = buildMainPanel(updated, freshState, allPresets, note);
-    await showOrEditPanel(env, botToken, ownerId, freshState, view, { forceNew: true });
+      const [freshState, customPresets, updated, activeCnt] = await Promise.all([
+        getBotState(env, ownerId, isOwner),
+        hooks.listCustomPresets(env),
+        listTelegramInbox(env, ownerId),
+        countActiveJobs(env),
+      ]);
+      const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+      freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
+
+      // If /autostart is ON, bundle the entire settled burst into 1 parallel batch!
+      if (
+        freshState.autoStart &&
+        updated.length > 0 &&
+        !(freshState.albumMode === 'create_new' && !freshState.newAlbumName.trim())
+      ) {
+        await triggerBotBatchStart(env, botToken, ownerId, freshState, allPresets, { forceNew: true });
+        return;
+      }
+
+      const recentBurstCount = updated.filter((it) => Date.now() - Date.parse(it.created_at) <= 15_000).length;
+      const dupInInbox = updated.filter((it) => it.is_duplicate).length;
+      const note =
+        recentBurstCount > 1
+          ? `✅ Caught ${recentBurstCount} files${dupInInbox ? ` (${dupInInbox} dup — tap Remove below)` : ''}`
+          : isDup
+            ? `🔁 Duplicate: "${trunc(mediaInfo.fileName, 26)}" was compressed before.`
+            : autoCustomName
+              ? `✏️ Added & renamed → ${trunc(autoCustomName, 30)}`
+              : `➕ Queued ${trunc(mediaInfo.fileName, 34)}`;
+      const view = buildMainPanel(updated, freshState, allPresets, note, activeCnt);
+      await showOrEditPanel(env, botToken, ownerId, freshState, view, { forceNew: true, silent: true });
+    });
     return;
   }
 
   if (!text) return;
+
+  const state = await getBotState(env, ownerId, isOwner);
+  state.lastMessageId = msg.message_id;
+  const customPresets = await hooks.listCustomPresets(env);
+  const allPresets = [...BUILTIN_PRESETS, ...customPresets];
 
   // 2. Slash Commands (always clear pending input state)
   if (text.startsWith('/')) {
@@ -2174,8 +2389,8 @@ async function handleMessage(
     state.awaitingInput = null;
 
     if (cmd === '/start' || cmd === '/menu' || cmd === '/panel' || cmd === '/inbox') {
-      const items = await listTelegramInbox(env, ownerId);
-      const view = buildMainPanel(items, state, allPresets);
+      const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+      const view = buildMainPanel(items, state, allPresets, undefined, activeCnt);
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
     }
@@ -2492,52 +2707,33 @@ async function handleMessage(
       addedIds.push(id);
     }
 
-    if (
-      addedIds.length === 1 &&
-      urls.length === 1 &&
-      state.autoStart &&
-      !(state.albumMode === 'create_new' && !state.newAlbumName.trim())
-    ) {
-      const { preset, config } = resolveEffectiveConfig(state, allPresets);
-      const launched = await dispatchTelegramInbox(env, {
-        itemIds: addedIds,
-        presetId: preset.id,
-        presetName: preset.name,
-        config,
-        albumMode: state.albumMode,
-        albumId: state.albumId || null,
-        albumName: state.albumName || null,
-        albumUrl: state.albumUrl || null,
-        newAlbumName: state.newAlbumName || null,
-        newAlbumPublic: state.newAlbumPublic,
-        maxParallel: MAX_PARALLEL_RUNNERS,
-        rememberCreatedAlbumInBot: true,
-        replyToMessageId: msg.message_id,
-        chatId: ownerId,
-        isOwner,
+    await runBackground(hooks, async () => {
+      await setMessageReaction(botToken, ownerId, msg.message_id, addedIds.length > 0 ? '👍' : '👌');
+      if (addedIds.length > 0 && (await waitForBurstQuiet(env, ownerId, msg.message_id, { isBurstHint: false }))) {
+        return;
+      }
+      const [freshState, updated, activeCnt] = await Promise.all([
+        getBotState(env, ownerId, isOwner),
+        listTelegramInbox(env, ownerId),
+        countActiveJobs(env),
+      ]);
+      freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
+      if (
+        freshState.autoStart &&
+        updated.length > 0 &&
+        !(freshState.albumMode === 'create_new' && !freshState.newAlbumName.trim())
+      ) {
+        await triggerBotBatchStart(env, botToken, ownerId, freshState, allPresets, { forceNew: true });
+        return;
+      }
+      const note =
+        addedIds.length > 0
+          ? `🔗 Added ${addedIds.length} link${addedIds.length === 1 ? '' : 's'}${skippedDup ? ` (${skippedDup} already queued)` : ''}`
+          : '👌 Link(s) already in inbox';
+      await showOrEditPanel(env, botToken, ownerId, freshState, buildMainPanel(updated, freshState, allPresets, note, activeCnt), {
+        forceNew: true,
+        silent: true,
       });
-      await tgApi(botToken, 'sendMessage', {
-        chat_id: ownerId,
-        reply_to_message_id: msg.message_id,
-        text: `🚀 <b>Auto-started link:</b> ${escHtml(launched.titles[0])}\n🎛 ${escHtml(preset.name)} · ${albumSummaryText(state)}`,
-        parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: [[{ text: '📊 Live Status', callback_data: 'p:stat' }]] },
-      });
-      return;
-    }
-
-    if (addedIds.length > 0 && (await waitIfBurstSuperseded(env, ownerId, msg.message_id, 400))) {
-      return;
-    }
-    const freshState = await getBotState(env, ownerId, isOwner);
-    freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
-    const updated = await listTelegramInbox(env, ownerId);
-    const note =
-      addedIds.length > 0
-        ? `🔗 Added ${addedIds.length} link${addedIds.length === 1 ? '' : 's'}${skippedDup ? ` (${skippedDup} already queued)` : ''}`
-        : 'ℹ️ Link(s) already in inbox';
-    await showOrEditPanel(env, botToken, ownerId, freshState, buildMainPanel(updated, freshState, allPresets, note), {
-      forceNew: true,
     });
     return;
   }
@@ -2651,7 +2847,7 @@ async function triggerBotBatchStart(
         : '📤 Dest: <b>Telegram DM only</b>',
     `📤 Delivery: <b>${deliveryBadge(state.delivery)}</b> · ⚡ <b>${Math.min(MAX_PARALLEL_RUNNERS, launched.jobIds.length)}</b> parallel (max ${MAX_PARALLEL_RUNNERS})${launched.jobIds.length > MAX_PARALLEL_RUNNERS ? ` · <b>${launched.jobIds.length - MAX_PARALLEL_RUNNERS}</b> queued` : ''}`,
     launched.jobIds.length > 1
-      ? '<i>Note: Telegram files download one at a time via fast MTProto to avoid rate-limits, then encode in parallel.</i>'
+      ? '<i>Note: Telegram files download up to 3 at a time via parallel MTProto, then encode up to 20 in parallel.</i>'
       : '',
   ]
     .filter(Boolean)
@@ -2727,9 +2923,24 @@ async function handleCallback(
 
   if (data === 'p:main') {
     state.awaitingInput = null;
-    const items = await listTelegramInbox(env, ownerId);
-    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets), { editMessageId: msgId });
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, undefined, activeCnt), { editMessageId: msgId });
     await answer();
+    return;
+  }
+
+  if (data === 'p:rmdups') {
+    const removed = await removeDuplicateInboxItems(env, ownerId);
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+    await answer(removed > 0 ? `Removed ${removed} duplicate${removed === 1 ? '' : 's'}` : 'No duplicates in inbox');
+    await showOrEditPanel(
+      env,
+      botToken,
+      ownerId,
+      state,
+      buildMainPanel(items, state, allPresets, removed > 0 ? `🧹 Removed ${removed} duplicate${removed === 1 ? '' : 's'}` : undefined, activeCnt),
+      { editMessageId: msgId },
+    );
     return;
   }
 
@@ -3151,6 +3362,107 @@ async function handleCallback(
     } else {
       await answer(res.error || 'Retry failed', true);
     }
+    return;
+  }
+
+  if (data === 'p:canall') {
+    const activeCnt = await countActiveJobs(env);
+    if (activeCnt === 0) {
+      await answer('No active jobs to cancel');
+      return;
+    }
+    await showOrEditPanel(
+      env,
+      botToken,
+      ownerId,
+      state,
+      {
+        text: `🛑 Cancel all <b>${activeCnt}</b> active running/queued jobs?`,
+        keyboard: [
+          [
+            { text: `✅ Yes, Cancel ${activeCnt}`, callback_data: 'p:canall:ok' },
+            { text: '✖ Keep Running', callback_data: 'p:stat' },
+          ],
+        ],
+      },
+      { editMessageId: msgId },
+    );
+    await answer();
+    return;
+  }
+
+  if (data === 'p:canall:ok') {
+    const { results: activeRows } = await env.DB.prepare(
+      "SELECT id, gh_run_id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100",
+    ).all<{ id: string; gh_run_id: number | null }>();
+    const rows = activeRows || [];
+    const runIds = Array.from(new Set(rows.map((r) => r.gh_run_id).filter((x): x is number => typeof x === 'number' && x > 0)));
+    await Promise.all(runIds.map((rid) => cancelWorkflowRun(env, rid).catch(() => false)));
+    const ts = nowIso();
+    for (const r of rows) {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', updated_at = ?, completed_at = ? WHERE id = ?").bind(ts, ts, r.id),
+        env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(r.id),
+      ]);
+    }
+    await answer(`Cancelled ${rows.length} job(s)`);
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    return;
+  }
+
+  if (data.startsWith('p:moveall:')) {
+    const page = Number(data.slice(10)) || 0;
+    const [albums, activeCnt] = await Promise.all([
+      getAlbumsCached(env, state, false).catch(() => state.albumCache),
+      countActiveJobs(env),
+    ]);
+    const perPage = 6;
+    const totalPages = Math.max(1, Math.ceil(albums.length / perPage));
+    const p = Math.max(0, Math.min(totalPages - 1, page));
+    const slice = albums.slice(p * perPage, (p + 1) * perPage);
+
+    const kb: TgInlineButton[][] = [
+      [{ text: '🚫 No Album (root)', callback_data: 'p:maset:none' }],
+      ...slice.map((a) => [{ text: `📁 ${trunc(a.name, 36)}`, callback_data: `p:maset:${a.id}` }]),
+    ];
+    if (totalPages > 1) {
+      const nav: TgInlineButton[] = [];
+      if (p > 0) nav.push({ text: '◀ Prev', callback_data: `p:moveall:${p - 1}` });
+      if (p < totalPages - 1) nav.push({ text: 'Next ▶', callback_data: `p:moveall:${p + 1}` });
+      if (nav.length) kb.push(nav);
+    }
+    kb.push([{ text: '⬅ Back to Status', callback_data: 'p:stat' }]);
+    await showOrEditPanel(
+      env,
+      botToken,
+      ownerId,
+      state,
+      { text: `📁 <b>Move all ${activeCnt} active jobs</b> to Bunkr album:`, keyboard: kb },
+      { editMessageId: msgId },
+    );
+    await answer();
+    return;
+  }
+
+  if (data.startsWith('p:maset:')) {
+    const target = data.slice(8);
+    const album =
+      target === 'none'
+        ? { id: null, name: null, url: null }
+        : (() => {
+            const f = state.albumCache.find((a) => a.id === target);
+            return { id: target, name: f?.name || `Album #${target}`, url: f?.url || null };
+          })();
+    const { results: activeRows } = await env.DB.prepare(
+      "SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100",
+    ).all<{ id: string }>();
+    let moved = 0;
+    for (const r of activeRows || []) {
+      const res = await hooks.reassignJobAlbum(env, r.id, album);
+      if (res.ok) moved++;
+    }
+    await answer(`Moved ${moved} active job(s) → ${album.name || 'No Album'}`);
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
     return;
   }
 

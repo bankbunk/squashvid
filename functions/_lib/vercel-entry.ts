@@ -1,8 +1,16 @@
+import { waitUntil as vercelWaitUntil } from '@vercel/functions';
 import { onRequest } from '../api/[[route]].ts';
 import { createD1RestDatabase } from './d1-rest.ts';
 import type { AppContext, Env } from './env.ts';
 
 declare const process: { env: Record<string, string | undefined> };
+
+const VERCEL_CTX_SYMBOL = Symbol.for('@vercel/request-context');
+
+function hasVercelRuntimeWaitUntil(): boolean {
+  const ctxHolder = (globalThis as Record<symbol, { get?: () => { waitUntil?: unknown } } | undefined>)[VERCEL_CTX_SYMBOL];
+  return typeof ctxHolder?.get?.()?.waitUntil === 'function';
+}
 
 export const maxDuration = 30;
 
@@ -81,6 +89,7 @@ export default {
     }
 
     const req = normalizeRewrittenRequest(request);
+    const useNativeWaitUntil = hasVercelRuntimeWaitUntil();
     const ctx = {
       request: req as unknown as AppContext['request'],
       env,
@@ -88,7 +97,12 @@ export default {
       data: {},
       functionPath: new URL(req.url).pathname,
       waitUntil(promise: Promise<unknown>) {
-        bgTasks.push(promise.catch(() => {}));
+        const safe = promise.catch(() => {});
+        if (useNativeWaitUntil) {
+          vercelWaitUntil(safe);
+        } else {
+          bgTasks.push(safe);
+        }
       },
       passThroughOnException() {},
       next: async () => new Response('Not Found', { status: 404 }),
@@ -96,7 +110,7 @@ export default {
 
     const response = await onRequest(ctx);
 
-    if (bgTasks.length > 0) {
+    if (!useNativeWaitUntil && bgTasks.length > 0) {
       await Promise.race([
         Promise.allSettled(bgTasks),
         new Promise((r) => setTimeout(r, 12_000)),
