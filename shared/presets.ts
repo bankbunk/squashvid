@@ -327,14 +327,17 @@ export function packFilesIntoRunners(
   allFiles: InspectedFileItem[],
   selectedIds: Set<string>,
   smallThresholdBytes = SMALL_FILE_THRESHOLD_BYTES,
-  opts?: { mode?: TorrentPackMode; noCompress?: boolean },
+  opts?: { mode?: TorrentPackMode; noCompress?: boolean; packAllZip?: boolean },
 ): { groups: PackedRunnerGroup[]; smallGroupedTotal: number; maxSingleFileBytes: number; streamingWarning?: string } {
   const selected = allFiles.filter((f) => selectedIds.has(f.id));
   if (selected.length === 0) return { groups: [], smallGroupedTotal: 0, maxSingleFileBytes: 0 };
   const maxSingleFileBytes = selected.reduce((m, f) => Math.max(m, f.sizeBytes || 0), 0);
   const totalSelBytes = selected.reduce((a, f) => a + (f.sizeBytes || 0), 0);
-  const mode: TorrentPackMode = opts?.mode || 'parallel';
   const noCompress = Boolean(opts?.noCompress);
+  const packAllZip = Boolean(opts?.packAllZip) && noCompress;
+  const mode: TorrentPackMode = packAllZip
+    ? (totalSelBytes <= 22 * 1024 ** 3 ? 'streaming' : 'balanced')
+    : (opts?.mode || 'parallel');
 
   if (selected.length === 1) {
     const f = selected[0];
@@ -345,7 +348,7 @@ export function packFilesIntoRunners(
     };
   }
 
-  // 1. Streaming Runner (1 runner processes files wave-by-wave, deleting each completed wave from SSD)
+  // 1. Single Runner (single pass <= 18 GB raw / 12 GB compress / 22 GB zip; streams wave-by-wave above that)
   if (mode === 'streaming') {
     const bigVidCount = selected.filter((f) => f.isVideo && (f.sizeBytes || 0) >= smallThresholdBytes).length;
     let streamingWarning: string | undefined;
@@ -364,11 +367,11 @@ export function packFilesIntoRunners(
     };
   }
 
-  // 2. Balanced Batches (smart time + size chunking; inside each runner files still stream wave-by-wave!)
+  // 2. Balanced Batches (smart time + size chunking; inside each runner files stream wave-by-wave if needed)
   if (mode === 'balanced') {
-    const maxBatchBytes = noCompress ? 24 * 1024 ** 3 : 12 * 1024 ** 3;
-    const maxBigVideos = noCompress ? 12 : 3;
-    const maxFilesPerRunner = noCompress ? 80 : 30;
+    const maxBatchBytes = packAllZip ? 12 * 1024 ** 3 : (noCompress ? 24 * 1024 ** 3 : 12 * 1024 ** 3);
+    const maxBigVideos = packAllZip ? 999 : (noCompress ? 12 : 3);
+    const maxFilesPerRunner = packAllZip ? 400 : (noCompress ? 80 : 30);
     const groups: PackedRunnerGroup[] = [];
     let cur: InspectedFileItem[] = [];
     let curBytes = 0;

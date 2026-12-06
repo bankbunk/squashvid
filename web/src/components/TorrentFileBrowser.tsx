@@ -232,8 +232,9 @@ export function TorrentFileBrowser({
       packFilesIntoRunners(files, selectedIds, undefined, {
         mode: showTorrentControls ? packMode : 'parallel',
         noCompress: showTorrentControls ? noCompress : false,
+        packAllZip: showTorrentControls ? noCompress && packZip : false,
       }),
-    [files, selectedIds, showTorrentControls, packMode, noCompress],
+    [files, selectedIds, showTorrentControls, packMode, noCompress, packZip],
   );
 
   const renamedCount = useMemo(
@@ -476,39 +477,56 @@ export function TorrentFileBrowser({
 
           <div className="torrent-opt-grp">
             <span className="torrent-opt-lbl">Runners</span>
-            <div className="segmented">
-              <button
-                type="button"
-                className={`seg-btn accent ${packMode === 'balanced' ? 'active' : ''}`}
-                style={{ padding: '3px 8px', fontSize: 11 }}
-                onClick={() => onPackModeChange?.('balanced')}
-                title="Balanced Batches (default): smart chunks (~3 videos or 12–24 GB per runner), streaming wave-by-wave inside each runner"
+            {noCompress && packZip && selectedIds.size > 1 ? (
+              <span
+                className={`badge ${packed.groups.length === 1 ? 'green' : 'cyan'}`}
+                title={
+                  packed.groups.length === 1
+                    ? 'All selected files stay on 1 runner so they pack together into one stored split .zip preserving folder structure'
+                    : 'Pack exceeds ~22 GB runner SSD budget, so files are split across runners in ~12 GB archives'
+                }
               >
-                Balanced
-              </button>
-              <button
-                type="button"
-                className={`seg-btn accent ${packMode === 'streaming' ? 'active' : ''}`}
-                style={{ padding: '3px 8px', fontSize: 11 }}
-                onClick={() => onPackModeChange?.('streaming')}
-                title="1 Streaming Runner: downloads wave-by-wave, uploads & deletes raw data to save SSD (auto-selected only for low combined sizes; 1 WARP IP)"
-              >
-                1 Streaming
-              </button>
-              <button
-                type="button"
-                className={`seg-btn accent ${packMode === 'parallel' ? 'active' : ''}`}
-                style={{ padding: '3px 8px', fontSize: 11 }}
-                onClick={() => onPackModeChange?.('parallel')}
-                title="Max Parallel: 1 dedicated runner per large file (fastest on public mega-packs)"
-              >
-                1/Video
-              </button>
-            </div>
+                {packed.groups.length === 1
+                  ? '1 Runner · single archive'
+                  : `${packed.groups.length} Runners · ~12 GB archives`}
+              </span>
+            ) : (
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`seg-btn accent ${packMode === 'balanced' ? 'active' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => onPackModeChange?.('balanced')}
+                  title="Balanced Batches (default): splits large packs cleanly across runners"
+                >
+                  Balanced
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn accent ${packMode === 'streaming' ? 'active' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => onPackModeChange?.('streaming')}
+                  title="1 Runner: downloads in a single pass when <=18 GB raw (<=12 GB compress), or streams wave-by-wave automatically for larger packs (1 WARP IP)"
+                >
+                  1 Runner
+                </button>
+                {!noCompress ? (
+                  <button
+                    type="button"
+                    className={`seg-btn accent ${packMode === 'parallel' ? 'active' : ''}`}
+                    style={{ padding: '3px 8px', fontSize: 11 }}
+                    onClick={() => onPackModeChange?.('parallel')}
+                    title="Max Parallel: 1 dedicated runner per large file (fastest for compressing large public packs)"
+                  >
+                    1/Video
+                  </button>
+                ) : null}
+              </div>
+            )}
             {isPrivate && packed.groups.length > 1 ? (
               <span
                 className="badge amber"
-                title="Private trackers can flag simultaneous downloads from multiple IPs on one passkey — switch to 1 Streaming if your tracker enforces 1 IP."
+                title="Private trackers can flag simultaneous downloads from multiple IPs on one passkey — switch to 1 Runner if your tracker enforces 1 IP."
               >
                 multi-IP risk
               </span>
@@ -673,12 +691,26 @@ export function TorrentFileBrowser({
         <span className="mono" style={{ color: 'var(--text-2)' }}>
           {selectedIds.size} / {files.length} selected
           {counts.selBytes > 0 ? ` · ${fmtBytes(counts.selBytes)}` : ` · Total ${fmtBytes(counts.totalBytes)}`}
-          {packed.groups.length > 0 ? (
-            <span style={{ color: 'var(--accent-bright)' }}>
-              {` → ${packed.groups.length} runner${packed.groups.length === 1 ? '' : 's'}`}
-              {showTorrentControls && packMode === 'streaming' && selectedIds.size > 1 ? ' (wave streaming)' : ''}
-            </span>
-          ) : null}
+          {packed.groups.length > 0 ? (() => {
+            const waveThreshold = noCompress && packZip
+              ? 22 * 1024 ** 3
+              : noCompress
+                ? 18 * 1024 ** 3
+                : 12 * 1024 ** 3;
+            const note =
+              showTorrentControls && noCompress && packZip && selectedIds.size > 1
+                ? ' (split .zip)'
+                : showTorrentControls && packed.groups.length === 1 && selectedIds.size > 1
+                  ? counts.selBytes > waveThreshold
+                    ? ' (wave streaming)'
+                    : ' (single pass)'
+                  : '';
+            return (
+              <span style={{ color: 'var(--accent-bright)' }}>
+                {` → ${packed.groups.length} runner${packed.groups.length === 1 ? '' : 's'}${note}`}
+              </span>
+            );
+          })() : null}
           {counts.done > 0 ? (
             <span style={{ color: 'var(--accent)' }}>{` · ${counts.done} already done`}</span>
           ) : null}

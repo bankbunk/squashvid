@@ -602,6 +602,7 @@ export function ComposerView({
           const { maxSingleFileBytes } = packFilesIntoRunners(files, sel, undefined, {
             mode: isTorUrl ? uOpts.packMode : 'parallel',
             noCompress: isTorUrl ? uOpts.noCompress : false,
+            packAllZip: isTorUrl ? uOpts.noCompress && uOpts.packZip : false,
           });
           if (maxSingleFileBytes > 55 * 1024 ** 3) continue;
         } else {
@@ -620,6 +621,7 @@ export function ComposerView({
         const { groups } = packFilesIntoRunners(files, sel, undefined, {
           mode: isTorUrl ? uOpts.packMode : 'parallel',
           noCompress: isTorUrl ? uOpts.noCompress : false,
+          packAllZip: isTorUrl ? uOpts.noCompress && uOpts.packZip : false,
         });
         for (const grp of groups) {
           const selNames = grp.files.map((gf) => gf.name);
@@ -701,6 +703,7 @@ export function ComposerView({
       const { groups } = packFilesIntoRunners(lt.files, lt.selectedIds, undefined, {
         mode: lt.packMode,
         noCompress: lt.noCompress,
+        packAllZip: lt.noCompress && lt.packZip,
       });
       for (const grp of groups) {
         const selNames = grp.files.map((gf) => gf.name);
@@ -1453,38 +1456,56 @@ export function ComposerView({
         </div>
       </section>
 
-      {/* 2. COMPACT PRESETS & SETTINGS */}
-      <section className="panel">
-        <div className="panel-head">
-          <h2 className="panel-title">
-            Encoding Preset
-            <span className="badge green">{activePreset?.name || 'Custom'}</span>
-          </h2>
-          <div className="row" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                setNewPresetName(activePreset && !activePreset.builtIn ? activePreset.name : '');
-                setSaveModalOpen(true);
-              }}
-            >
-              <BookmarkPlus size={13} />
-              Save Preset
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-expanded={state.settingsExpanded}
-              onClick={() => onStateChange({ ...state, settingsExpanded: !state.settingsExpanded })}
-            >
-              {state.settingsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              {state.settingsExpanded ? 'Hide Settings' : 'All Settings'}
-            </button>
-          </div>
-        </div>
+      {/* 2. COMPACT PRESETS & SETTINGS (collapsed into a clean status bar when all sources are Direct Leech) */}
+      {(() => {
+        const allDirectLeech = dispatchItems.length > 0 && dispatchItems.every((it) => it.torrentNoCompress);
+        if (allDirectLeech) {
+          return (
+            <section className="panel">
+              <div className="panel-head" style={{ borderBottom: 'none', flexWrap: 'wrap' }}>
+                <h2 className="panel-title">
+                  Encoding Preset
+                  <span className="badge amber">Skipped · Direct Leech (Raw)</span>
+                </h2>
+                <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                  Original files upload untouched — switch Mode back to Compress to adjust encoding
+                </span>
+              </div>
+            </section>
+          );
+        }
+        return (
+          <section className="panel">
+            <div className="panel-head">
+              <h2 className="panel-title">
+                Encoding Preset
+                <span className="badge green">{activePreset?.name || 'Custom'}</span>
+              </h2>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setNewPresetName(activePreset && !activePreset.builtIn ? activePreset.name : '');
+                    setSaveModalOpen(true);
+                  }}
+                >
+                  <BookmarkPlus size={13} />
+                  Save Preset
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-expanded={state.settingsExpanded}
+                  onClick={() => onStateChange({ ...state, settingsExpanded: !state.settingsExpanded })}
+                >
+                  {state.settingsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  {state.settingsExpanded ? 'Hide Settings' : 'All Settings'}
+                </button>
+              </div>
+            </div>
 
-        <div className="panel-body stack-md" style={{ gap: 10 }}>
+            <div className="panel-body stack-md" style={{ gap: 10 }}>
           <div className="preset-strip" role="group" aria-label="Encoding presets">
             {allPresets.map((p) => {
               const selected = state.presetId === p.id;
@@ -1608,6 +1629,8 @@ export function ComposerView({
           />
         ) : null}
       </section>
+        );
+      })()}
 
       {/* 3. DESTINATION & DISPATCH BAR */}
       <section className="panel">
