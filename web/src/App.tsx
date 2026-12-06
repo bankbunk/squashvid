@@ -99,7 +99,7 @@ export function App() {
   }, []);
 
   const loadJobs = useCallback(
-    async (opts?: { silent?: boolean; reconcile?: boolean }) => {
+    async (opts?: { silent?: boolean; reconcile?: boolean | 'force' }) => {
       if (opts?.silent && jobsInFlightRef.current) return;
       jobsInFlightRef.current = true;
       if (!opts?.silent) setJobsLoading(true);
@@ -475,7 +475,7 @@ export function App() {
             onStatusFilterChange={setStatusFilter}
             searchQuery={searchQuery}
             onSearchQueryChange={setSearchQuery}
-            onRefresh={() => loadJobs({ silent: false, reconcile: true })}
+            onRefresh={() => loadJobs({ silent: false, reconcile: 'force' })}
             onLoadIntoComposer={handleLoadIntoComposer}
             notify={notify}
           />

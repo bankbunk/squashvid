@@ -9,7 +9,12 @@ from typing import Any
 
 import requests
 
-from crypto_util import decrypt_payload, hmac_sign
+from crypto_util import decrypt_payload, encrypt_payload, hmac_sign
+
+
+class JobCancelledError(Exception):
+    """Raised when a running matrix job is individually cancelled from the dashboard or bot."""
+    pass
 
 
 class WebhookClient:
@@ -32,8 +37,15 @@ class WebhookClient:
         self.min_interval_sec = min_interval_sec
         self._last_sent_at = 0.0
         self._last_status = ""
+        self.cancelled = False
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "squash-runner/1.0"})
+
+    def encrypt_secret_blob(self, obj: dict[str, Any]) -> str:
+        return encrypt_payload(obj, self.payload_secret)
+
+    def decrypt_secret_blob(self, blob: str) -> dict[str, Any]:
+        return decrypt_payload(blob, self.payload_secret)
 
     def _signed_headers(self, method: str, path: str, body_bytes: bytes) -> dict[str, str]:
         ts = str(int(time.time()))
@@ -77,11 +89,16 @@ class WebhookClient:
                 if resp.status_code == 200:
                     data = resp.json()
                     if data.get("ok"):
+                        if data.get("status") == "cancelled":
+                            self.cancelled = True
+                            raise JobCancelledError("Cancelled by user")
                         return {
                             "album_id": str(data["album_id"]).strip() if data.get("album_id") not in (None, "") else None,
                             "album_name": str(data["album_name"]) if data.get("album_name") else None,
                             "album_url": str(data["album_url"]) if data.get("album_url") else None,
                         }
+            except JobCancelledError:
+                raise
             except Exception:
                 time.sleep(1.5 * attempt)
         return None
@@ -143,12 +160,21 @@ class WebhookClient:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         try:
             headers = self._signed_headers("POST", path, body)
-            self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=15)
+            resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=15)
+            if resp.status_code == 200:
+                try:
+                    j = resp.json()
+                    if isinstance(j, dict) and j.get("cancelled"):
+                        self.cancelled = True
+                except Exception:
+                    pass
         except Exception:
             pass  # Heartbeats are best-effort and must never abort an encode
+        if self.cancelled:
+            raise JobCancelledError("Cancelled by user")
 
     def complete(self, data: dict[str, Any]) -> None:
-        """Send final job completion/failure payload with retries."""
+        """Send final job completion/failure payload with extended retries (~4 min total)."""
         payload = {
             "job_id": self.job_id,
             "gh_run_id": self.run_id,
@@ -157,7 +183,7 @@ class WebhookClient:
         }
         path = "/api/webhook/job"
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        delays = [2, 4, 8, 12, 16]
+        delays = [3, 6, 12, 20, 30, 45, 60, 60]
         last_err = ""
         for idx, delay in enumerate(delays, start=1):
             try:
@@ -172,15 +198,22 @@ class WebhookClient:
             time.sleep(delay)
         print(f"[webhook] WARNING: unable to report final state: {last_err}", flush=True)
 
-    def tg_lease(self, action: str = "acquire", ttl_sec: int = 240) -> dict[str, Any] | None:
-        """Coordinate atomic 1-at-a-time Telegram MTProto download/upload slot across parallel runners."""
+    def tg_lease(self, action: str = "acquire", ttl_sec: int = 240, **extra: Any) -> dict[str, Any] | None:
+        """Coordinate atomic 3-slot Telegram MTProto semaphore, session pool & cooldown across runners."""
         path = "/api/webhook/tg-lease"
-        body = json.dumps({"action": action, "job_id": self.job_id, "ttl_sec": int(ttl_sec)}, separators=(",", ":")).encode("utf-8")
+        req_body: dict[str, Any] = {"action": action, "job_id": self.job_id, "ttl_sec": int(ttl_sec)}
+        for k, v in extra.items():
+            if v is not None:
+                req_body[k] = v
+        body = json.dumps(req_body, separators=(",", ":")).encode("utf-8")
         try:
             headers = self._signed_headers("POST", path, body)
             resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=15)
             if 200 <= resp.status_code < 300:
-                return resp.json()
+                data = resp.json()
+                if isinstance(data, dict) and data.get("cancelled"):
+                    self.cancelled = True
+                return data
         except Exception:
             pass
         return None

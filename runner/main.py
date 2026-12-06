@@ -29,7 +29,7 @@ from downloader import (
 )
 from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
 from telegram_io import check_telegram_upload_ready, get_telegram_env, upload_telegram_output
-from webhook import WebhookClient
+from webhook import JobCancelledError, WebhookClient
 
 MAX_JOB_BUDGET_SEC = 280 * 60  # Leave ~65m cushion inside 345m timeout for upload & variance
 
@@ -607,6 +607,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             dest_used = "telegram"
                         elif dest_used == "both":
                             used_destination = "both"
+                    except JobCancelledError:
+                        raise
                     except Exception as exc:
                         if wants_bunkr and up_result is not None:
                             warnings.append(f"Uploaded to Bunkr, but Telegram file delivery failed: {exc}")
@@ -676,6 +678,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         })
         return 0
 
+    except JobCancelledError:
+        print(f"[job] id={job_id} cancelled by user; exiting cleanly without stopping sibling runners.", flush=True)
+        return 0
     except Exception as exc:
         err = str(exc).strip() or exc.__class__.__name__
         is_priv = os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() != "false"

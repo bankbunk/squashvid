@@ -31,6 +31,8 @@ import {
   getRepoInfo,
   getWorkflowRun,
   listRecentRuns,
+  listWorkflowRunJobs,
+  type WorkflowRunJob,
 } from '../_lib/github.ts';
 import {
   bumpSessionVersion,
@@ -106,13 +108,22 @@ async function listCustomPresets(env: Env): Promise<PresetDefinition[]> {
   }));
 }
 
-async function reconcileActiveJobs(env: Env): Promise<void> {
-  const staleCutoff = new Date(Date.now() - 45_000).toISOString();
+let lastReconcileMemMs = 0;
+const RECONCILE_MEM_COOLDOWN_MS = 12_000;
+
+async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promise<void> {
+  const nowMs = Date.now();
+  if (!opts?.force && nowMs - lastReconcileMemMs < RECONCILE_MEM_COOLDOWN_MS) {
+    return;
+  }
+  lastReconcileMemMs = nowMs;
+
+  const staleCutoff = new Date(nowMs - 45_000).toISOString();
   const { results } = await env.DB.prepare(
     `SELECT id, batch_id, status, gh_run_id, created_at, updated_at
      FROM jobs
      WHERE status NOT IN ('completed','failed','cancelled') AND updated_at < ?
-     ORDER BY created_at DESC LIMIT 60`,
+     ORDER BY created_at DESC LIMIT 100`,
   )
     .bind(staleCutoff)
     .all<{
@@ -126,14 +137,71 @@ async function reconcileActiveJobs(env: Env): Promise<void> {
 
   if (!results?.length) return;
   const checkedRuns = new Map<number, Awaited<ReturnType<typeof getWorkflowRun>>>();
+  const checkedRunJobs = new Map<number, WorkflowRunJob[]>();
   const batchRunCache = new Map<string, { gh_run_id: number; gh_run_url: string | null } | null>();
+  let recentRunsCache: Awaited<ReturnType<typeof listRecentRuns>> | null | undefined = undefined;
   let anyActiveGhRun: boolean | null = null;
+
+  const getRunJobsCached = async (rid: number): Promise<WorkflowRunJob[]> => {
+    let list = checkedRunJobs.get(rid);
+    if (list === undefined) {
+      list = await listWorkflowRunJobs(env, rid).catch(() => []);
+      checkedRunJobs.set(rid, list);
+    }
+    return list;
+  };
+
+  const matchMatrixJob = (ghJobs: WorkflowRunJob[], jobId: string): WorkflowRunJob | null => {
+    const exact = `Compress (${jobId})`;
+    return ghJobs.find((j) => j.name === exact) || ghJobs.find((j) => j.name.includes(jobId)) || null;
+  };
+
+  const settleDeadJob = async (
+    jobId: string,
+    conclusion: string | null,
+    durSec: number | null,
+    directUrl: string | null,
+    isMatrixJob: boolean,
+  ): Promise<void> => {
+    const finalStatus = conclusion === 'cancelled' ? 'cancelled' : 'failed';
+    const msg =
+      conclusion === 'cancelled'
+        ? 'Job cancelled on GitHub Actions.'
+        : conclusion === 'timed_out'
+          ? 'Exceeded GitHub Actions 6-hour maximum job timeout.'
+          : conclusion === 'success'
+            ? 'GitHub Actions runner exited cleanly, but its completion webhook could not reach the dashboard (check Bunkr/Telegram for output).'
+            : isMatrixJob
+              ? `GitHub Actions runner failed (${conclusion || 'failure'}) without delivering its error report (open the Run link to inspect logs).`
+              : `GitHub Actions job ended (${conclusion || 'unknown'}) without reporting completion.`;
+    const ts = nowIso();
+    await env.DB.prepare(
+      `UPDATE jobs SET status = ?, stage_label = ?, speed_text = NULL, eta_sec = NULL,
+       error_message = COALESCE(error_message, ?),
+       gh_duration_sec = COALESCE(gh_duration_sec, ?),
+       gh_run_url = COALESCE(?, gh_run_url),
+       updated_at = ?, completed_at = ?
+       WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`,
+    )
+      .bind(
+        finalStatus,
+        finalStatus === 'cancelled' ? 'Cancelled' : 'Failed',
+        msg,
+        durSec,
+        directUrl,
+        ts,
+        ts,
+        jobId,
+      )
+      .run();
+    await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId).run();
+  };
 
   for (const job of results) {
     let runId = job.gh_run_id;
 
     // Backfill gh_run_id from a sibling in the same matrix batch so queued overflow jobs
-    // waiting for an open maxParallel slot are NEVER timed out at 12 minutes!
+    // waiting for an open maxParallel slot are NEVER timed out at 15 minutes!
     if (!runId && job.batch_id) {
       let sib = batchRunCache.get(job.batch_id);
       if (sib === undefined) {
@@ -157,58 +225,246 @@ async function reconcileActiveJobs(env: Env): Promise<void> {
       }
     }
 
+    // If still no gh_run_id after 2 minutes (e.g. crashed before first heartbeat), scan recent GH runs
+    const ageMs = nowMs - new Date(job.created_at).getTime();
+    if (!runId && ageMs > 2 * 60_000) {
+      if (recentRunsCache === undefined) {
+        recentRunsCache = await listRecentRuns(env, 12).catch(() => null);
+      }
+      if (recentRunsCache) {
+        for (const cand of recentRunsCache.slice(0, 6)) {
+          const candJobs = await getRunJobsCached(cand.id);
+          const matched = matchMatrixJob(candJobs, job.id);
+          if (matched) {
+            runId = cand.id;
+            await env.DB.prepare(
+              'UPDATE jobs SET gh_run_id = ?, gh_run_url = COALESCE(gh_run_url, ?) WHERE id = ? AND gh_run_id IS NULL',
+            )
+              .bind(cand.id, matched.html_url || cand.html_url, job.id)
+              .run();
+            break;
+          }
+        }
+      }
+    }
+
     if (runId) {
       let run = checkedRuns.get(runId);
       if (run === undefined) {
         run = await getWorkflowRun(env, runId);
         checkedRuns.set(runId, run);
       }
+
+      // Check per-matrix-job status EVEN WHILE the parent workflow run is still in_progress!
+      // Otherwise failed matrix jobs stay stuck showing "downloading/queued" until all 19 siblings finish.
+      const ghJobs = await getRunJobsCached(runId);
+      const ghJob = matchMatrixJob(ghJobs, job.id);
+      if (ghJob && ghJob.status === 'completed') {
+        const compMs = ghJob.completed_at ? Date.parse(ghJob.completed_at) : 0;
+        // Give 30s grace after matrix job completion so normal complete() webhook isn't raced
+        if (!compMs || nowMs - compMs >= 30_000) {
+          const startMs = ghJob.started_at ? Date.parse(ghJob.started_at) : 0;
+          const durSec =
+            startMs && compMs && compMs > startMs ? Math.max(1, Math.round((compMs - startMs) / 1000)) : null;
+          await settleDeadJob(job.id, ghJob.conclusion, durSec, ghJob.html_url || run?.html_url || null, true);
+          continue;
+        }
+      }
+
       if (run && run.status === 'completed') {
-        const finalStatus = run.conclusion === 'cancelled' ? 'cancelled' : 'failed';
         const durSec = Math.max(
           1,
           Math.round((new Date(run.updated_at).getTime() - new Date(run.created_at).getTime()) / 1000),
         );
-        const msg =
-          run.conclusion === 'cancelled'
-            ? 'Workflow cancelled on GitHub Actions.'
-            : run.conclusion === 'timed_out'
-              ? 'Exceeded GitHub Actions 6-hour maximum job timeout.'
-              : `GitHub Actions job ended (${run.conclusion || 'unknown'}) without reporting completion.`;
+        await settleDeadJob(job.id, run.conclusion, durSec, ghJob?.html_url || run.html_url || null, false);
+      }
+    } else if (ageMs > 15 * 60_000) {
+      // No gh_run_id yet: only fail after 15m if NO GitHub Actions runs are queued/active
+      // (avoids killing a new batch waiting behind GitHub's 20-runner account concurrency cap)
+      if (anyActiveGhRun === null) {
+        if (recentRunsCache === undefined) {
+          recentRunsCache = await listRecentRuns(env, 15).catch(() => null);
+        }
+        anyActiveGhRun =
+          recentRunsCache === null
+            ? true
+            : recentRunsCache.some((r) => ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r.status));
+      }
+      if (!anyActiveGhRun) {
         await env.DB.prepare(
-          `UPDATE jobs SET status = ?, stage_label = ?, error_message = COALESCE(error_message, ?),
-           gh_duration_sec = COALESCE(gh_duration_sec, ?), updated_at = ?, completed_at = ?
-           WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`,
+          `UPDATE jobs SET status = 'failed', stage_label = 'Failed',
+           error_message = 'Runner did not start or check in within 15 minutes (no active GitHub Actions run found).',
+           updated_at = ?, completed_at = ?
+           WHERE id = ? AND status = 'queued'`,
         )
-          .bind(finalStatus, finalStatus === 'cancelled' ? 'Cancelled' : 'Failed', msg, durSec, nowIso(), nowIso(), job.id)
+          .bind(nowIso(), nowIso(), job.id)
           .run();
         await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(job.id).run();
       }
-    } else {
-      // No gh_run_id yet: only fail after 15m if NO GitHub Actions runs are queued/active
-      // (avoids killing a new batch waiting behind GitHub's 20-runner account concurrency cap)
-      const ageMs = Date.now() - new Date(job.created_at).getTime();
-      if (ageMs > 15 * 60_000) {
-        if (anyActiveGhRun === null) {
-          const recent = await listRecentRuns(env, 15).catch(() => null);
-          anyActiveGhRun = recent === null
-            ? true
-            : recent.some((r) => ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r.status));
-        }
-        if (!anyActiveGhRun) {
-          await env.DB.prepare(
-            `UPDATE jobs SET status = 'failed', stage_label = 'Failed',
-             error_message = 'Runner did not start or check in within 15 minutes (no active GitHub Actions run found).',
-             updated_at = ?, completed_at = ?
-             WHERE id = ? AND status = 'queued'`,
-          )
-            .bind(nowIso(), nowIso(), job.id)
-            .run();
-          await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(job.id).run();
-        }
-      }
     }
   }
+}
+
+async function retryJobsBatch(
+  env: Env,
+  opts: { jobIds?: string[]; dedupeActiveOrCompleted?: boolean; limit?: number } = {},
+): Promise<{ ok: boolean; jobIds: string[]; batchId: string | null; skipped: number; error?: string }> {
+  const cap = Math.max(1, Math.min(50, Number(opts.limit || 40)));
+  let rows: Array<Record<string, unknown>> = [];
+
+  if (opts.jobIds && opts.jobIds.length > 0) {
+    const cleanIds = Array.from(
+      new Set(opts.jobIds.map((id) => String(id || '').trim()).filter((id) => /^[A-Za-z0-9_-]{4,64}$/.test(id))),
+    ).slice(0, cap);
+    if (!cleanIds.length) return { ok: false, jobIds: [], batchId: null, skipped: 0, error: 'No valid job IDs provided' };
+    const ph = cleanIds.map(() => '?').join(',');
+    const res = await env.DB.prepare(`SELECT * FROM jobs WHERE id IN (${ph}) ORDER BY created_at ASC`)
+      .bind(...cleanIds)
+      .all<Record<string, unknown>>();
+    rows = res.results || [];
+  } else {
+    const cutoff = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    const res = await env.DB.prepare(
+      `SELECT * FROM jobs WHERE status = 'failed' AND created_at >= ? ORDER BY created_at ASC LIMIT ?`,
+    )
+      .bind(cutoff, cap)
+      .all<Record<string, unknown>>();
+    rows = res.results || [];
+  }
+
+  if (!rows.length) {
+    return { ok: false, jobIds: [], batchId: null, skipped: 0, error: 'No failed jobs found to retry' };
+  }
+
+  // Optional idempotency guard: skip failed jobs whose exact source_url_hash is ALREADY active or completed
+  let skipped = 0;
+  let toRetry = rows;
+  if (opts.dedupeActiveOrCompleted) {
+    const hashes = Array.from(new Set(rows.map((r) => String(r.source_url_hash || '')).filter(Boolean)));
+    const alreadyGood = new Set<string>();
+    for (let i = 0; i < hashes.length; i += 40) {
+      const slice = hashes.slice(i, i + 40);
+      const ph = slice.map(() => '?').join(',');
+      const existing = await env.DB.prepare(
+        `SELECT DISTINCT source_url_hash FROM jobs
+         WHERE source_url_hash IN (${ph}) AND status NOT IN ('failed','cancelled')`,
+      )
+        .bind(...slice)
+        .all<{ source_url_hash: string }>();
+      for (const e of existing.results || []) alreadyGood.add(e.source_url_hash);
+    }
+    const seenHashes = new Set<string>();
+    const filtered: Array<Record<string, unknown>> = [];
+    for (const r of rows) {
+      const h = String(r.source_url_hash || '');
+      if (h && (alreadyGood.has(h) || seenHashes.has(h))) {
+        skipped++;
+        continue;
+      }
+      if (h) seenHashes.add(h);
+      filtered.push(r);
+    }
+    toRetry = filtered;
+  }
+
+  if (!toRetry.length) {
+    return {
+      ok: false,
+      jobIds: [],
+      batchId: null,
+      skipped,
+      error: 'All failed items are already queued, running, or completed.',
+    };
+  }
+
+  const appSettings = await getAppSettings(env);
+  const batchId = toRetry.length > 1 ? randomId('batch') : null;
+  const ts = nowIso();
+  const newIds: string[] = [];
+
+  for (const orig of toRetry) {
+    const nextCfg: EncoderConfig = {
+      ...BASE_ENCODER_CONFIG,
+      ...safeJsonParse<Partial<EncoderConfig>>(orig.config_json as string, {}),
+    };
+    const delivery =
+      nextCfg.delivery === 'telegram' || nextCfg.delivery === 'both'
+        ? nextCfg.delivery
+        : orig.destination === 'telegram' || orig.destination === 'both'
+          ? orig.destination
+          : 'bunkr';
+    const newId = randomId('j');
+    await env.DB.prepare(
+      `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
+       progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
+       selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        newId,
+        batchId,
+        String(orig.title),
+        String(orig.source_url),
+        String(orig.source_url_hash),
+        String(orig.source_type),
+        String(orig.preset_id),
+        String(orig.preset_name),
+        JSON.stringify(nextCfg),
+        orig.album_id ?? null,
+        orig.album_name ?? null,
+        orig.album_url ?? null,
+        orig.selected_files ?? null,
+        orig.inspection_id ?? null,
+        orig.input_size_bytes ?? null,
+        delivery,
+        ts,
+        ts,
+      )
+      .run();
+
+    const enc = await encryptPayloadAesGcm(
+      {
+        job_id: newId,
+        title: String(orig.title),
+        source_url: String(orig.source_url),
+        source_type: String(orig.source_type),
+        config: nextCfg,
+        file_names: (nextCfg as EncoderConfig & { fileNames?: Record<string, string> }).fileNames || null,
+        cookies: null,
+        selected_files: orig.selected_files ?? null,
+        inspection_id: orig.inspection_id ?? null,
+        known_size_bytes: orig.input_size_bytes ?? null,
+        album_id: orig.album_id ?? null,
+        album_name: orig.album_name ?? null,
+        album_url: orig.album_url ?? null,
+        delivery,
+        tg_meta: nextCfg.tgMeta || null,
+        bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+      },
+      env.PAYLOAD_SECRET,
+    );
+    await env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
+      .bind(newId, 'job', enc, ts)
+      .run();
+    newIds.push(newId);
+  }
+
+  try {
+    await dispatchCompressWorkflow(env, newIds, Math.min(MAX_PARALLEL_RUNNERS, newIds.length));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
+    for (const jid of newIds) {
+      await env.DB.prepare(
+        "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+      )
+        .bind(msg, nowIso(), nowIso(), jid)
+        .run();
+      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
+    }
+    return { ok: false, jobIds: [], batchId: null, skipped, error: msg };
+  }
+
+  return { ok: true, jobIds: newIds, batchId, skipped };
 }
 
 const RUN_RETENTION_HOURS = 48;
@@ -391,12 +647,18 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     if (d.probe_est) add('probe_est_json', JSON.stringify(d.probe_est));
 
     vals.push(jobId);
-    await env.DB.prepare(
+    const upd = await env.DB.prepare(
       `UPDATE jobs SET ${sets.join(', ')} WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`,
     )
       .bind(...vals)
       .run();
-    return json({ ok: true });
+    if (Number(upd.meta?.changes || 0) === 0) {
+      const cur = await env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(jobId).first<{ status: string }>();
+      if (cur?.status === 'cancelled') {
+        return json({ ok: true, cancelled: true });
+      }
+    }
+    return json({ ok: true, cancelled: false });
   }
 
   // POST /api/webhook/job
@@ -547,51 +809,204 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     return json({ ok: true });
   }
 
-  // POST /api/webhook/tg-lease — atomic multi-slot staggered MTProto semaphore (3 concurrent downloads, 6s login stagger)
+  // POST /api/webhook/tg-lease — atomic 3-slot MTProto semaphore + encrypted StringSession pool + shared auth FloodWait cooldown
   if (request.method === 'POST' && path === '/api/webhook/tg-lease') {
-    const d = JSON.parse(td.decode(bodyBytes) || '{}') as { action?: string; job_id?: string; ttl_sec?: number };
+    const d = JSON.parse(td.decode(bodyBytes) || '{}') as {
+      action?: string;
+      job_id?: string;
+      ttl_sec?: number;
+      slot_id?: number;
+      supports_pool?: boolean;
+      has_local_session?: boolean;
+      token_tag?: string;
+      session_enc?: string | null;
+      invalidate_session?: boolean;
+      cooldown_sec?: number;
+    };
     const action = String(d.action || 'acquire');
     const jid = String(d.job_id || '').trim().slice(0, 64);
     if (!jid) return errorJson('Missing job_id');
     const ttlMs = Math.max(60, Math.min(600, Number(d.ttl_sec || 240))) * 1000;
     const MAX_TG_SLOTS = 3;
-    const TG_LOGIN_STAGGER_MS = 6_000;
-    const initJson = '{"slots":[],"lastAcquireAt":0}';
+    const TG_LOGIN_STAGGER_MS = 18_000; // Space fresh auth.importBotAuthorization calls to prevent Telegram FloodWait
+    const SLOT_IP_COOLDOWN_MS = 18_000; // Clean TCP teardown drain before reusing a pooled StringSession on another IP
+    const tokenTag = typeof d.token_tag === 'string' && d.token_tag.trim() ? d.token_tag.trim().slice(0, 24) : null;
+    const supportsPool = d.supports_pool === true;
+    const hasLocalSession = d.has_local_session === true;
+
+    // On acquire, fast-exit if this job was cancelled in the UI/bot while waiting for a slot
+    if (action === 'acquire') {
+      const jrow = await env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(jid).first<{ status: string }>();
+      if (jrow?.status === 'cancelled') {
+        return json({ ok: true, acquired: false, cancelled: true, retryAfterSec: 0 });
+      }
+    }
+
+    interface PoolSlot {
+      slotId: number;
+      holder: string | null;
+      expiresAt: number;
+      releasedAt: number;
+      sessionEnc: string | null;
+      tokenTag: string | null;
+    }
+    interface LeaseState {
+      slots: PoolSlot[];
+      lastLoginAt: number;
+      authBlockedUntil: number;
+    }
+
+    const emptySlots = (): PoolSlot[] =>
+      Array.from({ length: MAX_TG_SLOTS }, (_, i) => ({
+        slotId: i,
+        holder: null,
+        expiresAt: 0,
+        releasedAt: 0,
+        sessionEnc: null,
+        tokenTag: null,
+      }));
+
+    const initJson = JSON.stringify({ slots: emptySlots(), lastLoginAt: 0, authBlockedUntil: 0 });
     await env.DB.prepare(
       `INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('tg_mtproto_lease', ?, datetime('now'))`,
     )
       .bind(initJson)
       .run();
 
-    interface LeaseSlot {
-      holder: string;
-      expiresAt: number;
-    }
-    const parseLease = (raw: string, nowMs: number): { slots: LeaseSlot[]; lastAcquireAt: number } => {
-      const obj = safeJsonParse<{ slots?: LeaseSlot[]; holder?: string; expiresAt?: number; lastAcquireAt?: number }>(raw, {});
-      let slots: LeaseSlot[] = [];
+    const parseLease = (raw: string, nowMs: number): LeaseState => {
+      const obj = safeJsonParse<Record<string, unknown>>(raw, {});
+      const slots = emptySlots();
       if (Array.isArray(obj.slots)) {
-        slots = obj.slots.filter((s) => s && typeof s.holder === 'string' && s.holder && Number(s.expiresAt) > nowMs);
+        const rawSlots = obj.slots as Array<Record<string, unknown>>;
+        // Detect new indexed pool vs legacy active-only array
+        const hasSlotIds = rawSlots.some((s) => s && typeof s.slotId === 'number');
+        if (hasSlotIds) {
+          for (const s of rawSlots) {
+            const idx = Number(s?.slotId);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_TG_SLOTS) continue;
+            const exp = Number(s.expiresAt || 0);
+            const active = Boolean(s.holder && exp > nowMs);
+            slots[idx] = {
+              slotId: idx,
+              holder: active ? String(s.holder) : null,
+              expiresAt: active ? exp : 0,
+              releasedAt: Number(s.releasedAt || 0),
+              sessionEnc: typeof s.sessionEnc === 'string' && s.sessionEnc ? s.sessionEnc : null,
+              tokenTag: typeof s.tokenTag === 'string' && s.tokenTag ? s.tokenTag : null,
+            };
+          }
+        } else {
+          let nextIdx = 0;
+          for (const s of rawSlots) {
+            if (nextIdx >= MAX_TG_SLOTS) break;
+            const exp = Number(s?.expiresAt || 0);
+            if (s?.holder && exp > nowMs) {
+              slots[nextIdx].holder = String(s.holder);
+              slots[nextIdx].expiresAt = exp;
+              nextIdx++;
+            }
+          }
+        }
       } else if (obj.holder && Number(obj.expiresAt || 0) > nowMs) {
-        // Seamless live migration from legacy single-holder JSON
-        slots = [{ holder: String(obj.holder), expiresAt: Number(obj.expiresAt) }];
+        slots[0].holder = String(obj.holder);
+        slots[0].expiresAt = Number(obj.expiresAt);
       }
-      return { slots, lastAcquireAt: Number(obj.lastAcquireAt || 0) };
+      return {
+        slots,
+        lastLoginAt: Number(obj.lastLoginAt || obj.lastAcquireAt || 0),
+        authBlockedUntil: Number(obj.authBlockedUntil || 0),
+      };
     };
 
-    for (let attempt = 0; attempt < 6; attempt++) {
+    const activeCount = (st: LeaseState): number => st.slots.filter((s) => Boolean(s.holder)).length;
+
+    for (let attempt = 0; attempt < 8; attempt++) {
       const now = Date.now();
       const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'tg_mtproto_lease'")
         .first<{ value_json: string }>();
       const rawVal = row?.value_json ?? initJson;
       const cur = parseLease(rawVal, now);
 
-      if (action === 'release') {
-        const nextSlots = cur.slots.filter((s) => s.holder !== jid);
-        if (nextSlots.length === cur.slots.length) {
-          return json({ ok: true, released: true });
+      if (action === 'cooldown') {
+        const cdSec = Math.max(10, Math.min(14_400, Math.ceil(Number(d.cooldown_sec || 60))));
+        const nextBlocked = Math.max(cur.authBlockedUntil, now + cdSec * 1000);
+        const nextSlots = cur.slots.map((s) => {
+          if (s.holder !== jid) return s;
+          return {
+            ...s,
+            holder: null,
+            expiresAt: 0,
+            releasedAt: now,
+            sessionEnc: d.invalidate_session ? null : s.sessionEnc,
+            tokenTag: d.invalidate_session ? null : s.tokenTag,
+          };
+        });
+        const nextJson = JSON.stringify({ slots: nextSlots, lastLoginAt: now, authBlockedUntil: nextBlocked });
+        const upd = await env.DB.prepare(
+          "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
+        )
+          .bind(nextJson, nowIso(), rawVal)
+          .run();
+        if (Number(upd.meta?.changes || 0) > 0) {
+          return json({ ok: true, authBlockedUntil: nextBlocked, retryAfterSec: Math.min(30, cdSec) });
         }
-        const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: cur.lastAcquireAt });
+        continue;
+      }
+
+      if (action === 'save_session') {
+        const target = cur.slots.find((s) => s.holder === jid || (typeof d.slot_id === 'number' && s.slotId === d.slot_id && s.holder === jid));
+        if (!target) return json({ ok: true, saved: false });
+        const cleanEnc = d.invalidate_session
+          ? null
+          : typeof d.session_enc === 'string' && d.session_enc.trim().length > 16 && d.session_enc.trim().length <= 4096
+            ? d.session_enc.trim()
+            : target.sessionEnc;
+        const cleanTag = d.invalidate_session ? null : tokenTag || target.tokenTag;
+        const nextSlots = cur.slots.map((s) =>
+          s.slotId === target.slotId ? { ...s, sessionEnc: cleanEnc, tokenTag: cleanTag, expiresAt: now + ttlMs } : s,
+        );
+        const nextJson = JSON.stringify({
+          slots: nextSlots,
+          lastLoginAt: cur.lastLoginAt,
+          authBlockedUntil: cur.authBlockedUntil,
+        });
+        const upd = await env.DB.prepare(
+          "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
+        )
+          .bind(nextJson, nowIso(), rawVal)
+          .run();
+        if (Number(upd.meta?.changes || 0) > 0) {
+          return json({ ok: true, saved: true, slotId: target.slotId });
+        }
+        continue;
+      }
+
+      if (action === 'release') {
+        const held = cur.slots.find((s) => s.holder === jid);
+        if (!held) return json({ ok: true, released: true });
+        const cleanEnc = d.invalidate_session
+          ? null
+          : typeof d.session_enc === 'string' && d.session_enc.trim().length > 16 && d.session_enc.trim().length <= 4096
+            ? d.session_enc.trim()
+            : held.sessionEnc;
+        const cleanTag = d.invalidate_session ? null : tokenTag || held.tokenTag;
+        const nextSlots = cur.slots.map((s) =>
+          s.holder === jid
+            ? {
+                ...s,
+                holder: null,
+                expiresAt: 0,
+                releasedAt: now,
+                sessionEnc: cleanEnc,
+                tokenTag: cleanTag,
+              }
+            : s,
+        );
+        const nextJson = JSON.stringify({
+          slots: nextSlots,
+          lastLoginAt: cur.lastLoginAt,
+          authBlockedUntil: cur.authBlockedUntil,
+        });
         const upd = await env.DB.prepare(
           "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
         )
@@ -604,17 +1019,28 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       }
 
       if (action === 'renew') {
-        const idx = cur.slots.findIndex((s) => s.holder === jid);
-        if (idx < 0) return json({ ok: true, acquired: false });
-        const nextSlots = cur.slots.map((s) => (s.holder === jid ? { holder: jid, expiresAt: now + ttlMs } : s));
-        const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: cur.lastAcquireAt });
+        const held = cur.slots.find((s) => s.holder === jid);
+        if (!held) return json({ ok: true, acquired: false });
+        const nextSlots = cur.slots.map((s) => (s.slotId === held.slotId ? { ...s, expiresAt: now + ttlMs } : s));
+        const nextJson = JSON.stringify({
+          slots: nextSlots,
+          lastLoginAt: cur.lastLoginAt,
+          authBlockedUntil: cur.authBlockedUntil,
+        });
         const upd = await env.DB.prepare(
           "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
         )
           .bind(nextJson, nowIso(), rawVal)
           .run();
         if (Number(upd.meta?.changes || 0) > 0) {
-          return json({ ok: true, acquired: true, expiresAt: now + ttlMs, activeSlots: nextSlots.length, maxSlots: MAX_TG_SLOTS });
+          return json({
+            ok: true,
+            acquired: true,
+            slotId: held.slotId,
+            expiresAt: now + ttlMs,
+            activeSlots: activeCount({ ...cur, slots: nextSlots }),
+            maxSlots: MAX_TG_SLOTS,
+          });
         }
         continue;
       }
@@ -622,40 +1048,150 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       // action === 'acquire'
       const existing = cur.slots.find((s) => s.holder === jid);
       if (existing) {
-        const nextSlots = cur.slots.map((s) => (s.holder === jid ? { holder: jid, expiresAt: now + ttlMs } : s));
-        const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: cur.lastAcquireAt });
+        const nextSlots = cur.slots.map((s) => (s.slotId === existing.slotId ? { ...s, expiresAt: now + ttlMs } : s));
+        const nextJson = JSON.stringify({
+          slots: nextSlots,
+          lastLoginAt: cur.lastLoginAt,
+          authBlockedUntil: cur.authBlockedUntil,
+        });
         const upd = await env.DB.prepare(
           "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
         )
           .bind(nextJson, nowIso(), rawVal)
           .run();
         if (Number(upd.meta?.changes || 0) > 0) {
-          return json({ ok: true, acquired: true, retryAfterSec: 0, activeSlots: nextSlots.length, maxSlots: MAX_TG_SLOTS });
+          const validSession =
+            supportsPool && !hasLocalSession && existing.sessionEnc && (!tokenTag || existing.tokenTag === tokenTag)
+              ? existing.sessionEnc
+              : null;
+          return json({
+            ok: true,
+            acquired: true,
+            slotId: existing.slotId,
+            sessionEnc: validSession,
+            retryAfterSec: 0,
+            activeSlots: activeCount({ ...cur, slots: nextSlots }),
+            maxSlots: MAX_TG_SLOTS,
+          });
         }
         continue;
       }
 
-      if (cur.slots.length >= MAX_TG_SLOTS) {
-        return json({ ok: true, acquired: false, retryAfterSec: 8, activeSlots: cur.slots.length, maxSlots: MAX_TG_SLOTS });
-      }
-      const sinceLast = now - cur.lastAcquireAt;
-      if (cur.slots.length > 0 && sinceLast < TG_LOGIN_STAGGER_MS) {
-        const waitSec = Math.max(2, Math.ceil((TG_LOGIN_STAGGER_MS - sinceLast) / 1000));
-        return json({ ok: true, acquired: false, retryAfterSec: waitSec, activeSlots: cur.slots.length, maxSlots: MAX_TG_SLOTS });
+      const freeSlots = cur.slots.filter((s) => !s.holder);
+      if (!freeSlots.length) {
+        return json({
+          ok: true,
+          acquired: false,
+          retryAfterSec: 8,
+          activeSlots: MAX_TG_SLOTS,
+          maxSlots: MAX_TG_SLOTS,
+        });
       }
 
-      const nextSlots = [...cur.slots, { holder: jid, expiresAt: now + ttlMs }];
-      const nextJson = JSON.stringify({ slots: nextSlots, lastAcquireAt: now });
+      const authBlocked = cur.authBlockedUntil > now;
+      const authWaitSec = authBlocked ? Math.max(5, Math.ceil((cur.authBlockedUntil - now) / 1000)) : 0;
+
+      // Pick best slot:
+      // 1) If runner already has its own local StringSession (same VM download->upload), take any free slot (prefer empty slot so pooled keys stay warm)
+      // 2) If runner supports pooling, prefer a free slot with a matching pooled StringSession whose 18s IP-drain cooldown elapsed
+      // 3) Otherwise pick a free slot for fresh login (must pass authBlockedUntil AND 18s login stagger!)
+      let chosen: PoolSlot | null = null;
+      let needsFreshLogin = false;
+
+      if (supportsPool && hasLocalSession) {
+        chosen = freeSlots.find((s) => !s.sessionEnc) || freeSlots[0];
+        needsFreshLogin = false;
+      } else if (supportsPool) {
+        const warmReady = freeSlots.find(
+          (s) =>
+            Boolean(s.sessionEnc) &&
+            (!tokenTag || s.tokenTag === tokenTag) &&
+            now - s.releasedAt >= SLOT_IP_COOLDOWN_MS,
+        );
+        if (warmReady) {
+          chosen = warmReady;
+          needsFreshLogin = false;
+        } else {
+          // Wait briefly if a warm slot is just finishing its 18s TCP-drain cooldown instead of minting a brand new login!
+          const warmCooling = freeSlots.find(
+            (s) => Boolean(s.sessionEnc) && (!tokenTag || s.tokenTag === tokenTag) && now - s.releasedAt < SLOT_IP_COOLDOWN_MS,
+          );
+          if (warmCooling) {
+            const waitSec = Math.max(2, Math.ceil((SLOT_IP_COOLDOWN_MS - (now - warmCooling.releasedAt)) / 1000));
+            return json({
+              ok: true,
+              acquired: false,
+              retryAfterSec: waitSec,
+              reason: 'slot_cooldown',
+              activeSlots: activeCount(cur),
+              maxSlots: MAX_TG_SLOTS,
+            });
+          }
+          chosen = freeSlots.find((s) => !s.sessionEnc) || freeSlots[0];
+          needsFreshLogin = true;
+        }
+      } else {
+        // Legacy runner (e.g. already-running Run #15 jobs): always performs fresh login; protect it with stagger & auth cooldown
+        chosen = freeSlots.find((s) => !s.sessionEnc) || freeSlots[0];
+        needsFreshLogin = true;
+      }
+
+      if (needsFreshLogin) {
+        if (authBlocked) {
+          return json({
+            ok: true,
+            acquired: false,
+            retryAfterSec: Math.min(30, authWaitSec),
+            authBlockedUntil: cur.authBlockedUntil,
+            reason: 'auth_cooldown',
+            activeSlots: activeCount(cur),
+            maxSlots: MAX_TG_SLOTS,
+          });
+        }
+        const sinceLast = now - cur.lastLoginAt;
+        if (sinceLast < TG_LOGIN_STAGGER_MS) {
+          const waitSec = Math.max(2, Math.ceil((TG_LOGIN_STAGGER_MS - sinceLast) / 1000));
+          return json({
+            ok: true,
+            acquired: false,
+            retryAfterSec: waitSec,
+            reason: 'login_stagger',
+            activeSlots: activeCount(cur),
+            maxSlots: MAX_TG_SLOTS,
+          });
+        }
+      }
+
+      const chosenId = chosen.slotId;
+      const nextSlots = cur.slots.map((s) =>
+        s.slotId === chosenId ? { ...s, holder: jid, expiresAt: now + ttlMs } : s,
+      );
+      const nextLastLoginAt = needsFreshLogin ? now : cur.lastLoginAt;
+      const nextJson = JSON.stringify({
+        slots: nextSlots,
+        lastLoginAt: nextLastLoginAt,
+        authBlockedUntil: cur.authBlockedUntil,
+      });
       const upd = await env.DB.prepare(
         "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'tg_mtproto_lease' AND value_json = ?",
       )
         .bind(nextJson, nowIso(), rawVal)
         .run();
       if (Number(upd.meta?.changes || 0) > 0) {
-        return json({ ok: true, acquired: true, retryAfterSec: 0, activeSlots: nextSlots.length, maxSlots: MAX_TG_SLOTS });
+        const giveSession =
+          supportsPool && !hasLocalSession && !needsFreshLogin && chosen.sessionEnc ? chosen.sessionEnc : null;
+        return json({
+          ok: true,
+          acquired: true,
+          slotId: chosenId,
+          sessionEnc: giveSession,
+          retryAfterSec: 0,
+          activeSlots: activeCount({ ...cur, slots: nextSlots }),
+          maxSlots: MAX_TG_SLOTS,
+        });
       }
     }
-    return json({ ok: true, acquired: false, retryAfterSec: 4 });
+    return json({ ok: true, acquired: false, retryAfterSec: 5 });
   }
 
   // POST /api/webhook/inspect
@@ -712,7 +1248,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     if (path === '/api/telegram/webhook' && request.method === 'POST') {
       return await handleTelegramWebhook(env, request, {
         waitUntil: (p) => ctx.waitUntil(p),
-        reconcileActiveJobs,
+        reconcileActiveJobs: (e, opts) => reconcileActiveJobs(e, opts),
+        retryFailedBatch: (e) => retryJobsBatch(e, { dedupeActiveOrCompleted: true, limit: 40 }),
         purgeCompletedRuns: async (e) => {
           const r = await purgeCompletedWorkflowRuns(e, { maxAgeHours: 0, limit: 50 });
           if (r.remaining === 0) {
@@ -1127,8 +1664,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
     // 10. Jobs (List + Reconcile, Create Single/Batch, Cancel, Retry, Delete, Release cleanup)
     if (path === '/api/jobs' && request.method === 'GET') {
-      if (url.searchParams.get('reconcile') !== '0') {
-        await reconcileActiveJobs(env).catch(() => {});
+      const recParam = url.searchParams.get('reconcile');
+      if (recParam !== '0') {
+        await reconcileActiveJobs(env, { force: recParam === 'force' }).catch(() => {});
         await maybeAutoPurgeOldRuns(env).catch(() => {});
       }
       const statusFilter = (url.searchParams.get('status') || 'all').toLowerCase();
@@ -1457,6 +1995,16 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       );
     }
 
+    if (path === '/api/jobs/retry-batch' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as { jobIds?: string[]; dedupe?: boolean };
+      const res = await retryJobsBatch(env, {
+        jobIds: Array.isArray(body.jobIds) ? body.jobIds : undefined,
+        dedupeActiveOrCompleted: body.dedupe !== false,
+      });
+      if (!res.ok) return errorJson(res.error || 'Could not retry failed jobs', 400);
+      return withCookie(json(res), slidingCookie);
+    }
+
     const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
     if (mCancel && request.method === 'POST') {
       const row = await env.DB.prepare('SELECT id, gh_run_id, status FROM jobs WHERE id = ?')
@@ -1464,8 +2012,19 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         .first<{ id: string; gh_run_id: number | null; status: string }>();
       if (!row) return errorJson('Job not found', 404);
       let ghCancelled = false;
+      let otherActiveSiblings = 0;
       if (row.gh_run_id) {
-        ghCancelled = await cancelWorkflowRun(env, row.gh_run_id).catch(() => false);
+        const sibRow = await env.DB.prepare(
+          `SELECT COUNT(*) AS n FROM jobs
+           WHERE gh_run_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`,
+        )
+          .bind(row.gh_run_id, row.id)
+          .first<{ n: number }>();
+        otherActiveSiblings = Number(sibRow?.n || 0);
+        // Only cancel the GitHub workflow run if NO other active sibling matrix jobs share this run!
+        if (otherActiveSiblings === 0) {
+          ghCancelled = await cancelWorkflowRun(env, row.gh_run_id).catch(() => false);
+        }
       }
       await env.DB.prepare(
         "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?",
@@ -1473,7 +2032,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         .bind(nowIso(), nowIso(), row.id)
         .run();
       await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(row.id).run();
-      return withCookie(json({ ok: true, ghCancelled }), slidingCookie);
+      return withCookie(
+        json({ ok: true, ghCancelled, cooperativeOnly: otherActiveSiblings > 0, otherActiveSiblings }),
+        slidingCookie,
+      );
     }
 
     const mRetry = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry$/);

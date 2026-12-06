@@ -142,7 +142,8 @@ export interface TgUpdate {
 
 export interface TelegramRuntimeHooks {
   waitUntil?: (promise: Promise<unknown>) => void;
-  reconcileActiveJobs: (env: Env) => Promise<void>;
+  reconcileActiveJobs: (env: Env, opts?: { force?: boolean }) => Promise<void>;
+  retryFailedBatch: (env: Env) => Promise<{ ok: boolean; jobIds: string[]; batchId: string | null; skipped: number; error?: string }>;
   purgeCompletedRuns: (env: Env) => Promise<{ deleted: number; failed: number; remaining: number }>;
   listCustomPresets: (env: Env) => Promise<PresetDefinition[]>;
   retryJobById: (env: Env, jobId: string) => Promise<{ ok: boolean; newJobId?: string; error?: string; title?: string }>;
@@ -1450,12 +1451,21 @@ async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgIn
      ORDER BY progress_pct DESC, created_at ASC LIMIT 60`,
   ).all<Record<string, unknown>>();
 
+  const cutoff48h = new Date(Date.now() - 48 * 3_600_000).toISOString();
   const { results: recentFailed } = await env.DB.prepare(
-    `SELECT id, title, error_message, completed_at
-     FROM jobs
-     WHERE status = 'failed'
-     ORDER BY updated_at DESC LIMIT 3`,
-  ).all<Record<string, unknown>>();
+    `SELECT j.id, j.title, j.error_message, j.completed_at
+     FROM jobs j
+     WHERE j.status = 'failed'
+       AND j.created_at >= ?
+       AND NOT EXISTS (
+         SELECT 1 FROM jobs j2
+         WHERE j2.source_url_hash = j.source_url_hash
+           AND j2.status NOT IN ('failed','cancelled')
+       )
+     ORDER BY j.updated_at DESC LIMIT 20`,
+  )
+    .bind(cutoff48h)
+    .all<Record<string, unknown>>();
 
   const active = allActive || [];
   const hhmmss = new Date().toISOString().slice(11, 19);
@@ -1528,12 +1538,21 @@ async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgIn
   }
 
   if (recentFailed?.length) {
-    lines.push('\n<b>Recent Failed:</b>');
-    for (const f of recentFailed) {
+    lines.push(`\n<b>Failed (${recentFailed.length}):</b>`);
+    const shownFailed = recentFailed.slice(0, 4);
+    for (const f of shownFailed) {
       lines.push(
         `• ❌ <b>${escHtml(trunc(String(f.title), 34))}</b> — <i>${escHtml(trunc(String(f.error_message || 'error'), 65))}</i>`,
       );
-      kb.push([{ text: `🔁 Retry: ${trunc(String(f.title), 26)}`, callback_data: `retry:${String(f.id)}` }]);
+      if (recentFailed.length <= 3) {
+        kb.push([{ text: `🔁 Retry: ${trunc(String(f.title), 26)}`, callback_data: `retry:${String(f.id)}` }]);
+      }
+    }
+    if (recentFailed.length > shownFailed.length) {
+      lines.push(`<i>…and ${recentFailed.length - shownFailed.length} more failed job(s)</i>`);
+    }
+    if (recentFailed.length > 1) {
+      kb.push([{ text: `🔁 Retry All Failed (${recentFailed.length})`, callback_data: 'p:retryfail' }]);
     }
   }
 
@@ -2471,7 +2490,7 @@ async function handleMessage(
     }
 
     if (cmd === '/status') {
-      await hooks.reconcileActiveJobs(env).catch(() => {});
+      await hooks.reconcileActiveJobs(env, { force: true }).catch(() => {});
       await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { forceNew: true });
       return;
     }
@@ -2780,16 +2799,31 @@ async function cancelJobFromBot(env: Env, jobId: string): Promise<string> {
   if (!job) return 'Job not found.';
   if (['completed', 'failed', 'cancelled'].includes(job.status)) return `Job already ${job.status}.`;
   let ghCancelled = false;
+  let otherSibs = 0;
   if (job.gh_run_id) {
-    ghCancelled = await cancelWorkflowRun(env, job.gh_run_id).catch(() => false);
+    const sibRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM jobs
+       WHERE gh_run_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`,
+    )
+      .bind(job.gh_run_id, job.id)
+      .first<{ n: number }>();
+    otherSibs = Number(sibRow?.n || 0);
+    if (otherSibs === 0) {
+      ghCancelled = await cancelWorkflowRun(env, job.gh_run_id).catch(() => false);
+    }
   }
   await env.DB.prepare(
-    "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', updated_at = ?, completed_at = ? WHERE id = ?",
+    "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?",
   )
     .bind(nowIso(), nowIso(), job.id)
     .run();
   await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(job.id).run();
-  return `🛑 Cancelled "${trunc(job.title, 36)}"${ghCancelled ? ' (+ GitHub runner)' : ''}.`;
+  const note = ghCancelled
+    ? ' (+ GitHub runner)'
+    : otherSibs > 0
+      ? ` (sibling jobs kept running)`
+      : '';
+  return `🛑 Cancelled "${trunc(job.title, 36)}"${note}.`;
 }
 
 async function triggerBotBatchStart(
@@ -3284,9 +3318,20 @@ async function handleCallback(
 
   // Status / Recent / Clean runs / Cancel / Retry / Live Move Album
   if (data === 'p:stat') {
-    await hooks.reconcileActiveJobs(env).catch(() => {});
+    await hooks.reconcileActiveJobs(env, { force: true }).catch(() => {});
     await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
     await answer('Refreshed');
+    return;
+  }
+
+  if (data === 'p:retryfail') {
+    const res = await hooks.retryFailedBatch(env);
+    if (res.ok) {
+      await answer(`🔁 Retrying ${res.jobIds.length} failed job(s) in 1 batch`);
+      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    } else {
+      await answer(res.error || 'No failed jobs to retry', true);
+    }
     return;
   }
 

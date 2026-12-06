@@ -74,6 +74,31 @@ export async function getWorkflowRun(env: Env, runId: number): Promise<{
   };
 }
 
+export interface WorkflowRunJob {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  html_url: string;
+}
+
+export async function listWorkflowRunJobs(env: Env, runId: number): Promise<WorkflowRunJob[]> {
+  const all: WorkflowRunJob[] = [];
+  for (let page = 1; page <= 2; page++) {
+    const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/jobs?per_page=100&page=${page}`, {
+      headers: ghHeaders(env),
+    });
+    if (!res.ok) break;
+    const data = (await res.json()) as { total_count?: number; jobs?: WorkflowRunJob[] };
+    const batch = data.jobs || [];
+    all.push(...batch);
+    if (batch.length < 100 || (typeof data.total_count === 'number' && all.length >= data.total_count)) break;
+  }
+  return all;
+}
+
 export async function cancelWorkflowRun(env: Env, runId: number): Promise<boolean> {
   const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/cancel`, {
     method: 'POST',

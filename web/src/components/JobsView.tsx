@@ -88,8 +88,23 @@ export function JobsView({
   const [newAlbumPublic, setNewAlbumPublic] = useState(false);
   const [savingAlbum, setSavingAlbum] = useState(false);
   const [refreshingAlbums, setRefreshingAlbums] = useState(false);
+  const [retryingFailed, setRetryingFailed] = useState(false);
 
   const visibleActiveJobs = useMemo(() => jobs.filter((j) => isActiveStatus(j.status)), [jobs]);
+  const retryableFailedJobs = useMemo(() => {
+    const activeOrDoneUrls = new Set(
+      jobs.filter((j) => j.status !== 'failed' && j.status !== 'cancelled').map((j) => j.source_url),
+    );
+    const seen = new Set<string>();
+    const out: JobRecord[] = [];
+    for (const j of jobs) {
+      if (j.status !== 'failed') continue;
+      if (j.source_url && (activeOrDoneUrls.has(j.source_url) || seen.has(j.source_url))) continue;
+      if (j.source_url) seen.add(j.source_url);
+      out.push(j);
+    }
+    return out;
+  }, [jobs]);
   const selectedActiveIds = useMemo(() => {
     const activeSet = new Set(visibleActiveJobs.map((j) => j.id));
     return Array.from(selectedIds).filter((id) => activeSet.has(id));
@@ -188,8 +203,13 @@ export function JobsView({
   async function handleCancel(id: string) {
     setBusyId(id);
     try {
-      await api.cancelJob(id);
-      notify('Cancellation requested', 'info');
+      const res = await api.cancelJob(id);
+      notify(
+        res.cooperativeOnly
+          ? 'Cancel requested — runner will abort on next heartbeat without stopping sibling jobs'
+          : 'Cancellation requested',
+        'info',
+      );
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Cancel failed', 'err');
@@ -208,6 +228,24 @@ export function JobsView({
       notify(err instanceof Error ? err.message : 'Retry failed', 'err');
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleRetryAllFailed() {
+    if (!retryableFailedJobs.length) return;
+    setRetryingFailed(true);
+    try {
+      const res = await api.retryBatch(
+        retryableFailedJobs.map((j) => j.id),
+        true,
+      );
+      const skipNote = res.skipped > 0 ? ` (${res.skipped} already active/done skipped)` : '';
+      notify(`Re-dispatched ${res.jobIds.length} failed job(s) in 1 batch${skipNote}`, 'ok');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Batch retry failed', 'err');
+    } finally {
+      setRetryingFailed(false);
     }
   }
 
@@ -268,7 +306,7 @@ export function JobsView({
             {stats.activeJobs}
           </div>
           <div className="kpi-sub">
-            {stats.activeJobs > 0 ? 'Live polling every 4s' : 'Idle · 0 min/s'}
+            {stats.activeJobs > 0 ? 'Live polling every 15s' : 'Idle · 0 min/s'}
           </div>
         </div>
 
@@ -331,8 +369,8 @@ export function JobsView({
           ))}
         </div>
 
-        <div className="row" style={{ flex: '1 1 240px', maxWidth: 380 }}>
-          <div style={{ position: 'relative', flex: 1 }}>
+        <div className="row" style={{ flex: '1 1 260px', maxWidth: 540, flexWrap: 'wrap' }}>
+          <div style={{ position: 'relative', flex: '1 1 180px' }}>
             <Search size={13} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-3)', pointerEvents: 'none' }} />
             <input
               type="search"
@@ -354,6 +392,19 @@ export function JobsView({
           >
             <RefreshCw size={13} className={loading ? 'spin' : ''} />
           </button>
+          {retryableFailedJobs.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              style={{ height: 32, whiteSpace: 'nowrap' }}
+              disabled={retryingFailed}
+              onClick={() => void handleRetryAllFailed()}
+              title="Re-run all failed jobs together in a single GitHub Actions batch"
+            >
+              {retryingFailed ? <Loader2 size={12} className="spin" /> : <RotateCcw size={12} />}
+              Retry Failed ({retryableFailedJobs.length})
+            </button>
+          ) : null}
           {visibleActiveJobs.length > 0 ? (
             <button
               type="button"
@@ -426,6 +477,8 @@ export function JobsView({
             const allLinks = job.files.map((f) => f.url).filter((u) => Boolean(u && /^https?:\/\//i.test(u)));
 
             const isSelected = active && selectedIds.has(job.id);
+            const staleMin =
+              active && job.updated_at ? Math.floor((Date.now() - Date.parse(job.updated_at)) / 60_000) : 0;
 
             return (
               <article
@@ -612,6 +665,11 @@ export function JobsView({
                     <div className="row-between mono" style={{ fontSize: 11.5, color: 'var(--text-2)', flexWrap: 'wrap', gap: 8 }}>
                       <span>
                         <strong style={{ color: 'var(--cyan)' }}>{job.progress_pct.toFixed(1)}%</strong> · {job.stage_label}
+                        {staleMin >= 3 ? (
+                          <span style={{ color: '#fbbf24', marginLeft: 8 }} title="No heartbeat received recently — click Refresh to sync with GitHub Actions">
+                            · updated {staleMin}m ago
+                          </span>
+                        ) : null}
                       </span>
                       <span className="row" style={{ gap: 10 }}>
                         {job.speed_text ? <span>{job.speed_text}</span> : null}

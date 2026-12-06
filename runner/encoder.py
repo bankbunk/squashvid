@@ -621,36 +621,47 @@ def _run_ffmpeg_with_progress(
     cur_speed = ""
     cur_out_us = 0
     assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.strip()
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        if k == "fps":
-            cur_fps = v.strip()
-        elif k == "speed":
-            cur_speed = v.strip()
-        elif k in ("out_time_us", "out_time_ms") and v.lstrip("-").isdigit():
-            val = int(v)
-            if val >= 0:
-                cur_out_us = val
-        elif k == "progress" and progress_cb and total_dur_sec > 0:
-            done_sec = cur_out_us / 1_000_000.0
-            frac = max(0.0, min(1.0, done_sec / total_dur_sec))
-            pct = pct_offset + frac * pct_span
-            spd_num = 0.0
-            m_spd = re.search(r"([0-9.]+)x", cur_speed)
-            if m_spd:
-                spd_num = float(m_spd.group(1))
-            eta_s = int((total_dur_sec - done_sec) / spd_num) if spd_num > 0.005 else None
-            parts = []
-            if label_prefix:
-                parts.append(label_prefix)
-            if cur_speed and cur_speed != "N/A":
-                parts.append(cur_speed)
-            if cur_fps and cur_fps not in ("0", "0.0", "0.00", "N/A"):
-                parts.append(f"{cur_fps} fps")
-            progress_cb(pct, " · ".join(parts), eta_s)
+    try:
+        for raw in proc.stdout:
+            line = raw.strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k == "fps":
+                cur_fps = v.strip()
+            elif k == "speed":
+                cur_speed = v.strip()
+            elif k in ("out_time_us", "out_time_ms") and v.lstrip("-").isdigit():
+                val = int(v)
+                if val >= 0:
+                    cur_out_us = val
+            elif k == "progress" and progress_cb and total_dur_sec > 0:
+                done_sec = cur_out_us / 1_000_000.0
+                frac = max(0.0, min(1.0, done_sec / total_dur_sec))
+                pct = pct_offset + frac * pct_span
+                spd_num = 0.0
+                m_spd = re.search(r"([0-9.]+)x", cur_speed)
+                if m_spd:
+                    spd_num = float(m_spd.group(1))
+                eta_s = int((total_dur_sec - done_sec) / spd_num) if spd_num > 0.005 else None
+                parts = []
+                if label_prefix:
+                    parts.append(label_prefix)
+                if cur_speed and cur_speed != "N/A":
+                    parts.append(cur_speed)
+                if cur_fps and cur_fps not in ("0", "0.0", "0.00", "N/A"):
+                    parts.append(f"{cur_fps} fps")
+                progress_cb(pct, " · ".join(parts), eta_s)
+    except BaseException:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise
 
     stderr_text = proc.stderr.read() if proc.stderr else ""
     rc = proc.wait()

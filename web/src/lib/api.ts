@@ -182,11 +182,12 @@ export const api = {
   getInspection: (id: string) =>
     req<{ ok: boolean; inspection: InspectionResponse }>(`/api/inspect/${encodeURIComponent(id)}`),
 
-  listJobs: (params?: { status?: string; q?: string; reconcile?: boolean }) => {
+  listJobs: (params?: { status?: string; q?: string; reconcile?: boolean | 'force' }) => {
     const qs = new URLSearchParams();
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     if (params?.q?.trim()) qs.set('q', params.q.trim());
     if (params?.reconcile === false) qs.set('reconcile', '0');
+    else if (params?.reconcile === 'force') qs.set('reconcile', 'force');
     const s = qs.toString();
     return req<{ ok: boolean; jobs: JobRecord[]; stats: DashboardStats }>(`/api/jobs${s ? '?' + s : ''}`);
   },
@@ -241,12 +242,21 @@ export const api = {
     }>('/api/jobs/album', { method: 'PATCH', body: JSON.stringify(payload) }),
 
   cancelJob: (id: string) =>
-    req<{ ok: boolean; ghCancelled: boolean }>(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+    req<{ ok: boolean; ghCancelled: boolean; cooperativeOnly?: boolean; otherActiveSiblings?: number }>(
+      `/api/jobs/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST' },
+    ),
 
   retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string }) =>
     req<{ ok: boolean; jobId: string }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
       body: JSON.stringify(body || {}),
+    }),
+
+  retryBatch: (jobIds?: string[], dedupe = true) =>
+    req<{ ok: boolean; jobIds: string[]; batchId: string | null; skipped: number }>('/api/jobs/retry-batch', {
+      method: 'POST',
+      body: JSON.stringify({ jobIds, dedupe }),
     }),
 
   deleteJob: (id: string, deleteRelease = false) =>

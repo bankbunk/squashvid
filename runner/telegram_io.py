@@ -8,6 +8,7 @@ FFmpeg thumbnail generation, and safe fallback to standard Telethon / Bot API tr
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import math
@@ -17,13 +18,14 @@ import subprocess
 import threading
 import time
 import urllib.parse
-from contextlib import contextmanager
-from typing import Any, Callable, Iterator
+from dataclasses import dataclass
+from typing import Any, Callable
 
 import requests
 
 from bunkr import sanitize_filename
 from crypto_util import mask_value
+from webhook import JobCancelledError
 
 BOT_API_BASE = "https://api.telegram.org"
 BOT_API_DL_LIMIT = 19 * 1024 * 1024   # 19 MiB (cloud Bot API hard cap is 20 MB)
@@ -107,61 +109,285 @@ def _bot_api_post(bot_token: str, method: str, payload: dict[str, Any], timeout:
         return {"ok": False, "description": str(exc)}
 
 
-@contextmanager
-def telegram_mtproto_lease(
+def _token_tag(bot_token: str) -> str:
+    return hashlib.sha256(bot_token.strip().encode("utf-8")).hexdigest()[:16]
+
+
+class _InvalidPooledSession(Exception):
+    """Raised when a pooled MTProto StringSession is rejected/invalidated by Telegram."""
+    pass
+
+
+class _AuthFloodWaitSignal(Exception):
+    """Raised when auth.importBotAuthorization hits FloodWait so the outer lease loop can coordinate cooldown."""
+    def __init__(self, seconds: int, invalidate_session: bool = False) -> None:
+        super().__init__(f"Telegram auth FloodWait ({seconds}s)")
+        self.seconds = max(5, int(seconds))
+        self.invalidate_session = invalidate_session
+
+
+@dataclass
+class _AcquiredSlot:
+    slot_id: int | None
+    session_str: str | None
+    renew_cb: Callable[[], None]
+    save_session_cb: Callable[[str | None, bool], None]
+    is_pooled: bool = False
+
+
+def _is_session_invalid_error(exc: BaseException) -> bool:
+    name = exc.__class__.__name__
+    if name in (
+        "AuthKeyDuplicatedError",
+        "AuthKeyUnregisteredError",
+        "AuthKeyInvalidError",
+        "SessionRevokedError",
+        "SessionExpiredError",
+        "UnauthorizedError",
+        "UserDeactivatedError",
+        "UserDeactivatedBanError",
+    ):
+        return True
+    msg = str(exc).upper()
+    return any(
+        tok in msg
+        for tok in ("AUTH_KEY_DUPLICATED", "AUTH_KEY_UNREGISTERED", "AUTH_KEY_INVALID", "SESSION_REVOKED")
+    )
+
+
+def _sleep_interruptible(
+    seconds: float,
     webhook_client: Any,
+    stage: str,
+    label: str,
+    base_pct: float,
+) -> None:
+    """Sleep in short slices, checking for single-job cancellation and keeping heartbeats warm."""
+    end = time.monotonic() + max(0.0, seconds)
+    last_ping = time.monotonic()
+    while True:
+        rem = end - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(rem, 15.0))
+        if webhook_client is not None:
+            if getattr(webhook_client, "cancelled", False):
+                raise JobCancelledError("Cancelled by user")
+            now = time.monotonic()
+            if now - last_ping >= 45.0:
+                last_ping = now
+                rem_min = max(1, math.ceil((end - now) / 60.0))
+                webhook_client.progress(stage, f"{label} ({rem_min}m left)", base_pct, force=True)
+
+
+def _run_with_mtproto_slot(
+    webhook_client: Any,
+    bot_token: str,
     label: str,
     stage: str,
     base_pct: float,
+    work_fn: Callable[[_AcquiredSlot], Any],
     max_wait_sec: int = 7200,
-) -> Iterator[Callable[[], None]]:
-    """Acquire atomic 1-at-a-time MTProto lease from D1 so parallel runners never collide."""
-    if webhook_client is None or not hasattr(webhook_client, "tg_lease"):
-        yield (lambda: None)
-        return
+) -> Any:
+    """Acquire a 3-slot pooled MTProto lease, coordinate auth cooldowns, and self-heal dead sessions.
 
-    acquired = False
+    Never fails open during transient API/Vercel blips (preventing thundering-herd auth floods).
+    """
+    token_tag = _token_tag(bot_token)
+
+    if webhook_client is None or not hasattr(webhook_client, "tg_lease"):
+        slot = _AcquiredSlot(
+            slot_id=None,
+            session_str=None,
+            renew_cb=lambda: None,
+            save_session_cb=lambda _s, _inv: None,
+            is_pooled=False,
+        )
+        return work_fn(slot)
+
     deadline = time.monotonic() + max_wait_sec
     attempt = 0
     consecutive_err = 0
-    last_renew = time.monotonic()
+    session_heal_attempts = 0
+    cooldown_attempts = 0
 
     while time.monotonic() < deadline:
+        if getattr(webhook_client, "cancelled", False):
+            raise JobCancelledError("Cancelled by user")
+
         attempt += 1
-        res = webhook_client.tg_lease("acquire", ttl_sec=240)
+        res = webhook_client.tg_lease(
+            "acquire",
+            ttl_sec=240,
+            supports_pool=True,
+            has_local_session=False,
+            token_tag=token_tag,
+        )
         if res is None:
             consecutive_err += 1
-            if consecutive_err >= 5:
-                print("[telegram] lease endpoint unreachable; proceeding after jitter", flush=True)
-                time.sleep(random.uniform(2.0, 6.0))
-                break
-        else:
-            consecutive_err = 0
-            if res.get("acquired"):
-                acquired = True
-                last_renew = time.monotonic()
-                if attempt > 1:
-                    print(f"[telegram] acquired MTProto lease after {attempt} checks", flush=True)
-                break
-        if attempt == 1 or attempt % 4 == 0:
-            webhook_client.progress(stage, label, base_pct, force=(attempt == 1))
-        sleep_s = float((res or {}).get("retryAfterSec") or 8) + random.uniform(0.5, 3.0)
-        time.sleep(min(sleep_s, 15.0))
+            if consecutive_err == 1 or consecutive_err % 6 == 0:
+                print(
+                    f"[telegram] lease endpoint temporarily unreachable (attempt {consecutive_err}); retrying safely...",
+                    flush=True,
+                )
+                webhook_client.progress(
+                    stage,
+                    "Waiting for Squash API / Telegram slot...",
+                    base_pct,
+                    force=(consecutive_err == 1),
+                )
+            # Bounded exponential backoff (8s -> 25s + jitter) — NEVER fail open into a login storm!
+            backoff = min(25.0, 6.0 + consecutive_err * 2.5) + random.uniform(1.0, 4.0)
+            time.sleep(backoff)
+            continue
 
-    def _maybe_renew() -> None:
-        nonlocal last_renew
-        if not acquired:
-            return
-        now = time.monotonic()
-        if now - last_renew >= 80.0:
-            last_renew = now
-            webhook_client.tg_lease("renew", ttl_sec=240)
+        consecutive_err = 0
+        if res.get("cancelled"):
+            raise JobCancelledError("Cancelled by user")
 
-    try:
-        yield _maybe_renew
-    finally:
-        if acquired:
-            webhook_client.tg_lease("release")
+        if not res.get("acquired"):
+            reason = str(res.get("reason") or "")
+            auth_blocked_until = int(res.get("authBlockedUntil") or 0)
+            wait_label = label
+            if reason == "auth_cooldown" and auth_blocked_until > 0:
+                rem_s = max(5, int((auth_blocked_until - int(time.time() * 1000)) / 1000))
+                rem_m = max(1, math.ceil(rem_s / 60))
+                wait_label = f"Telegram auth cooldown ({rem_m}m left)..."
+            elif reason == "slot_cooldown":
+                wait_label = "Waiting for Telegram session cooldown..."
+            if attempt == 1 or attempt % 4 == 0:
+                webhook_client.progress(stage, wait_label, base_pct, force=(attempt == 1))
+            sleep_s = float(res.get("retryAfterSec") or 8) + random.uniform(0.5, 3.0)
+            time.sleep(min(sleep_s, 30.0))
+            continue
+
+        # Slot acquired!
+        slot_id = res.get("slotId")
+        raw_enc = res.get("sessionEnc")
+        pooled_session_str: str | None = None
+        if isinstance(raw_enc, str) and raw_enc.strip():
+            try:
+                dec = webhook_client.decrypt_secret_blob(raw_enc.strip())
+                s_val = str(dec.get("s") or "").strip()
+                t_val = str(dec.get("t") or "").strip()
+                if s_val and (not t_val or t_val == token_tag):
+                    pooled_session_str = s_val
+                    mask_value(pooled_session_str)
+            except Exception:
+                pooled_session_str = None
+
+        if attempt > 1 or pooled_session_str:
+            mode_txt = "warm pooled session" if pooled_session_str else "fresh login slot"
+            print(f"[telegram] acquired slot #{slot_id} ({mode_txt}) after {attempt} check(s)", flush=True)
+
+        last_renew = time.monotonic()
+        pending_session_enc: dict[str, Any] = {"enc": None, "invalidate": False}
+
+        def _maybe_renew() -> None:
+            nonlocal last_renew
+            now = time.monotonic()
+            if now - last_renew >= 80.0:
+                last_renew = now
+                r = webhook_client.tg_lease("renew", ttl_sec=240)
+                if isinstance(r, dict) and r.get("cancelled"):
+                    raise JobCancelledError("Cancelled by user")
+
+        def _save_session(new_session_str: str | None, invalidate: bool = False) -> None:
+            if invalidate:
+                pending_session_enc["enc"] = None
+                pending_session_enc["invalidate"] = True
+                webhook_client.tg_lease(
+                    "save_session",
+                    ttl_sec=240,
+                    slot_id=slot_id,
+                    invalidate_session=True,
+                )
+                return
+            if new_session_str:
+                mask_value(new_session_str)
+                try:
+                    enc = webhook_client.encrypt_secret_blob({"s": new_session_str, "t": token_tag})
+                    pending_session_enc["enc"] = enc
+                    pending_session_enc["invalidate"] = False
+                    webhook_client.tg_lease(
+                        "save_session",
+                        ttl_sec=240,
+                        slot_id=slot_id,
+                        session_enc=enc,
+                        token_tag=token_tag,
+                    )
+                except Exception:
+                    pass
+
+        slot = _AcquiredSlot(
+            slot_id=slot_id if isinstance(slot_id, int) else None,
+            session_str=pooled_session_str,
+            renew_cb=_maybe_renew,
+            save_session_cb=_save_session,
+            is_pooled=bool(pooled_session_str),
+        )
+
+        released_already = False
+        try:
+            return work_fn(slot)
+        except _AuthFloodWaitSignal as fw:
+            cooldown_attempts += 1
+            wait_s = fw.seconds + 5
+            print(
+                f"[telegram] auth FloodWait {fw.seconds}s — broadcasting shared cooldown & releasing slot #{slot_id}",
+                flush=True,
+            )
+            webhook_client.tg_lease(
+                "cooldown",
+                cooldown_sec=wait_s,
+                invalidate_session=fw.invalidate_session,
+            )
+            released_already = True
+            if wait_s > 5400 or cooldown_attempts > 3 or (time.monotonic() + wait_s + 120) > deadline:
+                raise RuntimeError(
+                    f"Telegram auth rate limit ({fw.seconds}s FloodWait) exceeded safe runner wait budget."
+                ) from fw
+            rem_min = max(1, math.ceil(wait_s / 60))
+            webhook_client.progress(
+                stage,
+                f"Telegram auth cooldown (waiting {rem_min}m)...",
+                base_pct,
+                force=True,
+            )
+            _sleep_interruptible(
+                wait_s + random.uniform(3.0, 12.0),
+                webhook_client,
+                stage,
+                "Telegram auth cooldown",
+                base_pct,
+            )
+            continue
+        except _InvalidPooledSession as inv:
+            session_heal_attempts += 1
+            print(
+                f"[telegram] pooled slot #{slot_id} invalidated ({inv}); clearing slot & retrying ({session_heal_attempts}/2)",
+                flush=True,
+            )
+            pending_session_enc["enc"] = None
+            pending_session_enc["invalidate"] = True
+            if session_heal_attempts > 2:
+                raise RuntimeError(f"Telegram session repeatedly invalidated: {inv}") from inv
+            # Release with invalidate_session=True in finally, then re-acquire cleanly
+            time.sleep(2.0)
+            continue
+        finally:
+            if not released_already:
+                # Brief socket drain after Telethon disconnect() before releasing pooled slot for other IPs
+                time.sleep(2.0)
+                webhook_client.tg_lease(
+                    "release",
+                    slot_id=slot_id,
+                    session_enc=pending_session_enc["enc"],
+                    token_tag=token_tag if pending_session_enc["enc"] else None,
+                    invalidate_session=bool(pending_session_enc["invalidate"]),
+                )
+
+    raise RuntimeError(f"Timed out waiting for a Telegram MTProto slot after {max_wait_sec // 60} minutes.")
 
 
 def _try_bot_api_small_download(
@@ -210,32 +436,78 @@ def _try_bot_api_small_download(
     return out_path
 
 
-async def _start_bot_client(api_id: int, api_hash: str, bot_token: str) -> Any:
+async def _start_bot_client(
+    api_id: int,
+    api_hash: str,
+    bot_token: str,
+    slot: _AcquiredSlot | None = None,
+) -> Any:
     from telethon import TelegramClient
     from telethon.errors import FloodWaitError
-    from telethon.sessions import MemorySession
+    from telethon.sessions import StringSession
 
+    # 1. Fast zero-login path: reuse pooled encrypted StringSession (0 auth.importBotAuthorization calls!)
+    if slot and slot.session_str:
+        pooled_client = TelegramClient(
+            StringSession(slot.session_str),
+            api_id,
+            api_hash,
+            receive_updates=False,
+            connection_retries=5,
+            retry_delay=2,
+            flood_sleep_threshold=120,
+        )
+        try:
+            await pooled_client.connect()
+            if await pooled_client.is_user_authorized():
+                return pooled_client
+            await pooled_client.disconnect()
+            raise _InvalidPooledSession("Pooled session reported unauthorized")
+        except _InvalidPooledSession:
+            raise
+        except Exception as exc:
+            try:
+                await pooled_client.disconnect()
+            except Exception:
+                pass
+            if _is_session_invalid_error(exc):
+                raise _InvalidPooledSession(exc.__class__.__name__) from exc
+            raise
+
+    # 2. Fresh bot login path (only runs once per empty pool slot!)
     client = TelegramClient(
-        MemorySession(),
+        StringSession(),
         api_id,
         api_hash,
         receive_updates=False,
         connection_retries=6,
         retry_delay=2,
-        flood_sleep_threshold=180,
+        flood_sleep_threshold=120,
     )
-    for attempt in range(1, 5):
-        try:
-            await client.start(bot_token=bot_token)
-            return client
-        except FloodWaitError as fw:
-            wait_s = int(getattr(fw, "seconds", 10)) + 2
-            print(f"[telegram] auth FloodWait {wait_s}s (attempt {attempt}/4)...", flush=True)
-            if wait_s > 600 or attempt == 4:
+    try:
+        await client.connect()
+        for attempt in range(1, 3):
+            try:
+                await client.sign_in(bot_token=bot_token)
+                new_sess = client.session.save()
+                if new_sess and slot is not None:
+                    slot.save_session_cb(new_sess, False)
+                return client
+            except FloodWaitError as fw:
+                wait_s = int(getattr(fw, "seconds", 10))
+                print(f"[telegram] auth FloodWait {wait_s}s (attempt {attempt}/2)...", flush=True)
+                if wait_s <= 45 and attempt == 1:
+                    await asyncio.sleep(wait_s + 2)
+                    continue
                 await client.disconnect()
-                raise
-            await asyncio.sleep(wait_s)
-    return client
+                raise _AuthFloodWaitSignal(wait_s, invalidate_session=False) from fw
+        return client
+    except Exception:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        raise
 
 
 def _doc_filename(doc: Any, fallback: str) -> str:
@@ -284,7 +556,7 @@ async def _parallel_download_document(
     total = int(doc.size)
     dc_id = int(doc.dc_id)
     part_count = max(1, math.ceil(total / PART_SIZE))
-    num_workers = min(part_count, 8 if total >= 80_000_000 else 4)
+    num_workers = min(part_count, 6 if total >= 80_000_000 else 4)
 
     offsets: asyncio.Queue[int] = asyncio.Queue()
     for i in range(part_count):
@@ -355,6 +627,9 @@ async def _parallel_download_document(
                             eta,
                             f"Downloading from Telegram ({pct:.0f}%)",
                         )
+                except JobCancelledError as cancel_exc:
+                    abort_err.append(cancel_exc)
+                    return
                 except FloodWaitError as fw:
                     wait_s = int(getattr(fw, "seconds", 5)) + 1
                     print(f"[telegram] chunk FloodWait {wait_s}s", flush=True)
@@ -376,6 +651,9 @@ async def _parallel_download_document(
                     retries_by_off[off] = cnt
                     offsets.put_nowait(off)
                 except Exception as exc:
+                    if _is_session_invalid_error(exc):
+                        abort_err.append(exc)
+                        return
                     cnt = retries_by_off.get(off, 0) + 1
                     if cnt <= 3 and not abort_err:
                         retries_by_off[off] = cnt
@@ -415,9 +693,10 @@ async def _mtproto_download_async(
     out_dir: str,
     fallback_name: str,
     progress_cb: DownloadProgressFn | None,
-    renew_cb: Callable[[], None],
+    slot: _AcquiredSlot,
 ) -> str:
-    client = await _start_bot_client(api_id, api_hash, bot_token)
+    renew_cb = slot.renew_cb
+    client = await _start_bot_client(api_id, api_hash, bot_token, slot=slot)
     try:
         msg, _ = await _fetch_message_by_id(client, msg_id)
         if not msg or not getattr(msg, "media", None) or not getattr(msg.media, "document", None):
@@ -438,7 +717,11 @@ async def _mtproto_download_async(
             try:
                 await _parallel_download_document(client, msg_id, doc, out_path, progress_cb, renew_cb)
                 used_parallel = True
+            except JobCancelledError:
+                raise
             except Exception as exc:
+                if slot.is_pooled and _is_session_invalid_error(exc):
+                    raise _InvalidPooledSession(exc.__class__.__name__) from exc
                 print(f"[telegram] parallel download fallback ({exc.__class__.__name__}); using standard stream", flush=True)
                 try:
                     if os.path.exists(out_path):
@@ -475,6 +758,10 @@ async def _mtproto_download_async(
         if progress_cb:
             progress_cb(100.0, f"{final_sz / elapsed / 1_000_000:.1f} MB/s", 0, "Downloaded from Telegram")
         return out_path
+    except Exception as exc:
+        if slot.is_pooled and not isinstance(exc, (_InvalidPooledSession, _AuthFloodWaitSignal, JobCancelledError)) and _is_session_invalid_error(exc):
+            raise _InvalidPooledSession(exc.__class__.__name__) from exc
+        raise
     finally:
         await client.disconnect()
 
@@ -514,13 +801,13 @@ def download_telegram_source(
     if msg_id <= 0:
         raise RuntimeError("Missing Telegram message_id for MTProto download.")
 
-    with telegram_mtproto_lease(
+    path = _run_with_mtproto_slot(
         webhook_client,
+        bot_token=bot_token,
         label="Waiting for Telegram download slot...",
         stage="downloading",
         base_pct=12.0,
-    ) as renew_cb:
-        path = asyncio.run(
+        work_fn=lambda slot: asyncio.run(
             _mtproto_download_async(
                 api_id=api_id,
                 api_hash=api_hash,
@@ -529,9 +816,10 @@ def download_telegram_source(
                 out_dir=raw_dir,
                 fallback_name=fallback_name,
                 progress_cb=progress_cb,
-                renew_cb=renew_cb,
+                slot=slot,
             )
-        )
+        ),
+    )
     return [path]
 
 
@@ -716,12 +1004,18 @@ async def _parallel_upload_file(
                         last_rep = now
                         el = max(0.1, now - started)
                         progress_cb(done_bytes, total, done_bytes / el / 1_000_000)
+                except JobCancelledError as cancel_exc:
+                    abort_err.append(cancel_exc)
+                    return
                 except FloodWaitError as fw:
                     wait_s = int(getattr(fw, "seconds", 5)) + 1
                     print(f"[telegram] upload FloodWait {wait_s}s", flush=True)
                     await asyncio.sleep(min(wait_s, 120))
                     queue.put_nowait(part_idx)
                 except Exception as exc:
+                    if _is_session_invalid_error(exc):
+                        abort_err.append(exc)
+                        return
                     cnt = retries.get(part_idx, 0) + 1
                     if cnt <= 3 and not abort_err:
                         retries[part_idx] = cnt
@@ -755,7 +1049,6 @@ async def _mtproto_upload_async(
     api_hash: str,
     bot_token: str,
     chat_id_int: int,
-    probe_msg_id: int | None,
     reply_to: int | None,
     file_path: str,
     display_name: str,
@@ -766,24 +1059,42 @@ async def _mtproto_upload_async(
     thumb_path: str | None,
     is_video: bool,
     progress_cb: UploadProgressFn | None,
-    renew_cb: Callable[[], None],
+    slot: _AcquiredSlot,
 ) -> int:
     from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, InputPeerUser
 
-    client = await _start_bot_client(api_id, api_hash, bot_token)
+    renew_cb = slot.renew_cb
+    client = await _start_bot_client(api_id, api_hash, bot_token, slot=slot)
+    temp_probe_id: int | None = None
     try:
-        # Resolve owner's access_hash from an existing message in the DM via GetMessagesRequest
+        # 1. Resolve user's access_hash from existing reply_to message first (zero extra chat clutter!)
         peer: Any = None
-        for mid in [probe_msg_id, reply_to]:
-            if not mid or mid <= 0:
-                continue
-            _, users = await _fetch_message_by_id(client, int(mid))
+        if reply_to and reply_to > 0:
+            _, users = await _fetch_message_by_id(client, int(reply_to))
             for u in users:
                 if int(getattr(u, "id", 0)) == chat_id_int and getattr(u, "access_hash", None) is not None:
                     peer = InputPeerUser(user_id=chat_id_int, access_hash=int(u.access_hash))
                     break
-            if peer is not None:
-                break
+
+        # 2. Only for web-launched URL jobs (no DM reply_to), send & immediately delete a tiny silent probe msg
+        if peer is None:
+            probe_res = _bot_api_post(
+                bot_token,
+                "sendMessage",
+                {
+                    "chat_id": str(chat_id_int),
+                    "text": f"📤 Uploading to Telegram ({_fmt_size(os.path.getsize(file_path))})…",
+                    "disable_notification": True,
+                },
+                timeout=15,
+            )
+            if probe_res.get("ok") and probe_res.get("result", {}).get("message_id"):
+                temp_probe_id = int(probe_res["result"]["message_id"])
+                _, users = await _fetch_message_by_id(client, temp_probe_id)
+                for u in users:
+                    if int(getattr(u, "id", 0)) == chat_id_int and getattr(u, "access_hash", None) is not None:
+                        peer = InputPeerUser(user_id=chat_id_int, access_hash=int(u.access_hash))
+                        break
         if peer is None:
             peer = await client.get_input_entity(chat_id_int)
 
@@ -797,7 +1108,11 @@ async def _mtproto_upload_async(
             try:
                 uploaded_handle = await _parallel_upload_file(client, file_path, display_name, progress_cb, renew_cb)
                 used_parallel = True
+            except JobCancelledError:
+                raise
             except Exception as exc:
+                if slot.is_pooled and _is_session_invalid_error(exc):
+                    raise _InvalidPooledSession(exc.__class__.__name__) from exc
                 print(f"[telegram] parallel upload fallback ({exc.__class__.__name__}); using standard stream", flush=True)
 
         if uploaded_handle is None:
@@ -850,8 +1165,14 @@ async def _mtproto_upload_async(
             flush=True,
         )
         return int(getattr(sent, "id", 0))
+    except Exception as exc:
+        if slot.is_pooled and not isinstance(exc, (_InvalidPooledSession, _AuthFloodWaitSignal, JobCancelledError)) and _is_session_invalid_error(exc):
+            raise _InvalidPooledSession(exc.__class__.__name__) from exc
+        raise
     finally:
         await client.disconnect()
+        if temp_probe_id:
+            _bot_api_post(bot_token, "deleteMessage", {"chat_id": str(chat_id_int), "message_id": temp_probe_id}, timeout=10)
 
 
 def upload_telegram_output(
@@ -906,7 +1227,6 @@ def upload_telegram_output(
     if thumb_path:
         thumb_path = _make_video_thumbnail(file_path, duration_sec, thumb_path)
 
-    temp_status_msg_id: int | None = None
     try:
         # Fast path for <= 48 MiB
         if size <= BOT_API_UP_LIMIT:
@@ -933,34 +1253,18 @@ def upload_telegram_output(
         if not api_id or not api_hash:
             raise RuntimeError("TG_API_ID and TG_API_HASH are required to upload files larger than 50 MB to Telegram.")
 
-        # Send a brief temporary Bot API status message so MTProto always has a guaranteed valid message_id
-        # to resolve the owner's InputPeerUser(access_hash) even for web-launched URL jobs!
-        probe_res = _bot_api_post(
-            bot_token,
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": f"📤 Uploading compressed file to Telegram ({_fmt_size(size)})…",
-                "disable_notification": True,
-            },
-            timeout=15,
-        )
-        if probe_res.get("ok") and probe_res.get("result", {}).get("message_id"):
-            temp_status_msg_id = int(probe_res["result"]["message_id"])
-
-        with telegram_mtproto_lease(
+        sent_id = _run_with_mtproto_slot(
             webhook_client,
+            bot_token=bot_token,
             label="Waiting for Telegram upload slot...",
             stage="uploading",
             base_pct=88.0,
-        ) as renew_cb:
-            sent_id = asyncio.run(
+            work_fn=lambda slot: asyncio.run(
                 _mtproto_upload_async(
                     api_id=api_id,
                     api_hash=api_hash,
                     bot_token=bot_token,
                     chat_id_int=int(chat_id),
-                    probe_msg_id=temp_status_msg_id,
                     reply_to=reply_to,
                     file_path=file_path,
                     display_name=display_name,
@@ -971,9 +1275,10 @@ def upload_telegram_output(
                     thumb_path=thumb_path,
                     is_video=is_video,
                     progress_cb=progress_cb,
-                    renew_cb=renew_cb,
+                    slot=slot,
                 )
-            )
+            ),
+        )
         return {"message_id": sent_id, "url": f"telegram://{chat_id}/{sent_id}", "name": display_name, "size": size}
     finally:
         if thumb_path and os.path.isfile(thumb_path):
@@ -981,5 +1286,3 @@ def upload_telegram_output(
                 os.remove(thumb_path)
             except OSError:
                 pass
-        if temp_status_msg_id:
-            _bot_api_post(bot_token, "deleteMessage", {"chat_id": chat_id, "message_id": temp_status_msg_id}, timeout=10)
