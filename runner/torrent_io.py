@@ -296,6 +296,9 @@ class TransmissionSession:
 
     def start(self) -> None:
         os.makedirs(self.cfg_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.cfg_dir, "resume"), exist_ok=True)
+        os.makedirs(os.path.join(self.cfg_dir, "torrents"), exist_ok=True)
+        os.makedirs(os.path.join(self.cfg_dir, "blocklists"), exist_ok=True)
         os.makedirs(self.download_dir, exist_ok=True)
 
         settings = {
@@ -619,10 +622,10 @@ def _download_via_transmission(
                     session.rpc("torrent-set", set_args)
                 applied_magnet_selection = True
 
-            # Check hard Transmission errors (e.g. disk full, permission denied)
+            # Check hard Transmission errors (e.g. disk full, permission denied), ignoring transient resume-file warnings
             err_code = int(t.get("error") or 0)
             err_str = scrub_tracker_secrets(str(t.get("errorString") or "").strip(), known_secrets)
-            if err_code == 3 and err_str:  # TR_STAT_LOCAL_ERROR
+            if err_code == 3 and err_str and "resume file" not in err_str.lower():  # TR_STAT_LOCAL_ERROR
                 raise RuntimeError(f"Torrent local error: {err_str}")
 
             max_seeds, max_leech, tracker_err, tracker_ok = _summarize_tracker_state(
