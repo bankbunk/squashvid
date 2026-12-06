@@ -284,6 +284,38 @@ export interface PackedRunnerGroup {
   groupedSmallCount: number;
 }
 
+const AUTO_STREAMING_MAX_VIDEO_BYTES = 3.5 * 1024 ** 3; // 3.5 GB combined video cap for auto 1-Streaming
+const AUTO_STREAMING_MAX_OTHER_BYTES = 6 * 1024 ** 3; // 6 GB cap for non-video-only packs
+const AUTO_STREAMING_MAX_RAW_BYTES = 24 * 1024 ** 3; // 24 GB cap for Direct Leech raw transfer
+
+/**
+ * Default runner mode is Balanced Batches.
+ * Auto-selects 1 Streaming Runner only when the combined selected sizes are low enough
+ * to finish comfortably in a single runner without risking the 5.5h encode timeout.
+ */
+export function chooseDefaultTorrentPackMode(
+  allFiles: InspectedFileItem[],
+  selectedIds: Set<string>,
+  opts?: { noCompress?: boolean; isPrivate?: boolean },
+): TorrentPackMode {
+  const selected = allFiles.filter((f) => selectedIds.has(f.id));
+  if (selected.length === 0) return 'balanced';
+  const totalSelBytes = selected.reduce((a, f) => a + (f.sizeBytes || 0), 0);
+  if (opts?.noCompress) {
+    return totalSelBytes > 0 && totalSelBytes <= AUTO_STREAMING_MAX_RAW_BYTES ? 'streaming' : 'balanced';
+  }
+  const selVideos = selected.filter((f) => f.isVideo);
+  if (selVideos.length === 0) {
+    return totalSelBytes > 0 && totalSelBytes <= AUTO_STREAMING_MAX_OTHER_BYTES ? 'streaming' : 'balanced';
+  }
+  const totalVidBytes = selVideos.reduce((a, f) => a + (f.sizeBytes || 0), 0);
+  const bigVidCount = selVideos.filter((f) => (f.sizeBytes || 0) >= SMALL_FILE_THRESHOLD_BYTES).length;
+  if (totalVidBytes > 0 && totalVidBytes <= AUTO_STREAMING_MAX_VIDEO_BYTES && bigVidCount <= 3) {
+    return 'streaming';
+  }
+  return 'balanced';
+}
+
 /**
  * Splits checked files across parallel matrix runners:
  * - Each file >= 200 MB (or unknown size) gets its own dedicated runner VM.

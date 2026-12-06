@@ -475,21 +475,21 @@ export function TorrentFileBrowser({
             <div className="segmented">
               <button
                 type="button"
-                className={`seg-btn accent ${packMode === 'streaming' ? 'active' : ''}`}
-                style={{ padding: '3px 8px', fontSize: 11 }}
-                onClick={() => onPackModeChange?.('streaming')}
-                title="1 Streaming Runner: downloads wave-by-wave, uploads & deletes raw data to save SSD (1 WARP IP — safest for private trackers)"
-              >
-                1 Streaming
-              </button>
-              <button
-                type="button"
                 className={`seg-btn accent ${packMode === 'balanced' ? 'active' : ''}`}
                 style={{ padding: '3px 8px', fontSize: 11 }}
                 onClick={() => onPackModeChange?.('balanced')}
-                title="Balanced Batches: smart chunks (~3 videos or 12–24 GB per runner), streaming wave-by-wave inside each runner"
+                title="Balanced Batches (default): smart chunks (~3 videos or 12–24 GB per runner), streaming wave-by-wave inside each runner"
               >
                 Balanced
+              </button>
+              <button
+                type="button"
+                className={`seg-btn accent ${packMode === 'streaming' ? 'active' : ''}`}
+                style={{ padding: '3px 8px', fontSize: 11 }}
+                onClick={() => onPackModeChange?.('streaming')}
+                title="1 Streaming Runner: downloads wave-by-wave, uploads & deletes raw data to save SSD (auto-selected only for low combined sizes; 1 WARP IP)"
+              >
+                1 Streaming
               </button>
               <button
                 type="button"
@@ -501,10 +501,10 @@ export function TorrentFileBrowser({
                 1/Video
               </button>
             </div>
-            {isPrivate && packMode !== 'streaming' ? (
+            {isPrivate && packed.groups.length > 1 ? (
               <span
                 className="badge amber"
-                title="Private trackers can flag simultaneous downloads from multiple IPs on one passkey — 1 Streaming Runner is safest."
+                title="Private trackers can flag simultaneous downloads from multiple IPs on one passkey — switch to 1 Streaming if your tracker enforces 1 IP."
               >
                 multi-IP risk
               </span>

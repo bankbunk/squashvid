@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import {
   BUILTIN_PRESETS,
+  chooseDefaultTorrentPackMode,
   estimateEncodeMinutes,
   estimateOutputSizeBytes,
   MAX_PARALLEL_RUNNERS,
@@ -64,12 +65,14 @@ interface LocalTorrentEntry {
   noCompress: boolean;
   bundleNonVideo: boolean;
   packMode: TorrentPackMode;
+  packModeManual?: boolean;
 }
 
 interface UrlTorrentOpts {
   noCompress: boolean;
   bundleNonVideo: boolean;
   packMode: TorrentPackMode;
+  packModeManual?: boolean;
 }
 
 interface ComposerViewProps {
@@ -277,7 +280,24 @@ export function ComposerView({
             const vids = next.files.filter((f) => f.isVideo);
             const pool = vids.length ? vids : next.files;
             const fresh = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
-            setSelectedByUrl((prev) => ({ ...prev, [url]: new Set(fresh.map((f) => f.id)) }));
+            const freshSet = new Set(fresh.map((f) => f.id));
+            setSelectedByUrl((prev) => ({ ...prev, [url]: freshSet }));
+            setUrlTorrentOpts((prev) => {
+              const cur = prev[url];
+              if (cur?.packModeManual) return prev;
+              const nextPack = chooseDefaultTorrentPackMode(next.files, freshSet, {
+                noCompress: cur?.noCompress,
+                isPrivate: Boolean(next.is_private),
+              });
+              return {
+                ...prev,
+                [url]: {
+                  noCompress: cur?.noCompress ?? false,
+                  bundleNonVideo: cur?.bundleNonVideo ?? false,
+                  packMode: nextPack,
+                },
+              };
+            });
             const doneNote = next.already_done_count ? ` · ${next.already_done_count} already done` : '';
             notify(`Inspected "${next.title}" · ${next.files.length} file(s)${doneNote}`, 'ok');
           } else if (next.status === 'failed') {
@@ -371,7 +391,10 @@ export function ComposerView({
         const freshPool = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
         const initialSel = new Set(freshPool.map((f) => f.id));
         const isPriv = Boolean(insp.is_private);
-        const defaultPack: TorrentPackMode = isPriv || vids.length <= 1 ? 'streaming' : 'balanced';
+        const defaultPack = chooseDefaultTorrentPackMode(insp.files, initialSel, {
+          isPrivate: isPriv,
+          noCompress: false,
+        });
         const doneCount = insp.already_done_count ?? insp.files.filter((f) => f.history?.status === 'completed').length;
         setLocalTorrents((prev) => [
           ...prev,
@@ -1227,24 +1250,43 @@ export function ComposerView({
                           rootTitle={rem?.status === 'ready' ? rem.title : pf.filename || 'Files'}
                           files={pickerFiles}
                           selectedIds={selSet || new Set()}
-                          onSelectedIdsChange={(next) => setSelectedByUrl((prev) => ({ ...prev, [pf.normalizedUrl]: next }))}
+                          onSelectedIdsChange={(next) => {
+                            setSelectedByUrl((prev) => ({ ...prev, [pf.normalizedUrl]: next }));
+                            if (isTorPf && !uo.packModeManual) {
+                              const autoPack = chooseDefaultTorrentPackMode(pickerFiles, next, {
+                                noCompress: uo.noCompress,
+                                isPrivate: Boolean(rem?.is_private),
+                              });
+                              if (autoPack !== uo.packMode) {
+                                updateUrlTorrentOpts(pf.normalizedUrl, { packMode: autoPack });
+                              }
+                            }
+                          }}
                           customNames={customFileNames[pf.normalizedUrl] || {}}
                           onSetCustomName={(fid, val) => setFileCustomName(pf.normalizedUrl, fid, val)}
                           onResetNames={() => resetScopeFileNames(pf.normalizedUrl)}
                           editingNameKey={editingNameKey}
                           onEditingNameKeyChange={setEditingNameKey}
                           showTorrentControls={isTorPf}
+                          isPrivate={Boolean(rem?.is_private)}
                           noCompress={uo.noCompress}
                           onNoCompressChange={(v) =>
                             updateUrlTorrentOpts(pf.normalizedUrl, {
                               noCompress: v,
-                              ...(v && uo.packMode === 'parallel' ? { packMode: 'streaming' } : {}),
+                              ...(!uo.packModeManual || (v && uo.packMode === 'parallel')
+                                ? {
+                                    packMode: chooseDefaultTorrentPackMode(pickerFiles, selSet || new Set(), {
+                                      noCompress: v,
+                                      isPrivate: Boolean(rem?.is_private),
+                                    }),
+                                  }
+                                : {}),
                             })
                           }
                           bundleNonVideo={uo.bundleNonVideo}
                           onBundleNonVideoChange={(v) => updateUrlTorrentOpts(pf.normalizedUrl, { bundleNonVideo: v })}
                           packMode={uo.packMode}
-                          onPackModeChange={(m) => updateUrlTorrentOpts(pf.normalizedUrl, { packMode: m })}
+                          onPackModeChange={(m) => updateUrlTorrentOpts(pf.normalizedUrl, { packMode: m, packModeManual: true })}
                         />
                       );
                     })() : null}
@@ -1305,7 +1347,19 @@ export function ComposerView({
                   rootTitle={lt.title}
                   files={lt.files}
                   selectedIds={lt.selectedIds}
-                  onSelectedIdsChange={(next) => updateLocalTorrent(lt.id, { selectedIds: next })}
+                  onSelectedIdsChange={(next) =>
+                    updateLocalTorrent(lt.id, {
+                      selectedIds: next,
+                      ...(!lt.packModeManual
+                        ? {
+                            packMode: chooseDefaultTorrentPackMode(lt.files, next, {
+                              noCompress: lt.noCompress,
+                              isPrivate: Boolean(lt.isPrivate),
+                            }),
+                          }
+                        : {}),
+                    })
+                  }
                   customNames={customFileNames[lt.id] || {}}
                   onSetCustomName={(fid, val) => setFileCustomName(lt.id, fid, val)}
                   onResetNames={() => resetScopeFileNames(lt.id)}
@@ -1317,13 +1371,20 @@ export function ComposerView({
                   onNoCompressChange={(v) =>
                     updateLocalTorrent(lt.id, {
                       noCompress: v,
-                      ...(v && lt.packMode === 'parallel' ? { packMode: 'streaming' } : {}),
+                      ...(!lt.packModeManual || (v && lt.packMode === 'parallel')
+                        ? {
+                            packMode: chooseDefaultTorrentPackMode(lt.files, lt.selectedIds, {
+                              noCompress: v,
+                              isPrivate: Boolean(lt.isPrivate),
+                            }),
+                          }
+                        : {}),
                     })
                   }
                   bundleNonVideo={lt.bundleNonVideo}
                   onBundleNonVideoChange={(v) => updateLocalTorrent(lt.id, { bundleNonVideo: v })}
                   packMode={lt.packMode}
-                  onPackModeChange={(m) => updateLocalTorrent(lt.id, { packMode: m })}
+                  onPackModeChange={(m) => updateLocalTorrent(lt.id, { packMode: m, packModeManual: true })}
                 />
               </div>
             );

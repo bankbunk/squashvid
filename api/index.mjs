@@ -623,6 +623,9 @@ function estimateEncodeMinutes(config, durationSec, cores = 2) {
   const effSpeed = Math.max(0.04, speed * resFactor * passFactor * coreFactor);
   return Math.max(1, Math.ceil(durationSec / effSpeed / 60));
 }
+var AUTO_STREAMING_MAX_VIDEO_BYTES = 3.5 * 1024 ** 3;
+var AUTO_STREAMING_MAX_OTHER_BYTES = 6 * 1024 ** 3;
+var AUTO_STREAMING_MAX_RAW_BYTES = 24 * 1024 ** 3;
 
 // functions/_lib/github.ts
 function ghHeaders(env) {
