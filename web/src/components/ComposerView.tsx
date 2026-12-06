@@ -1516,7 +1516,7 @@ export function ComposerView({
                     </div>
                     <span className="check-sub">
                       {torrentWarpOn
-                        ? 'Routes torrent traffic via isolated Free WARP (TCP+UDP) inside the runner — never touches your VPS'
+                        ? 'Routes torrent traffic via isolated Free Cloudflare WARP (TCP+UDP) inside the runner'
                         : 'Direct GitHub Actions Azure network (best for fast public swarms without datacenter IP blocks)'}
                     </span>
                   </div>
