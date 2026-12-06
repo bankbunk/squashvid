@@ -70,7 +70,12 @@ def detect_source_type(url: str, override: str = "auto") -> str:
         return "magnet"
     if low.startswith("telegram://"):
         return "telegram"
-    parsed = urllib.parse.urlparse(url.strip())
+    if low.startswith("torrent://"):
+        return "torrent"
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return "torrent" if ".torrent" in low else "direct"
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
 
@@ -240,13 +245,16 @@ def probe_remote_size(
     headers = _http_headers(config, cookies_text)
     try:
         if source_type in ("torrent", "magnet") and torrent_path and os.path.isfile(torrent_path):
-            items = parse_torrent_files_via_aria2(torrent_path)
+            from torrent_io import expand_index_set, parse_torrent_file
+
+            meta = parse_torrent_file(torrent_path)
+            items = meta.get("files") or []
             if not items:
                 return None
             if selected_files and selected_files != "all":
-                wanted = _expand_index_set(selected_files)
-                return sum((it.get("sizeBytes") or 0) for it in items if int(it["id"]) in wanted)
-            return sum((it.get("sizeBytes") or 0) for it in items)
+                wanted = expand_index_set(selected_files)
+                return sum((int(it.get("sizeBytes") or 0)) for it in items if int(it["id"]) in wanted)
+            return sum((int(it.get("sizeBytes") or 0)) for it in items)
 
         if source_type == "pixeldrain":
             m = re.search(r"pixeldrain\.(?:com|net)/u/([A-Za-z0-9_-]+)", url)
@@ -635,10 +643,22 @@ def _run_ytdlp(
 
 
 def resolve_torrent_metadata(url: str, out_dir: str, timeout_sec: int = 180) -> str:
-    """Resolve a magnet URI or .torrent URL into a local .torrent file path."""
-    _ensure_apt_tool("aria2c", "aria2")
+    """Resolve a magnet URI or HTTP .torrent URL into a local .torrent file path."""
     os.makedirs(out_dir, exist_ok=True)
-    if url.strip().lower().startswith("magnet:"):
+    low = url.strip().lower()
+    if low.startswith("torrent://"):
+        raise RuntimeError("Cached .torrent file was not found in database; please re-upload the .torrent file.")
+    if low.startswith("magnet:"):
+        from torrent_io import resolve_magnet_via_transmission
+
+        tx_res = resolve_magnet_via_transmission(url, out_dir, timeout_sec=timeout_sec)
+        if tx_res and tx_res.get("torrent_b64"):
+            dest = os.path.join(out_dir, "magnet_resolved.torrent")
+            with open(dest, "wb") as fh:
+                fh.write(base64.b64decode(tx_res["torrent_b64"]))
+            return dest
+        # Fallback to aria2c metadata fetch
+        _ensure_apt_tool("aria2c", "aria2")
         cmd = [
             "aria2c",
             "--bt-metadata-only=true",
@@ -809,6 +829,7 @@ def download_source(
     progress_cb: ProgressFn | None = None,
     tg_meta: dict[str, Any] | None = None,
     webhook_client: Any = None,
+    runtime_ctx: dict[str, Any] | None = None,
 ) -> list[str]:
     """Download target URL into work_dir/raw and return list of local file paths."""
     raw_dir = os.path.join(work_dir, "raw")
@@ -829,8 +850,21 @@ def download_source(
         )
 
     elif source_type in ("torrent", "magnet"):
+        from torrent_io import download_torrent_smart
+
         target = cached_torrent_path if (cached_torrent_path and os.path.isfile(cached_torrent_path)) else url
-        downloaded = _download_torrent(target, raw_dir, selected_files=selected_files, progress_cb=progress_cb)
+        if target.strip().lower().startswith("torrent://"):
+            raise RuntimeError("Cached .torrent file was not found; please re-upload the .torrent file.")
+        downloaded, seed_sess = download_torrent_smart(
+            target=target,
+            out_dir=raw_dir,
+            work_dir=work_dir,
+            selected_files=selected_files,
+            progress_cb=progress_cb,
+            keep_private_seeding=True,
+        )
+        if seed_sess is not None and runtime_ctx is not None:
+            runtime_ctx["torrent_seeding_session"] = seed_sess
 
     elif source_type in ("ytdlp", "hls"):
         downloaded = _run_ytdlp(
@@ -978,26 +1012,45 @@ def inspect_source(
 ) -> dict[str, Any]:
     """Fast metadata-only inspection (for magnet DHT lookup or yt-dlp playlists)."""
     cfg = config or {}
-    stype = detect_source_type(url, cfg.get("sourceOverride", source_type or "auto"))
+    cfg_ov = (cfg.get("sourceOverride") or "").strip()
+    eff_ov = cfg_ov if (cfg_ov and cfg_ov != "auto") else (source_type or "auto")
+    stype = detect_source_type(url, eff_ov)
     meta_dir = os.path.join(work_dir, "meta")
     os.makedirs(meta_dir, exist_ok=True)
 
     if stype in ("magnet", "torrent"):
+        if url.strip().lower().startswith("magnet:"):
+            from torrent_io import resolve_magnet_via_transmission
+
+            tx_res = resolve_magnet_via_transmission(url, meta_dir, timeout_sec=180)
+            if tx_res and tx_res.get("files"):
+                return tx_res
+
         tpath = resolve_torrent_metadata(url, meta_dir, timeout_sec=180)
-        items = parse_torrent_files_via_aria2(tpath)
-        res = subprocess.run(["aria2c", "--show-files=true", tpath], capture_output=True, text=True, errors="replace")
-        title_m = re.search(r"^Name:\s*(.+)$", res.stdout, re.M | re.I)
-        title = title_m.group(1).strip() if title_m else (items[0]["name"] if items else "Torrent")
-        total = sum(int(i.get("sizeBytes") or 0) for i in items)
+        from torrent_io import extract_and_mask_torrent_secrets, parse_torrent_file
+
+        meta = parse_torrent_file(tpath)
+        extract_and_mask_torrent_secrets(meta)
+        items = [
+            {
+                "id": f["id"],
+                "name": f["name"],
+                "path": f["path"],
+                "sizeBytes": f["sizeBytes"],
+                "isVideo": f["isVideo"],
+                "ext": f["ext"],
+            }
+            for f in meta["files"]
+        ]
         torrent_b64: str | None = None
-        if os.path.getsize(tpath) <= 1_500_000:
+        if os.path.getsize(tpath) <= 2_500_000:
             with open(tpath, "rb") as fh:
                 torrent_b64 = base64.b64encode(fh.read()).decode("ascii")
         return {
             "source_type": stype,
-            "title": title,
+            "title": meta["name"],
             "files": items,
-            "total_size_bytes": total,
+            "total_size_bytes": meta["total_size_bytes"],
             "torrent_b64": torrent_b64,
         }
 

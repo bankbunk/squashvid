@@ -135,6 +135,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
     bunkr_max_bytes = BUNKR_SAFE_MAX_BYTES
     bunkr_token = (os.environ.get("BUNKR_TOKEN") or "").strip()
     bunkr = BunkrClient(bunkr_token) if bunkr_token else None
+    runtime_ctx: dict[str, Any] = {}
 
     try:
         client.progress(
@@ -181,7 +182,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             mask_value(str(_fk))
             mask_value(str(_fv))
 
-        source_type = detect_source_type(url, config.get("sourceOverride") or payload.get("source_type") or "auto")
+        cfg_override = str(config.get("sourceOverride") or "").strip()
+        effective_override = cfg_override if (cfg_override and cfg_override != "auto") else (payload.get("source_type") or "auto")
+        source_type = detect_source_type(url, effective_override)
         print(f"[job] id={job_id} type={source_type} delivery={delivery} cores={cores}", flush=True)
 
         # 1. Pre-flight destination checks BEFORE spending time downloading & encoding
@@ -216,6 +219,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         # 2. If torrent/magnet, load cached .torrent from D1 or resolve metadata for accurate disk sizing
         cached_torrent_path: str | None = None
         if source_type in ("torrent", "magnet"):
+            from torrent_io import extract_and_mask_torrent_secrets, parse_torrent_file
+
             meta_dir = os.path.join(work_dir, "meta")
             os.makedirs(meta_dir, exist_ok=True)
             if inspection_id:
@@ -225,8 +230,16 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     with open(cached_torrent_path, "wb") as fh:
                         fh.write(tbytes)
             if not cached_torrent_path:
+                if url.strip().lower().startswith("torrent://"):
+                    raise RuntimeError("Cached .torrent file was not found in database; please re-upload the .torrent file.")
                 client.progress("preflight", "Resolving torrent metadata...", 7.0, force=True)
                 cached_torrent_path = resolve_torrent_metadata(url, meta_dir, timeout_sec=180)
+            if cached_torrent_path and os.path.isfile(cached_torrent_path):
+                try:
+                    t_meta = parse_torrent_file(cached_torrent_path)
+                    extract_and_mask_torrent_secrets(t_meta)
+                except Exception:
+                    pass
 
         # 3. Remote size check + CONDITIONAL disk cleanup (only if tight!)
         est_input_bytes = known_size or probe_remote_size(
@@ -278,6 +291,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             progress_cb=_dl_progress,
             tg_meta=tg_meta,
             webhook_client=client,
+            runtime_ctx=runtime_ctx,
         )
 
         # Separate video vs non-video files
@@ -464,11 +478,17 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 else:
                     files_to_upload = [out_path]
 
-                # Delete raw input right away to free SSD for subsequent files!
-                try:
-                    os.remove(src_path)
-                except OSError:
-                    pass
+                # Delete raw input right away to free SSD (unless private torrent is actively seeding in background with plenty of free space)
+                seed_sess = runtime_ctx.get("torrent_seeding_session")
+                keep_for_seeding = seed_sess is not None and shutil.disk_usage(work_dir).free >= 5_000_000_000
+                if not keep_for_seeding:
+                    if seed_sess is not None:
+                        seed_sess.close(delete_data=False)
+                        runtime_ctx.pop("torrent_seeding_session", None)
+                    try:
+                        os.remove(src_path)
+                    except OSError:
+                        pass
             else:
                 if in_size > bunkr_max_bytes:
                     warnings.append(f"Skipped non-video file larger than Bunkr limit ({in_size // 1_000_000} MB).")
@@ -683,6 +703,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         return 0
     except Exception as exc:
         err = str(exc).strip() or exc.__class__.__name__
+        try:
+            from torrent_io import scrub_tracker_secrets
+
+            err = scrub_tracker_secrets(err)
+        except Exception:
+            pass
         is_priv = os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() != "false"
         if is_priv:
             print(f"[error] {err}", flush=True)
@@ -700,6 +726,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         })
         return 1
     finally:
+        seed_sess = runtime_ctx.pop("torrent_seeding_session", None)
+        if seed_sess is not None:
+            try:
+                seed_sess.close(delete_data=False)
+            except Exception:
+                pass
         shutil.rmtree(work_dir, ignore_errors=True)
 
 

@@ -33,6 +33,7 @@ export function classifySourceUrl(rawUrl: string, override: SourceType = 'auto')
   const low = trimmed.toLowerCase();
   if (low.startsWith('magnet:')) return 'magnet';
   if (low.startsWith('telegram://')) return 'telegram';
+  if (low.startsWith('torrent://')) return 'torrent';
 
   let u: URL;
   try {
@@ -89,6 +90,15 @@ export function filenameFromUrl(url: string): string {
       return seg ? `telegram_${seg}.mp4` : 'Telegram Video';
     } catch {
       return 'Telegram Video';
+    }
+  }
+  if (url.toLowerCase().startsWith('torrent://')) {
+    const rest = url.slice('torrent://'.length);
+    const seg = rest.split('/').filter(Boolean).pop() || rest;
+    try {
+      return decodeURIComponent(seg).slice(0, 140) || 'Torrent';
+    } catch {
+      return seg.slice(0, 140) || 'Torrent';
     }
   }
   try {

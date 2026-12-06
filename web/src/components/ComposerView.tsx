@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react';
 import {
   Zap,
   Search,
@@ -51,6 +51,9 @@ interface LocalTorrentEntry {
   title: string;
   sourceUrl: string;
   totalSizeBytes: number;
+  isPrivate?: boolean;
+  trackerCount?: number;
+  isV2Only?: boolean;
   files: InspectedFileItem[];
   selectedIds: Set<string>;
 }
@@ -335,11 +338,11 @@ export function ComposerView({
     }
   }
 
-  async function handleTorrentFiles(fileList: FileList | null) {
+  async function handleTorrentFiles(fileList: FileList | File[] | null) {
     if (!fileList?.length) return;
     for (const file of Array.from(fileList)) {
-      if (!file.name.toLowerCase().endsWith('.torrent')) {
-        notify(`Skipped "${file.name}" — only .torrent files can be dropped here`, 'err');
+      if (!file.name.toLowerCase().endsWith('.torrent') && file.type !== 'application/x-bittorrent') {
+        notify(`Skipped "${file.name}" — only .torrent files can be added here`, 'err');
         continue;
       }
       try {
@@ -354,6 +357,9 @@ export function ComposerView({
             title: insp.title,
             sourceUrl: insp.source_url,
             totalSizeBytes: insp.total_size_bytes || 0,
+            isPrivate: Boolean(insp.is_private),
+            trackerCount: insp.tracker_count,
+            isV2Only: Boolean(insp.is_v2_only),
             files: insp.files,
             selectedIds: initialSel,
           },
@@ -383,6 +389,56 @@ export function ComposerView({
       notify(err instanceof Error ? err.message : 'Failed to launch remote inspect', 'err');
     }
   }
+
+  function extractPastedTorrents(dt: DataTransfer | null): File[] {
+    if (!dt) return [];
+    const out: File[] = [];
+    const seen = new Set<string>();
+    const pushIfTorrent = (f: File | null) => {
+      if (!f) return;
+      const isTor = f.name.toLowerCase().endsWith('.torrent') || f.type === 'application/x-bittorrent';
+      const key = `${f.name}:${f.size}:${f.lastModified}`;
+      if (isTor && !seen.has(key)) {
+        seen.add(key);
+        out.push(f);
+      }
+    };
+    if (dt.files?.length) {
+      for (const f of Array.from(dt.files)) pushIfTorrent(f);
+    }
+    if (dt.items?.length) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file') pushIfTorrent(item.getAsFile());
+      }
+    }
+    return out;
+  }
+
+  function handleTextareaPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const pastedTorrents = extractPastedTorrents(e.clipboardData);
+    if (pastedTorrents.length > 0) {
+      e.preventDefault();
+      void handleTorrentFiles(pastedTorrents);
+    }
+  }
+
+  // Also allow Ctrl+V pasting a copied .torrent file anywhere on the Compose view
+  useEffect(() => {
+    const onGlobalPaste = (e: globalThis.ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.id === 'source-urls') return; // handled by textarea onPaste
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const pastedTorrents = extractPastedTorrents(e.clipboardData);
+      if (pastedTorrents.length > 0) {
+        e.preventDefault();
+        void handleTorrentFiles(pastedTorrents);
+      }
+    };
+    window.addEventListener('paste', onGlobalPaste);
+    return () => window.removeEventListener('paste', onGlobalPaste);
+  });
 
   function onDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
@@ -923,12 +979,13 @@ export function ComposerView({
               id="source-urls"
               className="textarea url-box"
               placeholder={
-                'Paste 1 or multiple URLs (one per line) — or drop a .torrent file here\n' +
+                'Paste 1 or multiple URLs (one per line) — or Ctrl+V / drop a .torrent file here\n' +
                 'Supports: Direct links · yt-dlp · HLS .m3u8 · Pixeldrain · Gofile · GDrive · Dropbox · MediaFire · MEGA · Bunkr · .zip/.7z/.rar · magnet:?'
               }
               value={urlsText}
               onChange={(e) => setUrlsText(e.target.value)}
               onKeyDown={handleTextareaKeyDown}
+              onPaste={handleTextareaPaste}
               spellCheck={false}
             />
             {dragging ? <div className="dropzone-overlay">Drop .torrent file to parse instantly (0 Actions min)</div> : null}
@@ -1276,6 +1333,22 @@ export function ComposerView({
                   <div className="row-wrap">
                     <CheckCircle2 size={14} style={{ color: 'var(--accent)' }} />
                     <span className="badge green">Local .torrent</span>
+                    {lt.isPrivate ? (
+                      <span
+                        className="badge amber"
+                        title="Private tracker torrent: DHT/PEX/public trackers are disabled automatically and the runner seeds during encode to help your ratio (downloads still count toward your tracker ratio)."
+                      >
+                        Private · Ratio counts
+                      </span>
+                    ) : null}
+                    {lt.isV2Only ? (
+                      <span
+                        className="badge rose"
+                        title="BitTorrent v2-only torrent without v1 fallback — use a hybrid or v1 .torrent if download fails."
+                      >
+                        BT v2-only
+                      </span>
+                    ) : null}
                     <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{lt.title}</span>
                     <span className="badge cyan">{fmtBytes(selBytes)} selected</span>
                   </div>

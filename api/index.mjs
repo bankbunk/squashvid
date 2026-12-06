@@ -1075,6 +1075,18 @@ function getExt(name) {
   const dot = name.lastIndexOf(".");
   return dot >= 0 ? name.slice(dot).toLowerCase() : "";
 }
+function walkV2FileTree(tree, prefix, out) {
+  for (const [k, v] of Object.entries(tree)) {
+    if (!v || typeof v !== "object" || Array.isArray(v) || v instanceof Uint8Array) continue;
+    const leaf = v[""];
+    if (leaf && typeof leaf === "object" && !Array.isArray(leaf) && !(leaf instanceof Uint8Array)) {
+      const len = typeof leaf.length === "number" ? leaf.length : 0;
+      out.push({ parts: [...prefix, k], length: len });
+    } else {
+      walkV2FileTree(v, [...prefix, k], out);
+    }
+  }
+}
 function parseTorrentBytes(bytes) {
   const [root] = parseAt(bytes, 0);
   if (!root || typeof root !== "object" || Array.isArray(root) || root instanceof Uint8Array) {
@@ -1086,15 +1098,34 @@ function parseTorrentBytes(bytes) {
   }
   const nameRaw = info["name.utf-8"] ?? info.name;
   const rootName = nameRaw instanceof Uint8Array ? bytesToString(nameRaw) : "Torrent";
+  const isPrivate = info.private === 1;
+  const isV2Only = info["meta version"] === 2 && !(info.pieces instanceof Uint8Array);
+  const trackers = /* @__PURE__ */ new Set();
+  if (root.announce instanceof Uint8Array) {
+    const a = bytesToString(root.announce).trim();
+    if (a) trackers.add(a);
+  }
+  if (Array.isArray(root["announce-list"])) {
+    for (const tier of root["announce-list"]) {
+      if (!Array.isArray(tier)) continue;
+      for (const item of tier) {
+        if (item instanceof Uint8Array) {
+          const u = bytesToString(item).trim();
+          if (u) trackers.add(u);
+        }
+      }
+    }
+  }
   const files = [];
   let totalSizeBytes = 0;
   if (Array.isArray(info.files)) {
     info.files.forEach((entry, idx) => {
       if (!entry || typeof entry !== "object" || Array.isArray(entry) || entry instanceof Uint8Array) return;
       const len = typeof entry.length === "number" ? entry.length : 0;
+      const attr = entry.attr instanceof Uint8Array ? bytesToString(entry.attr) : "";
       const pathArr = Array.isArray(entry["path.utf-8"]) ? entry["path.utf-8"] : Array.isArray(entry.path) ? entry.path : [];
       const parts = pathArr.filter((p) => p instanceof Uint8Array).map(bytesToString);
-      if (parts.some((p) => p.startsWith("_____padding_file_"))) return;
+      if (attr.includes("p") || parts.some((p) => p.startsWith("_____padding_file_"))) return;
       const relPath = parts.join("/") || `file_${idx + 1}`;
       const name = parts[parts.length - 1] || relPath;
       const ext = getExt(name);
@@ -1104,6 +1135,23 @@ function parseTorrentBytes(bytes) {
         name,
         path: `${rootName}/${relPath}`,
         sizeBytes: len,
+        isVideo: VIDEO_EXTENSIONS.has(ext),
+        ext
+      });
+    });
+  } else if (typeof info.length !== "number" && info["file tree"] && typeof info["file tree"] === "object" && !Array.isArray(info["file tree"]) && !(info["file tree"] instanceof Uint8Array)) {
+    const v2Entries = [];
+    walkV2FileTree(info["file tree"], [], v2Entries);
+    v2Entries.forEach((ent, idx) => {
+      const relPath = ent.parts.join("/") || `file_${idx + 1}`;
+      const name = ent.parts[ent.parts.length - 1] || relPath;
+      const ext = getExt(name);
+      totalSizeBytes += ent.length;
+      files.push({
+        id: String(idx + 1),
+        name,
+        path: ent.parts.length > 1 ? `${rootName}/${relPath}` : relPath,
+        sizeBytes: ent.length,
         isVideo: VIDEO_EXTENSIONS.has(ext),
         ext
       });
@@ -1121,7 +1169,14 @@ function parseTorrentBytes(bytes) {
       ext
     });
   }
-  return { name: rootName, totalSizeBytes, files };
+  return {
+    name: rootName,
+    totalSizeBytes,
+    files,
+    isPrivate,
+    trackerCount: trackers.size,
+    isV2Only
+  };
 }
 
 // functions/_lib/preflight.ts
@@ -1168,6 +1223,7 @@ function classifySourceUrl(rawUrl, override = "auto") {
   const low = trimmed.toLowerCase();
   if (low.startsWith("magnet:")) return "magnet";
   if (low.startsWith("telegram://")) return "telegram";
+  if (low.startsWith("torrent://")) return "torrent";
   let u;
   try {
     u = new URL(trimmed);
@@ -1215,6 +1271,15 @@ function filenameFromUrl(url) {
       return seg ? `telegram_${seg}.mp4` : "Telegram Video";
     } catch {
       return "Telegram Video";
+    }
+  }
+  if (url.toLowerCase().startsWith("torrent://")) {
+    const rest = url.slice("torrent://".length);
+    const seg = rest.split("/").filter(Boolean).pop() || rest;
+    try {
+      return decodeURIComponent(seg).slice(0, 140) || "Torrent";
+    } catch {
+      return seg.slice(0, 140) || "Torrent";
     }
   }
   try {
@@ -5912,24 +5977,28 @@ var onRequest = async (ctx) => {
         fileName = body.name || fileName;
         bytes = fromBase64(body.dataB64);
       }
-      if (bytes.byteLength > 2e6) return errorJson(".torrent file must be under 2 MB");
+      if (bytes.byteLength > 4e6) return errorJson(".torrent file must be under 4 MB");
       const parsed = parseTorrentBytes(bytes);
       const id = randomId("insp");
+      const safeTorrentUri = `torrent://${id}/${encodeURIComponent(fileName)}`;
       const ts = nowIso();
       await env.DB.prepare(
         `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
          VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`
-      ).bind(id, `torrent://${fileName}`, parsed.name, JSON.stringify(parsed.files), toBase64(bytes), parsed.totalSizeBytes, ts, ts).run();
+      ).bind(id, safeTorrentUri, parsed.name, JSON.stringify(parsed.files), toBase64(bytes), parsed.totalSizeBytes, ts, ts).run();
       return withCookie(
         json({
           ok: true,
           inspection: {
             id,
-            source_url: `torrent://${fileName}`,
+            source_url: safeTorrentUri,
             source_type: "torrent",
             title: parsed.name,
             status: "ready",
             total_size_bytes: parsed.totalSizeBytes,
+            is_private: parsed.isPrivate,
+            tracker_count: parsed.trackerCount,
+            is_v2_only: parsed.isV2Only,
             files: parsed.files
           }
         }),

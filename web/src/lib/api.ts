@@ -107,6 +107,9 @@ export interface InspectionResponse {
   title: string;
   status: 'queued' | 'running' | 'ready' | 'failed';
   total_size_bytes?: number | null;
+  is_private?: boolean;
+  tracker_count?: number;
+  is_v2_only?: boolean;
   error_message?: string | null;
   files: InspectedFileItem[];
 }

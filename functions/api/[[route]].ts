@@ -1570,26 +1570,30 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         fileName = body.name || fileName;
         bytes = fromBase64(body.dataB64);
       }
-      if (bytes.byteLength > 2_000_000) return errorJson('.torrent file must be under 2 MB');
+      if (bytes.byteLength > 4_000_000) return errorJson('.torrent file must be under 4 MB');
       const parsed = parseTorrentBytes(bytes);
       const id = randomId('insp');
+      const safeTorrentUri = `torrent://${id}/${encodeURIComponent(fileName)}`;
       const ts = nowIso();
       await env.DB.prepare(
         `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
          VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`,
       )
-        .bind(id, `torrent://${fileName}`, parsed.name, JSON.stringify(parsed.files), toBase64(bytes), parsed.totalSizeBytes, ts, ts)
+        .bind(id, safeTorrentUri, parsed.name, JSON.stringify(parsed.files), toBase64(bytes), parsed.totalSizeBytes, ts, ts)
         .run();
       return withCookie(
         json({
           ok: true,
           inspection: {
             id,
-            source_url: `torrent://${fileName}`,
+            source_url: safeTorrentUri,
             source_type: 'torrent',
             title: parsed.name,
             status: 'ready',
             total_size_bytes: parsed.totalSizeBytes,
+            is_private: parsed.isPrivate,
+            tracker_count: parsed.trackerCount,
+            is_v2_only: parsed.isV2Only,
             files: parsed.files,
           },
         }),

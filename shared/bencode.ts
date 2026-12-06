@@ -67,11 +67,31 @@ export interface ParsedTorrent {
   name: string;
   totalSizeBytes: number;
   files: InspectedFileItem[];
+  isPrivate: boolean;
+  trackerCount: number;
+  isV2Only: boolean;
 }
 
 function getExt(name: string): string {
   const dot = name.lastIndexOf('.');
   return dot >= 0 ? name.slice(dot).toLowerCase() : '';
+}
+
+function walkV2FileTree(
+  tree: { [key: string]: BencodeValue },
+  prefix: string[],
+  out: Array<{ parts: string[]; length: number }>,
+): void {
+  for (const [k, v] of Object.entries(tree)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v) || v instanceof Uint8Array) continue;
+    const leaf = v[''];
+    if (leaf && typeof leaf === 'object' && !Array.isArray(leaf) && !(leaf instanceof Uint8Array)) {
+      const len = typeof leaf.length === 'number' ? leaf.length : 0;
+      out.push({ parts: [...prefix, k], length: len });
+    } else {
+      walkV2FileTree(v, [...prefix, k], out);
+    }
+  }
 }
 
 export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
@@ -85,15 +105,35 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
   }
   const nameRaw = info['name.utf-8'] ?? info.name;
   const rootName = nameRaw instanceof Uint8Array ? bytesToString(nameRaw) : 'Torrent';
+  const isPrivate = info.private === 1;
+  const isV2Only = info['meta version'] === 2 && !(info.pieces instanceof Uint8Array);
+
+  const trackers = new Set<string>();
+  if (root.announce instanceof Uint8Array) {
+    const a = bytesToString(root.announce).trim();
+    if (a) trackers.add(a);
+  }
+  if (Array.isArray(root['announce-list'])) {
+    for (const tier of root['announce-list']) {
+      if (!Array.isArray(tier)) continue;
+      for (const item of tier) {
+        if (item instanceof Uint8Array) {
+          const u = bytesToString(item).trim();
+          if (u) trackers.add(u);
+        }
+      }
+    }
+  }
 
   const files: InspectedFileItem[] = [];
   let totalSizeBytes = 0;
 
   if (Array.isArray(info.files)) {
-    // Multi-file torrent: aria2c uses 1-based file indices matching info.files order
+    // Multi-file BitTorrent v1 (or hybrid): 1-based file indices matching info.files order
     info.files.forEach((entry, idx) => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry) || entry instanceof Uint8Array) return;
       const len = typeof entry.length === 'number' ? entry.length : 0;
+      const attr = entry.attr instanceof Uint8Array ? bytesToString(entry.attr) : '';
       const pathArr = Array.isArray(entry['path.utf-8'])
         ? entry['path.utf-8']
         : Array.isArray(entry.path)
@@ -102,8 +142,8 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
       const parts = pathArr
         .filter((p): p is Uint8Array => p instanceof Uint8Array)
         .map(bytesToString);
-      // Skip BitTorrent v1/BEP-47 padding files (still keep idx+1 accurate for aria2c!)
-      if (parts.some((p) => p.startsWith('_____padding_file_'))) return;
+      // Skip BEP-47 padding files while keeping idx+1 accurate for torrent file indices!
+      if (attr.includes('p') || parts.some((p) => p.startsWith('_____padding_file_'))) return;
       const relPath = parts.join('/') || `file_${idx + 1}`;
       const name = parts[parts.length - 1] || relPath;
       const ext = getExt(name);
@@ -113,6 +153,30 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
         name,
         path: `${rootName}/${relPath}`,
         sizeBytes: len,
+        isVideo: VIDEO_EXTENSIONS.has(ext),
+        ext,
+      });
+    });
+  } else if (
+    typeof info.length !== 'number' &&
+    info['file tree'] &&
+    typeof info['file tree'] === 'object' &&
+    !Array.isArray(info['file tree']) &&
+    !(info['file tree'] instanceof Uint8Array)
+  ) {
+    // Pure BitTorrent v2 file tree
+    const v2Entries: Array<{ parts: string[]; length: number }> = [];
+    walkV2FileTree(info['file tree'], [], v2Entries);
+    v2Entries.forEach((ent, idx) => {
+      const relPath = ent.parts.join('/') || `file_${idx + 1}`;
+      const name = ent.parts[ent.parts.length - 1] || relPath;
+      const ext = getExt(name);
+      totalSizeBytes += ent.length;
+      files.push({
+        id: String(idx + 1),
+        name,
+        path: ent.parts.length > 1 ? `${rootName}/${relPath}` : relPath,
+        sizeBytes: ent.length,
         isVideo: VIDEO_EXTENSIONS.has(ext),
         ext,
       });
@@ -131,5 +195,12 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
     });
   }
 
-  return { name: rootName, totalSizeBytes, files };
+  return {
+    name: rootName,
+    totalSizeBytes,
+    files,
+    isPrivate,
+    trackerCount: trackers.size,
+    isV2Only,
+  };
 }
