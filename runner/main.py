@@ -358,16 +358,26 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             warnings.append("Compression skipped by user — uploaded original raw file.")
             skip_warning_added = True
 
-        def _maybe_upload_preview(video_path: str, duration_sec: float) -> None:
+        def _maybe_upload_preview(
+            video_path: str,
+            duration_sec: float,
+            file_size_bytes: int = 0,
+            allow_small_stub: bool = True,
+        ) -> None:
             nonlocal preview_uploaded
             if preview_uploaded or not is_video_file(video_path):
                 return
-            preview_uploaded = True
+            # In multi-file / streaming-wave jobs (e.g. DVD5 VIDEO_TS.VOB menus + main movie),
+            # defer preview on tiny <15 MB or <15s stubs until a real video arrives.
+            if not allow_small_stub:
+                if (file_size_bytes > 0 and file_size_bytes < 15_000_000) or (0.0 < duration_sec < 15.0):
+                    return
             try:
                 collage = generate_video_collage(video_path, duration_sec=duration_sec, work_dir=work_dir)
                 if collage:
                     ok = client.upload_preview(collage)
                     if ok:
+                        preview_uploaded = True
                         print("[preview] collage uploaded to dashboard", flush=True)
             except Exception as p_exc:
                 print(f"[preview] ignored preview error: {p_exc}", flush=True)
@@ -478,6 +488,33 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         largest_in, work_dir=work_dir, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
                     )
 
+            # Prefer generating the job preview upfront from the largest real video in this wave/batch
+            # (avoids tiny DVD menu/lead-in .VOB stubs when real episodes/movies are already downloaded).
+            if not preview_uploaded and work_queue:
+                vid_candidates = [
+                    (os.path.getsize(fp), fp)
+                    for fp, _, _ in work_queue
+                    if os.path.isfile(fp) and is_video_file(fp)
+                ]
+                vid_candidates.sort(key=lambda t: t[0], reverse=True)
+                more_files_coming = defer_raw_delete or (total_planned_items > global_item_counter + len(work_queue))
+                for cand_sz, cand_path in vid_candidates[:3]:
+                    if preview_uploaded:
+                        break
+                    if more_files_coming and cand_sz < 15_000_000:
+                        continue
+                    try:
+                        c_info = probe_media(cand_path)
+                        c_dur = float(c_info.get("durationSec") or 0.0)
+                    except Exception:
+                        c_dur = 0.0
+                    _maybe_upload_preview(
+                        cand_path,
+                        c_dur,
+                        file_size_bytes=cand_sz,
+                        allow_small_stub=not more_files_coming,
+                    )
+
             for local_i, (src_path, should_encode, is_gen_temp) in enumerate(work_queue, start=1):
                 global_item_counter += 1
                 idx = global_item_counter
@@ -531,7 +568,13 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             "audioSampleRate": info.get("audioSampleRate"),
                         }
                     if is_vid_item and not preview_uploaded:
-                        _maybe_upload_preview(src_path, item_dur)
+                        is_last_possible = (not defer_raw_delete) and (idx >= total_items)
+                        _maybe_upload_preview(
+                            src_path,
+                            item_dur,
+                            file_size_bytes=in_size,
+                            allow_small_stub=is_last_possible or (total_items == 1),
+                        )
 
                 if effective_should_encode:
                     try:

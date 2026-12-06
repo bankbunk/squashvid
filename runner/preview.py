@@ -2,15 +2,20 @@
 
 Generates:
   1. `full_b64`: sharp 4x3 (12-frame) HD collage (~1708x732) with optional timestamps,
-     auto-tuned to fit comfortably under Cloudflare D1's 1 MB row limit (<= 460 KB raw).
-  2. `thumb_b64`: crisp 2x2 (4-frame) lightweight card preview (480x270, <= 40 KB raw)
+     auto-tuned to fit comfortably under Cloudflare D1's 1 MB row limit (<= 455 KB raw).
+  2. `thumb_b64`: crisp 2x2 (4-frame) lightweight card preview (480x270, <= 45 KB raw)
      so the Jobs list stays super light and visually legible at card thumbnail size.
+
+Handles DVD `.vob` / MPEG-2 `.ts`/`.m2ts` streams via hybrid seeking + expanded probe size,
+and detects & rejects black/blank frames so blank DVD lead-ins or unplayable streams never
+produce a black preview card.
 """
 
 from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import math
 import os
 import shutil
 import subprocess
@@ -26,13 +31,14 @@ FULL_TILE_H = 236
 FULL_PAD = 4
 FULL_MARGIN = 8
 
-THUMB_INDICES = (1, 4, 7, 10)  # 4 well-spaced representative frames (~13%, 37%, 61%, 85%)
 THUMB_TILE_W = 238
 THUMB_TILE_H = 133
 THUMB_PAD = 4
 
 MAX_FULL_RAW_BYTES = 455_000   # ~607 KB base64 (well under 780 KB API / 1 MB D1 row cap)
 MAX_THUMB_RAW_BYTES = 45_000   # ~60 KB base64 (fast card grid load)
+
+MPEG_STREAM_EXTS = {".vob", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".ps", ".m2v"}
 
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
@@ -92,60 +98,154 @@ def _probe_duration_fallback(video_path: str) -> float:
         res = subprocess.run(
             [
                 "ffprobe", "-v", "error",
-                "-show_entries", "format=duration",
+                "-analyzeduration", "50M", "-probesize", "50M",
+                "-show_entries", "format=duration:stream=duration",
                 "-of", "default=noprint_wrappers=1:nokey=1",
                 video_path,
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=20,
             check=False,
         )
-        val = float((res.stdout or "").strip())
-        return val if val > 0 else 0.0
+        best = 0.0
+        for line in (res.stdout or "").splitlines():
+            line = line.strip()
+            if not line or line.upper() == "N/A":
+                continue
+            try:
+                v = float(line)
+                if math.isfinite(v) and v > best:
+                    best = v
+            except ValueError:
+                pass
+        return best
     except Exception:
         return 0.0
+
+
+def _is_blank_or_black_image(img_path: str) -> bool:
+    """Return True if an extracted frame is near-black or flat solid color.
+
+    Crops out the bottom 18% (so our timestamp pill cannot mask a black frame)
+    and inspects a tiny 32x16 grayscale sample via FFmpeg (zero extra Python deps).
+    Uses p95 + stddev so dark letterboxed/pillarboxed cinema frames still pass.
+    """
+    if not img_path or not os.path.isfile(img_path) or os.path.getsize(img_path) < 256:
+        return True
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-v", "error",
+                "-i", img_path,
+                "-vf", "crop=iw:floor(ih*0.82):0:0,scale=32:16:flags=area",
+                "-frames:v", "1",
+                "-f", "rawvideo",
+                "-pix_fmt", "gray",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        buf = res.stdout or b""
+        if len(buf) < 64:
+            return True
+        vals = sorted(buf)
+        n = len(vals)
+        mean = sum(vals) / n
+        var = sum((v - mean) ** 2 for v in vals) / n
+        std = math.sqrt(var)
+        p95 = vals[min(n - 1, int(n * 0.95))]
+        p99 = vals[min(n - 1, int(n * 0.99))]
+        # Pure black / near-black (even with #090a0d padding = luma ~10)
+        if p95 <= 18 and p99 <= 24:
+            return True
+        # Flat solid frame (e.g. solid gray/blue/black DVD stub)
+        if std < 4.5 and p95 <= 28:
+            return True
+        if std < 2.2:
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _run_extract_cmd(
+    video_path: str,
+    seek_t: float,
+    out_png: str,
+    vf_expr: str,
+    accurate_hybrid: bool,
+) -> bool:
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-analyzeduration", "50M", "-probesize", "50M"]
+    if accurate_hybrid and seek_t > 0.25:
+        # Hybrid seek: fast input seek slightly earlier + short frame-accurate decode.
+        # Prevents blank/corrupt B-frame output on MPEG-2 .vob/.ts/.m2ts streams.
+        lead = min(2.0, seek_t)
+        pre_seek = max(0.0, seek_t - lead)
+        cmd.extend(["-ss", f"{pre_seek:.2f}", "-i", video_path, "-ss", f"{lead:.2f}"])
+    else:
+        if seek_t > 0.0:
+            cmd.extend(["-ss", f"{seek_t:.2f}"])
+        cmd.extend(["-i", video_path])
+    cmd.extend(["-frames:v", "1", "-an", "-sn", "-dn", "-vf", vf_expr, out_png])
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=30, check=False)
+        return res.returncode == 0 and os.path.isfile(out_png) and os.path.getsize(out_png) > 256
+    except Exception:
+        return False
+
+
+def _build_tile_vf(ts_sec: float, font_file: str | None) -> list[str]:
+    base_vf = (
+        f"scale={FULL_TILE_W}:{FULL_TILE_H}:force_original_aspect_ratio=decrease,"
+        f"pad={FULL_TILE_W}:{FULL_TILE_H}:(ow-iw)/2:(oh-ih)/2:color=#090a0d"
+    )
+    if not font_file:
+        return [base_vf]
+    ts_str = _escape_drawtext_text(_fmt_ts(ts_sec))
+    ff_font = _escape_drawtext_path(font_file)
+    vf_with_ts = (
+        f"{base_vf},"
+        f"drawtext=fontfile='{ff_font}':text='{ts_str}':"
+        f"x=w-tw-8:y=h-th-6:fontsize=13:fontcolor=0xEEF1F6:"
+        f"box=1:boxcolor=0x090A0D@0.76:boxborderw=4"
+    )
+    return [vf_with_ts, base_vf]
 
 
 def _extract_single_frame(
     video_path: str,
     ts_sec: float,
+    dur_sec: float,
     out_png: str,
     font_file: str | None,
-) -> bool:
-    base_vf = (
-        f"scale={FULL_TILE_W}:{FULL_TILE_H}:force_original_aspect_ratio=decrease,"
-        f"pad={FULL_TILE_W}:{FULL_TILE_H}:(ow-iw)/2:(oh-ih)/2:color=#090a0d"
-    )
-    vf_with_ts = base_vf
-    if font_file:
-        ts_str = _escape_drawtext_text(_fmt_ts(ts_sec))
-        ff_font = _escape_drawtext_path(font_file)
-        vf_with_ts = (
-            f"{base_vf},"
-            f"drawtext=fontfile='{ff_font}':text='{ts_str}':"
-            f"x=w-tw-8:y=h-th-6:fontsize=13:fontcolor=0xEEF1F6:"
-            f"box=1:boxcolor=0x090A0D@0.76:boxborderw=4"
-        )
+    is_mpeg_stream: bool,
+) -> tuple[bool, bool]:
+    """Extract one frame and return (extracted_ok, is_non_blank)."""
+    nudge = max(1.5, min(14.0, dur_sec * 0.035))
+    candidates: list[tuple[float, bool]] = [(ts_sec, is_mpeg_stream)]
+    # If the first attempt is black/fails, try hybrid-accurate seek and nearby timestamps
+    if not is_mpeg_stream:
+        candidates.append((ts_sec, True))
+    if dur_sec >= 8.0:
+        hi = min(dur_sec * 0.96, ts_sec + nudge)
+        lo = max(0.5, ts_sec - nudge)
+        if abs(hi - ts_sec) >= 0.8:
+            candidates.append((hi, True))
+        if abs(lo - ts_sec) >= 0.8:
+            candidates.append((lo, True))
 
-    for vf_expr in ([vf_with_ts, base_vf] if font_file else [base_vf]):
-        for seek_t in (ts_sec, max(0.0, ts_sec * 0.85)):
-            cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", f"{seek_t:.2f}",
-                "-i", video_path,
-                "-frames:v", "1",
-                "-an", "-sn", "-dn",
-                "-vf", vf_expr,
-                out_png,
-            ]
-            try:
-                res = subprocess.run(cmd, capture_output=True, timeout=25, check=False)
-                if res.returncode == 0 and os.path.isfile(out_png) and os.path.getsize(out_png) > 256:
-                    return True
-            except Exception:
-                pass
-    return False
+    had_any = False
+    for seek_t, use_hybrid in candidates:
+        for vf_expr in _build_tile_vf(seek_t, font_file):
+            if _run_extract_cmd(video_path, seek_t, out_png, vf_expr, accurate_hybrid=use_hybrid):
+                had_any = True
+                if not _is_blank_or_black_image(out_png):
+                    return True, True
+                break  # Extracted cleanly, just blank at this timestamp -> try next candidate
+    return had_any, False
 
 
 def _encode_tiled_image(
@@ -214,20 +314,31 @@ def generate_video_collage(
     duration_sec: float = 0.0,
     work_dir: str | None = None,
 ) -> dict[str, Any] | None:
-    """Create a 2-tier collage (lightweight 2x2 card thumb + sharp 4x3 full contact sheet)."""
+    """Create a 2-tier collage (lightweight 2x2 card thumb + sharp 4x3 full contact sheet).
+
+    Returns None if the video is too short/unreadable or produces mostly black/blank frames.
+    """
     if not video_path or not os.path.isfile(video_path):
         return None
 
     t0 = time.monotonic()
-    dur = float(duration_sec or 0.0)
-    if dur <= 0.0:
-        dur = _probe_duration_fallback(video_path)
-    if dur <= 0.5:
-        dur = 10.0
+    ext = os.path.splitext(video_path)[1].lower()
+    is_mpeg_stream = ext in MPEG_STREAM_EXTS
 
-    # Sample 12 evenly spaced timestamps between 5% and 95% of duration
-    start_f = 0.05 if dur >= 15.0 else 0.04
-    end_f = 0.95 if dur >= 15.0 else 0.92
+    dur = float(duration_sec or 0.0)
+    if dur <= 1.0 or is_mpeg_stream:
+        probed_dur = _probe_duration_fallback(video_path)
+        if probed_dur > dur:
+            dur = probed_dur
+
+    # Skip tiny blank stubs (< 2s, such as DVD VIDEO_TS.VOB lead-ins)
+    if dur < 2.0:
+        print(f"[preview] skipping ultra-short video ({dur:.2f}s)", flush=True)
+        return None
+
+    # Sample 12 evenly spaced timestamps between 5% and 95% of actual duration
+    start_f = 0.05 if dur >= 15.0 else 0.06
+    end_f = 0.95 if dur >= 15.0 else 0.90
     timestamps = [
         dur * (start_f + (end_f - start_f) * (i / max(1, FULL_FRAMES - 1)))
         for i in range(FULL_FRAMES)
@@ -238,26 +349,38 @@ def generate_video_collage(
     try:
         frame_paths = [os.path.join(tmp_dir, f"f_{i:02d}.png") for i in range(1, FULL_FRAMES + 1)]
 
-        def _worker(idx: int) -> bool:
-            return _extract_single_frame(video_path, timestamps[idx], frame_paths[idx], font_file)
+        def _worker(idx: int) -> tuple[bool, bool]:
+            return _extract_single_frame(
+                video_path, timestamps[idx], dur, frame_paths[idx], font_file, is_mpeg_stream
+            )
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(_worker, range(FULL_FRAMES)))
 
-        valid_paths = [p for p, ok in zip(frame_paths, results) if ok and os.path.isfile(p)]
-        if not valid_paths:
+        real_indices = [i for i, (ok, non_blank) in enumerate(results) if ok and non_blank and os.path.isfile(frame_paths[i])]
+
+        # Reject blank/black videos (e.g. black DVD stubs, audio-only with black screen, broken streams)
+        if len(real_indices) < 3:
+            print(
+                f"[preview] rejected blank/black preview ({len(real_indices)}/{FULL_FRAMES} visible frames, dur={dur:.1f}s)",
+                flush=True,
+            )
             return None
 
-        # Backfill any missing frame with the closest valid neighbor so the grid has zero blank gaps
-        for i, ok in enumerate(results):
-            if not ok:
-                donor = valid_paths[min(len(valid_paths) - 1, max(0, int(i * len(valid_paths) / FULL_FRAMES)))]
-                shutil.copy2(donor, frame_paths[i])
+        # Replace any individual black fade frames with the nearest visible neighbor
+        for i in range(FULL_FRAMES):
+            if i not in real_indices:
+                nearest = min(real_indices, key=lambda r: abs(r - i))
+                shutil.copy2(frame_paths[nearest], frame_paths[i])
 
-        # Copy 4 representative frames for the crisp 2x2 lightweight card thumbnail
+        # Pick 4 evenly spaced VISIBLE frames for the crisp 2x2 lightweight card thumbnail
+        thumb_picks = [
+            real_indices[min(len(real_indices) - 1, int(round((k + 0.5) * len(real_indices) / 4.0 - 0.5)))]
+            for k in range(4)
+        ]
         thumb_dir = os.path.join(tmp_dir, "thumb")
         os.makedirs(thumb_dir, exist_ok=True)
-        for t_idx, src_idx in enumerate(THUMB_INDICES, start=1):
+        for t_idx, src_idx in enumerate(thumb_picks, start=1):
             shutil.copy2(frame_paths[src_idx], os.path.join(thumb_dir, f"t_{t_idx:02d}.png"))
 
         use_webp = _has_libwebp()
@@ -293,7 +416,6 @@ def generate_video_collage(
             return None
         thumb_bytes, thumb_mime = thumb_res
 
-        # Keep both tiers matching the same MIME type (if one fell back to JPEG, re-encode the other as JPEG)
         if full_mime != thumb_mime:
             thumb_res2 = _encode_tiled_image(
                 input_pattern=os.path.join(thumb_dir, "t_%02d.png"),
@@ -315,7 +437,8 @@ def generate_video_collage(
         elapsed = time.monotonic() - t0
         print(
             f"[preview] generated {full_w}x{full_h} collage in {elapsed:.1f}s "
-            f"(thumb={len(thumb_bytes)/1024:.1f} KB, full={len(full_bytes)/1024:.1f} KB, {full_mime})",
+            f"({len(real_indices)}/{FULL_FRAMES} visible, thumb={len(thumb_bytes)/1024:.1f} KB, "
+            f"full={len(full_bytes)/1024:.1f} KB, {full_mime})",
             flush=True,
         )
         return {
