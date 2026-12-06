@@ -1,4 +1,4 @@
-"""BitTorrent & magnet engine backed by genuine Transmission 4.x (with private-tracker compliance & passkey redaction)."""
+"""BitTorrent & magnet engine backed by genuine qBittorrent-nox (libtorrent 2.0), with Transmission & aria2 fallbacks."""
 
 from __future__ import annotations
 
@@ -85,8 +85,20 @@ def _bstr(val: Any, default: str = "") -> str:
     return default
 
 
+def _walk_v2_file_tree(tree: dict[bytes, Any], prefix: list[str], out: list[tuple[list[str], int]]) -> None:
+    for k_raw, v in tree.items():
+        if not isinstance(v, dict):
+            continue
+        k = _bstr(k_raw)
+        leaf = v.get(b"")
+        if isinstance(leaf, dict):
+            out.append((prefix + [k], int(leaf.get(b"length") or 0)))
+        else:
+            _walk_v2_file_tree(v, prefix + [k], out)
+
+
 def parse_torrent_file(torrent_path: str) -> dict[str, Any]:
-    """Parse a .torrent file purely in Python (tracks private flag, trackers, and exact file indices)."""
+    """Parse a .torrent file purely in Python (tracks private flag, trackers, v2, and exact file indices)."""
     with open(torrent_path, "rb") as fh:
         raw = fh.read()
     root, _ = _bdecode_at(raw, 0)
@@ -141,6 +153,24 @@ def parse_torrent_file(torrent_path: str) -> dict[str, Any]:
                 "ext": ext,
                 "isPadding": is_pad,
             })
+    elif b"length" not in info and isinstance(info.get(b"file tree"), dict):
+        v2_entries: list[tuple[list[str], int]] = []
+        _walk_v2_file_tree(info[b"file tree"], [], v2_entries)
+        all_raw_count = len(v2_entries)
+        for idx0, (parts, length) in enumerate(v2_entries):
+            rel_path = "/".join(parts) if parts else f"file_{idx0 + 1}"
+            fname = parts[-1] if parts else rel_path
+            ext = os.path.splitext(fname)[1].lower()
+            files.append({
+                "id": str(idx0 + 1),
+                "index0": idx0,
+                "name": fname,
+                "path": f"{name}/{rel_path}" if len(parts) > 1 else rel_path,
+                "sizeBytes": length,
+                "isVideo": ext in VIDEO_EXTS,
+                "ext": ext,
+                "isPadding": False,
+            })
     else:
         all_raw_count = 1
         length = int(info.get(b"length") or 0)
@@ -186,7 +216,6 @@ def extract_and_mask_torrent_secrets(meta: dict[str, Any]) -> list[str]:
                         if len(v) >= 5:
                             mask_value(v)
                             secrets.append(v)
-            # Also mask path-embedded 24-64 char hex/alnum passkeys (e.g. /<passkey>/announce)
             for seg in (parsed.path or "").split("/"):
                 if len(seg) >= 20 and re.fullmatch(r"[A-Za-z0-9_-]+", seg) and seg.lower() not in ("announce", "scrape"):
                     mask_value(seg)
@@ -246,6 +275,26 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _ensure_qbittorrent_nox() -> bool:
+    if shutil.which("qbittorrent-nox"):
+        return True
+    if os.name != "posix":
+        return False
+    print("[torrent] installing qbittorrent-nox (libtorrent 2.0) on demand...", flush=True)
+    res = subprocess.run(
+        ["bash", "-c", "sudo apt-get update -qq && DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq qbittorrent-nox"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if res.returncode != 0:
+        print(f"[torrent] qbittorrent-nox install failed (rc={res.returncode}); trying fallback.", flush=True)
+        return False
+    return bool(shutil.which("qbittorrent-nox"))
+
+
 def _ensure_transmission_daemon() -> bool:
     if shutil.which("transmission-daemon"):
         return True
@@ -261,15 +310,13 @@ def _ensure_transmission_daemon() -> bool:
         check=False,
     )
     if res.returncode != 0:
-        print(f"[torrent] transmission-daemon install failed (rc={res.returncode}); will use aria2c fallback.", flush=True)
         return False
-    # Stop Ubuntu's auto-started system service so it never holds resources
     subprocess.run(["bash", "-c", "sudo systemctl stop transmission-daemon 2>/dev/null || true"], check=False)
     return bool(shutil.which("transmission-daemon"))
 
 
-class TransmissionSession:
-    """Isolated ephemeral transmission-daemon instance with JSON-RPC control and clean shutdown."""
+class QBittorrentSession:
+    """Isolated ephemeral qbittorrent-nox instance (libtorrent 2.0) with full WebUI API control."""
 
     def __init__(
         self,
@@ -281,185 +328,428 @@ class TransmissionSession:
     ) -> None:
         self.work_dir = work_dir
         self.download_dir = os.path.abspath(download_dir)
-        self.cfg_dir = os.path.join(work_dir, f"tx_cfg_{random.randint(1000, 9999)}")
-        self.log_path = os.path.join(self.cfg_dir, "transmission.log")
+        self.profile_dir = os.path.abspath(os.path.join(work_dir, f"qbt_prof_{random.randint(1000, 9999)}"))
         self.is_private = is_private
         self.keep_seeding = keep_seeding
         self.known_secrets = list(known_secrets or [])
-        self.rpc_port = _find_free_port()
-        self.peer_port = random.randint(51413, 58999)
-        self.rpc_url = f"http://127.0.0.1:{self.rpc_port}/transmission/rpc"
-        self.session_id = ""
-        self.torrent_id: int | None = None
+        self.web_port = _find_free_port()
+        self.base_url = f"http://127.0.0.1:{self.web_port}"
+        self.torrent_hash: str | None = None
         self.proc: subprocess.Popen[Any] | None = None
         self._http = requests.Session()
+        self._http.headers.update({"Origin": self.base_url, "Referer": f"{self.base_url}/"})
 
     def start(self) -> None:
-        os.makedirs(self.cfg_dir, exist_ok=True)
-        os.makedirs(os.path.join(self.cfg_dir, "resume"), exist_ok=True)
-        os.makedirs(os.path.join(self.cfg_dir, "torrents"), exist_ok=True)
-        os.makedirs(os.path.join(self.cfg_dir, "blocklists"), exist_ok=True)
+        cfg_sub = os.path.join(self.profile_dir, "qBittorrent", "config")
+        os.makedirs(cfg_sub, exist_ok=True)
         os.makedirs(self.download_dir, exist_ok=True)
 
-        settings = {
-            "download-dir": self.download_dir,
-            "incomplete-dir-enabled": False,
-            "rpc-enabled": True,
-            "rpc-bind-address": "127.0.0.1",
-            "rpc-port": self.rpc_port,
-            "rpc-authentication-required": False,
-            "rpc-whitelist-enabled": False,
-            "rpc-host-whitelist-enabled": False,
-            "dht-enabled": not self.is_private,
-            "pex-enabled": not self.is_private,
-            "lpd-enabled": False,
-            "utp-enabled": True,
-            "encryption": 1,
-            "peer-port": self.peer_port,
-            "peer-port-random-on-start": False,
-            "port-forwarding-enabled": False,
-            "peer-limit-global": 200,
-            "peer-limit-per-torrent": 120,
-            "preallocation": 0,
-            "rename-partial-files": True,
-            "ratio-limit-enabled": not self.keep_seeding,
-            "ratio-limit": 0.0,
-            "idle-seeding-limit-enabled": False,
-            "scrape-paused-torrents-enabled": False,
-            "script-torrent-done-enabled": False,
-            "start-added-torrents": True,
-            "trash-original-torrent-files": False,
-        }
-        with open(os.path.join(self.cfg_dir, "settings.json"), "w", encoding="utf-8") as fh:
-            json.dump(settings, fh, indent=2)
+        dht_flag = "false" if self.is_private else "true"
+        pex_flag = "false" if self.is_private else "true"
+        ratio_enabled = "false" if self.keep_seeding else "true"
+        conf_text = "\n".join([
+            "[LegalNotice]",
+            "Accepted=true",
+            "",
+            "[BitTorrent]",
+            "Session\\BTProtocol=Both",
+            f"Session\\DHTEnabled={dht_flag}",
+            f"Session\\PeXEnabled={pex_flag}",
+            "Session\\LSDEnabled=false",
+            f"Session\\DefaultSavePath={self.download_dir}",
+            "Session\\DisableAutoTMMByDefault=true",
+            "Session\\Encryption=0",
+            "Session\\MaxActiveDownloads=4",
+            "Session\\MaxActiveTorrents=4",
+            "Session\\MaxConnections=250",
+            "Session\\MaxConnectionsPerTorrent=120",
+            "Session\\Port=0",
+            "Session\\Preallocation=false",
+            "Session\\ShareLimitAction=Stop",
+            "Session\\GlobalMaxRatio=0",
+            f"Session\\MaxRatioEnabled={ratio_enabled}",
+            "Session\\GlobalMaxSeedingMinutes=0",
+            f"Session\\MaxSeedingTimeEnabled={ratio_enabled}",
+            "",
+            "[Preferences]",
+            "Connection\\UPnP=false",
+            "General\\UseRandomPort=true",
+            "WebUI\\Address=127.0.0.1",
+            f"WebUI\\Port={self.web_port}",
+            "WebUI\\LocalHostAuth=false",
+            "WebUI\\CSRFProtection=false",
+            "WebUI\\ClickjackingProtection=false",
+            "WebUI\\HostHeaderValidation=false",
+            "",
+        ])
+        for target_conf in (
+            os.path.join(cfg_sub, "qBittorrent.conf"),
+            os.path.join(self.profile_dir, "qBittorrent", "qBittorrent.conf"),
+        ):
+            with open(target_conf, "w", encoding="utf-8") as fh:
+                fh.write(conf_text)
 
+        env = {**os.environ, "HOME": self.profile_dir, "XDG_CONFIG_HOME": self.profile_dir, "XDG_DATA_HOME": self.profile_dir}
         cmd = [
-            "transmission-daemon",
-            "--foreground",
-            "--no-auth",
-            "--port", str(self.rpc_port),
-            "--config-dir", self.cfg_dir,
-            "--download-dir", self.download_dir,
-            "--logfile", self.log_path,
-            "--log-level=error",
+            "qbittorrent-nox",
+            "--confirm-legal-notice",
+            f"--profile={self.profile_dir}",
+            f"--webui-port={self.web_port}",
         ]
         self.proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
         )
 
-        # Wait up to 15s for RPC endpoint to come alive
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"transmission-daemon exited unexpectedly (code {self.proc.returncode})")
+                raise RuntimeError(f"qbittorrent-nox exited unexpectedly (code {self.proc.returncode})")
             try:
-                self.rpc("session-get", {"fields": ["version"]})
-                return
+                r = self._http.get(f"{self.base_url}/api/v2/app/version", timeout=3.0)
+                if r.status_code == 200 and r.text.strip():
+                    print(f"[torrent] started qBittorrent {r.text.strip()} (private={self.is_private})", flush=True)
+                    return
             except Exception:
-                time.sleep(0.25)
-        raise RuntimeError("Timed out waiting for transmission-daemon RPC to start.")
+                pass
+            time.sleep(0.3)
+        raise RuntimeError("Timed out waiting for qbittorrent-nox WebUI API to start.")
 
-    def rpc(self, method: str, arguments: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
-        payload: dict[str, Any] = {"method": method}
-        if arguments is not None:
-            payload["arguments"] = arguments
-        for _ in range(3):
-            headers = {"Content-Type": "application/json"}
-            if self.session_id:
-                headers["X-Transmission-Session-Id"] = self.session_id
-            resp = self._http.post(self.rpc_url, json=payload, headers=headers, timeout=timeout)
-            if resp.status_code == 409:
-                self.session_id = resp.headers.get("X-Transmission-Session-Id", "")
-                continue
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("result") != "success":
-                raise RuntimeError(f"Transmission RPC {method} failed: {data.get('result')}")
-            return data.get("arguments") or {}
-        raise RuntimeError(f"Transmission RPC {method} failed session handshake")
+    def _stop_or_pause(self, hashes: str) -> None:
+        for ep in ("stop", "pause"):
+            try:
+                r = self._http.post(f"{self.base_url}/api/v2/torrents/{ep}", data={"hashes": hashes}, timeout=5.0)
+                if r.status_code == 200:
+                    return
+            except Exception:
+                pass
 
-    def get_stats_summary(self) -> tuple[int, int, float]:
-        """Return (downloaded_bytes, uploaded_bytes, upload_ratio) for the active torrent."""
-        if self.torrent_id is None or self.proc is None or self.proc.poll() is not None:
-            return 0, 0, 0.0
-        try:
-            res = self.rpc("torrent-get", {
-                "ids": [self.torrent_id],
-                "fields": ["downloadedEver", "uploadedEver", "uploadRatio"],
-            }, timeout=6.0)
-            torrents = res.get("torrents") or []
-            if torrents:
-                t = torrents[0]
-                return (
-                    int(t.get("downloadedEver") or 0),
-                    int(t.get("uploadedEver") or 0),
-                    float(t.get("uploadRatio") or 0.0),
-                )
-        except Exception:
-            pass
-        return 0, 0, 0.0
+    def _start_or_resume(self, hashes: str) -> None:
+        for ep in ("start", "resume"):
+            try:
+                r = self._http.post(f"{self.base_url}/api/v2/torrents/{ep}", data={"hashes": hashes}, timeout=5.0)
+                if r.status_code == 200:
+                    return
+            except Exception:
+                pass
 
     def close(self, delete_data: bool = False) -> None:
-        """Stop torrent cleanly (sends event=stopped to tracker!) and terminate daemon."""
+        """Stop torrent cleanly (sends event=stopped to tracker!) and shut down qbittorrent-nox."""
         if self.proc is not None and self.proc.poll() is None:
-            if self.torrent_id is not None:
+            if self.torrent_hash:
                 try:
-                    dl_b, up_b, ratio = self.get_stats_summary()
-                    if self.is_private and up_b > 0:
-                        print(
-                            f"[torrent] private tracker session summary: uploaded {up_b / 1_048_576:.1f} MB "
-                            f"(downloaded {dl_b / 1_048_576:.1f} MB, ratio {max(0.0, ratio):.2f})",
-                            flush=True,
-                        )
+                    r = self._http.get(
+                        f"{self.base_url}/api/v2/torrents/info",
+                        params={"hashes": self.torrent_hash},
+                        timeout=5.0,
+                    )
+                    if r.status_code == 200 and r.json():
+                        t = r.json()[0]
+                        up_b = int(t.get("uploaded") or 0)
+                        dl_b = int(t.get("downloaded") or 0)
+                        ratio = float(t.get("ratio") or 0.0)
+                        if self.is_private and up_b > 0:
+                            print(
+                                f"[torrent] private tracker session summary: uploaded {up_b / 1_048_576:.1f} MB "
+                                f"(downloaded {dl_b / 1_048_576:.1f} MB, ratio {max(0.0, ratio):.2f})",
+                                flush=True,
+                            )
                 except Exception:
                     pass
+                self._stop_or_pause(self.torrent_hash)
+                time.sleep(0.8)  # Allow clean event=stopped announce to reach tracker
                 try:
-                    self.rpc("torrent-stop", {"ids": [self.torrent_id]}, timeout=5.0)
-                    time.sleep(0.8)  # Allow clean event=stopped announce to reach tracker
-                    self.rpc(
-                        "torrent-remove",
-                        {"ids": [self.torrent_id], "delete-local-data": bool(delete_data)},
+                    self._http.post(
+                        f"{self.base_url}/api/v2/torrents/delete",
+                        data={"hashes": self.torrent_hash, "deleteFiles": "true" if delete_data else "false"},
                         timeout=5.0,
                     )
                 except Exception:
                     pass
             try:
-                self.proc.terminate()
+                self._http.post(f"{self.base_url}/api/v2/app/shutdown", timeout=4.0)
                 self.proc.wait(timeout=6)
             except Exception:
                 try:
-                    self.proc.kill()
-                    self.proc.wait(timeout=3)
+                    self.proc.terminate()
+                    self.proc.wait(timeout=4)
                 except Exception:
-                    pass
+                    try:
+                        self.proc.kill()
+                        self.proc.wait(timeout=3)
+                    except Exception:
+                        pass
         self.proc = None
-        self.torrent_id = None
-        shutil.rmtree(self.cfg_dir, ignore_errors=True)
+        self.torrent_hash = None
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
 
 
-def _summarize_tracker_state(tracker_stats: list[dict[str, Any]], known_secrets: list[str]) -> tuple[int, int, str | None, bool]:
-    """Return (max_seeders, max_leechers, last_error_scrubbed, any_succeeded)."""
+def _summarize_qbt_trackers(trackers: list[dict[str, Any]], known_secrets: list[str]) -> tuple[int, int, str | None, bool]:
     max_seeds = -1
     max_leech = -1
     any_ok = False
     errors: list[str] = []
-    for ts in tracker_stats or []:
-        sc = int(ts.get("seederCount") if ts.get("seederCount") is not None else -1)
-        lc = int(ts.get("leecherCount") if ts.get("leecherCount") is not None else -1)
+    for tr in trackers or []:
+        url = str(tr.get("url") or "")
+        if url.startswith("**"):  # **[DHT]**, **[PeX]**, **[LSD]**
+            continue
+        status = int(tr.get("status") or 0)
+        sc = int(tr.get("num_seeds") if tr.get("num_seeds") is not None else -1)
+        lc = int(tr.get("num_leeches") if tr.get("num_leeches") is not None else -1)
         if sc > max_seeds:
             max_seeds = sc
         if lc > max_leech:
             max_leech = lc
-        if ts.get("lastAnnounceSucceeded"):
+        if status == 2:  # Working
             any_ok = True
+        elif status == 4:  # Not working
+            msg = scrub_tracker_secrets(str(tr.get("msg") or "").strip(), known_secrets)
+            if msg:
+                errors.append(msg)
+    return max_seeds, max_leech, (errors[0][:180] if (errors and not any_ok) else None), any_ok
+
+
+def _download_via_qbittorrent(
+    target: str,
+    out_dir: str,
+    work_dir: str,
+    meta: dict[str, Any] | None,
+    is_private: bool,
+    known_secrets: list[str],
+    selected_files: str | None,
+    progress_cb: ProgressFn | None,
+    keep_private_seeding: bool,
+) -> tuple[list[str], QBittorrentSession | None]:
+    session = QBittorrentSession(
+        work_dir=work_dir,
+        download_dir=out_dir,
+        is_private=is_private,
+        keep_seeding=(is_private and keep_private_seeding),
+        known_secrets=known_secrets,
+    )
+    keep_alive = False
+    try:
+        session.start()
+        needs_file_filter = bool(selected_files and selected_files != "all")
+        add_data: dict[str, str] = {
+            "savepath": os.path.abspath(out_dir),
+            "autoTMM": "false",
+            "contentLayout": "Original",
+        }
+        if needs_file_filter and meta is not None and int(meta.get("all_files_raw_count") or 1) > 1:
+            add_data["paused"] = "true"
+            add_data["stopped"] = "true"
+
+        if os.path.isfile(target):
+            with open(target, "rb") as fh:
+                resp = session._http.post(
+                    f"{session.base_url}/api/v2/torrents/add",
+                    data=add_data,
+                    files={"torrents": ("target.torrent", fh.read(), "application/x-bittorrent")},
+                    timeout=30.0,
+                )
         else:
-            res = str(ts.get("lastAnnounceResult") or "").strip()
-            if res and res.lower() not in ("success", ""):
-                errors.append(scrub_tracker_secrets(res, known_secrets))
-    err_msg = errors[0][:180] if (errors and not any_ok) else None
-    return max_seeds, max_leech, err_msg, any_ok
+            add_data["urls"] = target
+            resp = session._http.post(
+                f"{session.base_url}/api/v2/torrents/add",
+                data=add_data,
+                timeout=30.0,
+            )
+        if resp.status_code != 200 or "fails" in resp.text.lower():
+            raise RuntimeError(f"qBittorrent rejected torrent (HTTP {resp.status_code}: {resp.text[:160]})")
+
+        # Wait up to 15s for the added torrent hash to appear in /torrents/info
+        t_hash: str | None = None
+        for _ in range(30):
+            info_r = session._http.get(f"{session.base_url}/api/v2/torrents/info", timeout=10.0)
+            if info_r.status_code == 200 and info_r.json():
+                t_hash = str(info_r.json()[0]["hash"])
+                break
+            time.sleep(0.5)
+        if not t_hash:
+            raise RuntimeError("qBittorrent added torrent but hash did not appear.")
+        session.torrent_hash = t_hash
+
+        # Append public trackers ONLY on non-private torrents/magnets
+        if not is_private:
+            try:
+                session._http.post(
+                    f"{session.base_url}/api/v2/torrents/addTrackers",
+                    data={"hash": t_hash, "urls": "\n".join(PUBLIC_TRACKERS)},
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
+        applied_selection = not needs_file_filter
+        started_at = time.monotonic()
+        last_progress_at = started_at
+        last_bytes = -1
+        first_fatal_tracker_err_at: float | None = None
+        stall_limit_sec = 420.0
+        tracker_err_limit_sec = 150.0
+        wanted_1based = expand_index_set(selected_files) if needs_file_filter and selected_files else set()
+
+        while True:
+            if session.proc is None or session.proc.poll() is not None:
+                raise RuntimeError("qbittorrent-nox terminated unexpectedly during download.")
+
+            ir = session._http.get(f"{session.base_url}/api/v2/torrents/info", params={"hashes": t_hash}, timeout=10.0)
+            ir.raise_for_status()
+            arr = ir.json()
+            if not arr:
+                raise RuntimeError("Torrent disappeared from qBittorrent.")
+            t = arr[0]
+
+            state = str(t.get("state") or "")
+            if state in ("error", "missingFiles"):
+                raise RuntimeError(f"qBittorrent local error (state={state}).")
+
+            # Apply selective file priority once metadata is ready
+            if not applied_selection and state != "metaDL":
+                fr = session._http.get(f"{session.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=10.0)
+                if fr.status_code == 200 and fr.json():
+                    q_files = fr.json()
+                    if len(q_files) > 1 and wanted_1based:
+                        unwanted = [str(f["index"]) for f in q_files if (int(f["index"]) + 1) not in wanted_1based]
+                        wanted_ids = [str(f["index"]) for f in q_files if (int(f["index"]) + 1) in wanted_1based]
+                        if unwanted:
+                            session._http.post(
+                                f"{session.base_url}/api/v2/torrents/filePrio",
+                                data={"hash": t_hash, "id": "|".join(unwanted), "priority": "0"},
+                                timeout=10.0,
+                            )
+                        if wanted_ids:
+                            session._http.post(
+                                f"{session.base_url}/api/v2/torrents/filePrio",
+                                data={"hash": t_hash, "id": "|".join(wanted_ids), "priority": "1"},
+                                timeout=10.0,
+                            )
+                    session._start_or_resume(t_hash)
+                    applied_selection = True
+                    time.sleep(1.0)
+                    continue
+
+            # Query tracker details
+            tr_list: list[dict[str, Any]] = []
+            try:
+                tr_r = session._http.get(f"{session.base_url}/api/v2/torrents/trackers", params={"hash": t_hash}, timeout=6.0)
+                if tr_r.status_code == 200:
+                    tr_list = tr_r.json() or []
+            except Exception:
+                pass
+            max_seeds, max_leech, tracker_err, tracker_ok = _summarize_qbt_trackers(tr_list, known_secrets)
+
+            dl_ever = int(t.get("downloaded") or 0)
+            rate_dl = float(t.get("dlspeed") or 0.0)
+            rate_up = float(t.get("upspeed") or 0.0)
+            amount_left = int(t.get("amount_left") or 0)
+            size_sel = int(t.get("size") or 0)
+            pct = float(t.get("progress") or 0.0) * 100.0
+            peers_conn = int(t.get("num_seeds") or 0) + int(t.get("num_leechs") or 0)
+            seeds_conn = int(t.get("num_seeds") or 0)
+            eta_raw = int(t.get("eta") or -1)
+            eta = eta_raw if (0 < eta_raw < 8_640_000) else None
+
+            now = time.monotonic()
+            if dl_ever > last_bytes or rate_dl > 0:
+                last_bytes = dl_ever
+                last_progress_at = now
+                first_fatal_tracker_err_at = None
+
+            # Completion check!
+            is_complete = (
+                applied_selection
+                and state != "metaDL"
+                and size_sel > 0
+                and (amount_left == 0 or pct >= 99.99 or state in ("uploading", "stalledUP", "pausedUP", "stoppedUP", "queuedUP", "forcedUP"))
+            )
+            if is_complete:
+                if progress_cb:
+                    progress_cb(100.0, _fmt_speed(rate_dl) if rate_dl > 0 else None, 0, "Torrent download complete")
+                break
+
+            if progress_cb:
+                if state == "metaDL":
+                    progress_cb(0.0, f"{peers_conn} peers", None, f"Fetching magnet metadata ({peers_conn} peers)...")
+                elif state in ("checkingDL", "checkingUP", "checkingResumeData"):
+                    progress_cb(pct, None, None, f"Verifying torrent files ({pct:.0f}%)")
+                elif rate_dl <= 0:
+                    seed_txt = f"{max_seeds} seeds" if max_seeds >= 0 else "tracker pending"
+                    if tracker_err and (now - started_at) > 15:
+                        lbl = f"Waiting for tracker ({tracker_err[:60]})"
+                    else:
+                        lbl = f"Connecting to peers ({peers_conn} peers · {seed_txt})"
+                    progress_cb(pct, f"0 B/s · {peers_conn} peers", None, lbl)
+                else:
+                    peer_info = f"{seeds_conn}/{peers_conn} peers"
+                    if max_seeds >= 0:
+                        peer_info += f" · {max_seeds} seeds"
+                    if is_private and rate_up >= 50_000:
+                        peer_info += f" · ↑{_fmt_speed(rate_up)}"
+                    progress_cb(pct, f"{_fmt_speed(rate_dl)} · {peer_info}", eta, f"Downloading ({pct:.0f}%)")
+
+            if tracker_err and not tracker_ok and dl_ever == 0 and peers_conn == 0:
+                if first_fatal_tracker_err_at is None:
+                    first_fatal_tracker_err_at = now
+                elif (now - first_fatal_tracker_err_at) >= tracker_err_limit_sec:
+                    raise RuntimeError(f"Tracker error: {tracker_err}")
+
+            stalled_for = now - last_progress_at
+            if state == "metaDL" and stalled_for >= 180.0:
+                raise RuntimeError("Magnet metadata timed out after 3m (no active peers reached).")
+            if stalled_for >= stall_limit_sec:
+                detail = f"Tracker: {tracker_err}" if tracker_err else (
+                    f"tracker reported {max_seeds} seeds, {max_leech} leechers" if max_seeds >= 0 else "no seeders reachable"
+                )
+                raise RuntimeError(f"Torrent stalled at {pct:.1f}% for 7m ({detail}).")
+
+            time.sleep(2.0)
+
+        # Collect ONLY wanted files (priority > 0) so boundary-piece stubs are never encoded!
+        fr_final = session._http.get(f"{session.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=10.0)
+        q_files = fr_final.json() if fr_final.status_code == 200 else []
+        selected_paths: list[str] = []
+        for f in q_files:
+            if int(f.get("priority") or 0) <= 0:
+                continue
+            rel = str(f.get("name") or "")
+            if not rel:
+                continue
+            full = os.path.abspath(os.path.join(out_dir, rel))
+            if os.path.isfile(full) and os.path.getsize(full) > 0:
+                selected_paths.append(full)
+
+        if not selected_paths:
+            # Fallback to content_path if single-file layout
+            ir_end = session._http.get(f"{session.base_url}/api/v2/torrents/info", params={"hashes": t_hash}, timeout=10.0)
+            if ir_end.status_code == 200 and ir_end.json():
+                cp = str(ir_end.json()[0].get("content_path") or "")
+                if cp and os.path.isfile(cp) and os.path.getsize(cp) > 0:
+                    selected_paths.append(os.path.abspath(cp))
+
+        if not selected_paths:
+            raise RuntimeError("Torrent finished but no selected files were found on disk.")
+
+        if is_private and keep_private_seeding:
+            keep_alive = True
+            print(
+                "[torrent] private torrent downloaded — keeping qBittorrent seeding in background "
+                "during encode/upload to help maintain your tracker ratio.",
+                flush=True,
+            )
+            return selected_paths, session
+
+        session.close(delete_data=False)
+        return selected_paths, None
+    except Exception:
+        session.close(delete_data=False)
+        raise
+    finally:
+        if not keep_alive:
+            session.close(delete_data=False)
 
 
 def download_torrent_smart(
@@ -469,11 +759,8 @@ def download_torrent_smart(
     selected_files: str | None = None,
     progress_cb: ProgressFn | None = None,
     keep_private_seeding: bool = True,
-) -> tuple[list[str], TransmissionSession | None]:
-    """
-    Download a .torrent file or magnet URI via Transmission 4.x (preferred) or hardened aria2c fallback.
-    Returns (selected_local_file_paths, optional_background_seeding_session).
-    """
+) -> tuple[list[str], Any]:
+    """Download a .torrent file or magnet URI via qBittorrent-nox (libtorrent 2.0) with hardened aria2 fallback."""
     is_local_torrent = os.path.isfile(target)
     meta: dict[str, Any] | None = None
     known_secrets: list[str] = []
@@ -483,19 +770,14 @@ def download_torrent_smart(
         meta = parse_torrent_file(target)
         is_private = bool(meta["is_private"])
         known_secrets = extract_and_mask_torrent_secrets(meta)
-        if meta.get("is_v2_only"):
-            raise RuntimeError(
-                "This .torrent uses BitTorrent v2-only format without v1 compatibility, "
-                "which is not supported by Transmission/aria2. Re-export as a hybrid or v1 .torrent."
-            )
         print(
             f"[torrent] parsed .torrent: files={len(meta['files'])} total={meta['total_size_bytes'] / 1_048_576:.1f} MB "
-            f"private={is_private} trackers={len(meta['trackers'])}",
+            f"private={is_private} v2_only={meta.get('is_v2_only', False)} trackers={len(meta['trackers'])}",
             flush=True,
         )
 
-    if _ensure_transmission_daemon():
-        return _download_via_transmission(
+    if _ensure_qbittorrent_nox():
+        return _download_via_qbittorrent(
             target=target,
             out_dir=out_dir,
             work_dir=work_dir,
@@ -519,276 +801,70 @@ def download_torrent_smart(
     return files, None
 
 
-def _download_via_transmission(
-    target: str,
-    out_dir: str,
-    work_dir: str,
-    meta: dict[str, Any] | None,
-    is_private: bool,
-    known_secrets: list[str],
-    selected_files: str | None,
-    progress_cb: ProgressFn | None,
-    keep_private_seeding: bool,
-) -> tuple[list[str], TransmissionSession | None]:
-    session = TransmissionSession(
-        work_dir=work_dir,
-        download_dir=out_dir,
-        is_private=is_private,
-        keep_seeding=(is_private and keep_private_seeding),
-        known_secrets=known_secrets,
-    )
-    keep_alive = False
-    try:
-        session.start()
-        ver_info = session.rpc("session-get", {"fields": ["version"]})
-        print(f"[torrent] started Transmission {ver_info.get('version', '?')} (private={is_private})", flush=True)
-
-        add_args: dict[str, Any] = {"download-dir": os.path.abspath(out_dir), "paused": False}
-        wanted_idx0: list[int] | None = None
-        unwanted_idx0: list[int] | None = None
-
-        if meta is not None and os.path.isfile(target):
-            with open(target, "rb") as fh:
-                add_args["metainfo"] = base64.b64encode(fh.read()).decode("ascii")
-            total_raw = int(meta.get("all_files_raw_count") or len(meta["files"]))
-            if selected_files and selected_files != "all" and total_raw > 1:
-                wanted_1based = expand_index_set(selected_files)
-                wanted_idx0 = sorted(i - 1 for i in wanted_1based if 1 <= i <= total_raw)
-                unwanted_idx0 = [i for i in range(total_raw) if i not in set(wanted_idx0)]
-                if wanted_idx0:
-                    add_args["files-wanted"] = wanted_idx0
-                if unwanted_idx0:
-                    add_args["files-unwanted"] = unwanted_idx0
-        else:
-            add_args["filename"] = target
-
-        added = session.rpc("torrent-add", add_args)
-        t_obj = added.get("torrent-added") or added.get("torrent-duplicate")
-        if not t_obj or "id" not in t_obj:
-            raise RuntimeError("Transmission did not accept the torrent/magnet source.")
-        tid = int(t_obj["id"])
-        session.torrent_id = tid
-
-        # Append extra healthy public trackers ONLY for non-private torrents/magnets
-        if not is_private:
-            try:
-                session.rpc("torrent-set", {"ids": [tid], "trackerAdd": PUBLIC_TRACKERS})
-            except Exception:
-                pass
-
-        applied_magnet_selection = meta is not None
-        last_progress_at = time.monotonic()
-        last_bytes = -1
-        started_at = time.monotonic()
-        stall_limit_sec = 420.0  # 7 min with zero progress
-        tracker_err_limit_sec = 150.0  # 2.5 min if tracker explicitly rejected the torrent
-        first_fatal_tracker_err_at: float | None = None
-
-        fields = [
-            "id", "status", "isPrivate", "percentDone", "metadataPercentComplete",
-            "rateDownload", "rateUpload", "downloadedEver", "uploadedEver",
-            "leftUntilDone", "sizeWhenDone", "eta", "peersConnected",
-            "peersSendingToUs", "peersGettingFromUs", "error", "errorString",
-            "files", "fileStats", "trackerStats",
-        ]
-
-        while True:
-            if session.proc is None or session.proc.poll() is not None:
-                raise RuntimeError("transmission-daemon terminated unexpectedly during download.")
-
-            res = session.rpc("torrent-get", {"ids": [tid], "fields": fields})
-            torrents = res.get("torrents") or []
-            if not torrents:
-                raise RuntimeError("Torrent disappeared from Transmission session.")
-            t = torrents[0]
-
-            # Update privacy flag if resolved from magnet metadata
-            if t.get("isPrivate") and not is_private:
-                is_private = True
-                session.is_private = True
-
-            meta_pct = float(t.get("metadataPercentComplete") or 0.0)
-            if not applied_magnet_selection and meta_pct >= 1.0:
-                t_files = t.get("files") or []
-                if selected_files and selected_files != "all" and len(t_files) > 1:
-                    wanted_1based = expand_index_set(selected_files)
-                    w0 = sorted(i - 1 for i in wanted_1based if 1 <= i <= len(t_files))
-                    u0 = [i for i in range(len(t_files)) if i not in set(w0)]
-                    set_args: dict[str, Any] = {"ids": [tid]}
-                    if w0:
-                        set_args["files-wanted"] = w0
-                    if u0:
-                        set_args["files-unwanted"] = u0
-                    session.rpc("torrent-set", set_args)
-                applied_magnet_selection = True
-
-            # Check hard Transmission errors (e.g. disk full, permission denied), ignoring transient resume-file warnings
-            err_code = int(t.get("error") or 0)
-            err_str = scrub_tracker_secrets(str(t.get("errorString") or "").strip(), known_secrets)
-            if err_code == 3 and err_str and "resume file" not in err_str.lower():  # TR_STAT_LOCAL_ERROR
-                raise RuntimeError(f"Torrent local error: {err_str}")
-
-            max_seeds, max_leech, tracker_err, tracker_ok = _summarize_tracker_state(
-                t.get("trackerStats") or [], known_secrets
-            )
-            dl_ever = int(t.get("downloadedEver") or 0)
-            rate_dl = float(t.get("rateDownload") or 0.0)
-            rate_up = float(t.get("rateUpload") or 0.0)
-            left = int(t.get("leftUntilDone") or 0)
-            size_when_done = int(t.get("sizeWhenDone") or 0)
-            pct = float(t.get("percentDone") or 0.0) * 100.0
-            peers_conn = int(t.get("peersConnected") or 0)
-            peers_send = int(t.get("peersSendingToUs") or 0)
-            eta_raw = int(t.get("eta") or -1)
-            eta = eta_raw if eta_raw > 0 else None
-            status_code = int(t.get("status") or 0)
-
-            now = time.monotonic()
-            if dl_ever > last_bytes or rate_dl > 0:
-                last_bytes = dl_ever
-                last_progress_at = now
-                first_fatal_tracker_err_at = None
-
-            # Completion check (all wanted files finished!)
-            if meta_pct >= 1.0 and applied_magnet_selection and size_when_done > 0 and left == 0:
-                if progress_cb:
-                    progress_cb(100.0, _fmt_speed(rate_dl) if rate_dl > 0 else None, 0, "Torrent download complete")
-                break
-
-            # Build rich human-friendly status line
-            if progress_cb:
-                if meta_pct < 1.0:
-                    lbl = f"Fetching magnet metadata ({peers_conn} peers)..."
-                    progress_cb(0.0, f"{peers_conn} peers", None, lbl)
-                elif status_code in (1, 2):  # checking local files
-                    progress_cb(pct, None, None, f"Verifying torrent files ({pct:.0f}%)")
-                elif rate_dl <= 0:
-                    seed_txt = f"{max_seeds} seeds" if max_seeds >= 0 else "tracker pending"
-                    if tracker_err and (now - started_at) > 15:
-                        lbl = f"Waiting for tracker ({tracker_err[:60]})"
-                    else:
-                        lbl = f"Connecting to peers ({peers_conn} peers · {seed_txt})"
-                    progress_cb(pct, f"0 B/s · {peers_conn} peers", None, lbl)
-                else:
-                    peer_info = f"{peers_send}/{peers_conn} peers" if peers_conn > 0 else "0 peers"
-                    if max_seeds >= 0:
-                        peer_info += f" · {max_seeds} seeds"
-                    if is_private and rate_up >= 50_000:
-                        peer_info += f" · ↑{_fmt_speed(rate_up)}"
-                    progress_cb(pct, f"{_fmt_speed(rate_dl)} · {peer_info}", eta, f"Downloading ({pct:.0f}%)")
-
-            # Detect fatal tracker rejection or prolonged stall
-            if tracker_err and not tracker_ok and dl_ever == 0 and peers_conn == 0:
-                if first_fatal_tracker_err_at is None:
-                    first_fatal_tracker_err_at = now
-                elif (now - first_fatal_tracker_err_at) >= tracker_err_limit_sec:
-                    raise RuntimeError(f"Tracker error: {tracker_err}")
-
-            stalled_for = now - last_progress_at
-            if meta_pct < 1.0 and stalled_for >= 180.0:
-                raise RuntimeError("Magnet metadata timed out after 3m (no active peers reached).")
-            if stalled_for >= stall_limit_sec:
-                detail = f"Tracker: {tracker_err}" if tracker_err else (
-                    f"tracker reported {max_seeds} seeds, {max_leech} leechers" if max_seeds >= 0 else "no seeders reachable"
-                )
-                raise RuntimeError(f"Torrent stalled at {pct:.1f}% for 7m ({detail}).")
-
-            time.sleep(2.0)
-
-        # Collect ONLY wanted files from Transmission's exact file table (prevents boundary-piece spillover!)
-        final_res = session.rpc("torrent-get", {"ids": [tid], "fields": ["files", "fileStats"]})
-        final_t = (final_res.get("torrents") or [{}])[0]
-        t_files = final_t.get("files") or []
-        t_stats = final_t.get("fileStats") or []
-
-        selected_paths: list[str] = []
-        for idx, finfo in enumerate(t_files):
-            wanted = True if idx >= len(t_stats) else bool(t_stats[idx].get("wanted", True))
-            if not wanted:
-                continue
-            rel = str(finfo.get("name") or "")
-            if not rel:
-                continue
-            full = os.path.abspath(os.path.join(out_dir, rel))
-            if os.path.isfile(full) and os.path.getsize(full) > 0:
-                selected_paths.append(full)
-
-        if not selected_paths:
-            raise RuntimeError("Torrent finished but no selected files were found on disk.")
-
-        # On private torrents, keep Transmission running in the background while FFmpeg encodes
-        # so the runner legitimately seeds back upload credit to help maintain tracker ratio!
-        if is_private and keep_private_seeding:
-            keep_alive = True
-            print(
-                "[torrent] private torrent downloaded — keeping Transmission seeding in background "
-                "during encode/upload to help maintain your tracker ratio.",
-                flush=True,
-            )
-            return selected_paths, session
-
-        session.close(delete_data=False)
-        return selected_paths, None
-    except Exception:
-        session.close(delete_data=False)
-        raise
-    finally:
-        if not keep_alive:
-            session.close(delete_data=False)
-
-
 def resolve_magnet_via_transmission(magnet_uri: str, out_dir: str, timeout_sec: int = 180) -> dict[str, Any] | None:
-    """Resolve a magnet URI's file list via Transmission 4.x (supports uTP + DHT + PEX)."""
-    if not _ensure_transmission_daemon():
+    """Resolve a magnet URI's file list cleanly via qbittorrent-nox (supports uTP + DHT + PEX + BT v2)."""
+    if not _ensure_qbittorrent_nox():
         return None
-    session = TransmissionSession(work_dir=out_dir, download_dir=out_dir, is_private=False, keep_seeding=False)
+    session = QBittorrentSession(work_dir=out_dir, download_dir=out_dir, is_private=False, keep_seeding=False)
     try:
         session.start()
-        added = session.rpc("torrent-add", {"filename": magnet_uri, "download-dir": os.path.abspath(out_dir), "paused": False})
-        t_obj = added.get("torrent-added") or added.get("torrent-duplicate")
-        if not t_obj or "id" not in t_obj:
+        r = session._http.post(
+            f"{session.base_url}/api/v2/torrents/add",
+            data={"urls": magnet_uri, "savepath": os.path.abspath(out_dir)},
+            timeout=20.0,
+        )
+        if r.status_code != 200:
             return None
-        tid = int(t_obj["id"])
-        session.torrent_id = tid
+        t_hash: str | None = None
+        for _ in range(20):
+            ir = session._http.get(f"{session.base_url}/api/v2/torrents/info", timeout=10.0)
+            if ir.status_code == 200 and ir.json():
+                t_hash = str(ir.json()[0]["hash"])
+                break
+            time.sleep(0.5)
+        if not t_hash:
+            return None
+        session.torrent_hash = t_hash
         try:
-            session.rpc("torrent-set", {"ids": [tid], "trackerAdd": PUBLIC_TRACKERS})
+            session._http.post(
+                f"{session.base_url}/api/v2/torrents/addTrackers",
+                data={"hash": t_hash, "urls": "\n".join(PUBLIC_TRACKERS)},
+                timeout=10.0,
+            )
         except Exception:
             pass
 
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
-            res = session.rpc("torrent-get", {
-                "ids": [tid],
-                "fields": ["name", "metadataPercentComplete", "files", "totalSize", "torrentFile", "isPrivate"],
-            })
-            torrents = res.get("torrents") or []
-            if torrents and float(torrents[0].get("metadataPercentComplete") or 0.0) >= 1.0:
-                t = torrents[0]
-                # Stop immediately so inspect never downloads media pieces
-                try:
-                    session.rpc("torrent-stop", {"ids": [tid]}, timeout=5.0)
-                except Exception:
-                    pass
+            ir = session._http.get(f"{session.base_url}/api/v2/torrents/info", params={"hashes": t_hash}, timeout=10.0)
+            arr = ir.json() if ir.status_code == 200 else []
+            if arr and str(arr[0].get("state") or "") != "metaDL" and int(arr[0].get("size") or 0) > 0:
+                t = arr[0]
+                session._stop_or_pause(t_hash)
+                fr = session._http.get(f"{session.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=10.0)
+                q_files = fr.json() if fr.status_code == 200 else []
                 items: list[dict[str, Any]] = []
-                for idx0, f in enumerate(t.get("files") or []):
-                    rel = str(f.get("name") or f"file_{idx0 + 1}")
+                for f in q_files:
+                    rel = str(f.get("name") or f"file_{int(f.get('index', 0)) + 1}")
                     fname = os.path.basename(rel) or rel
                     if fname.startswith("_____padding_file_"):
                         continue
                     ext = os.path.splitext(fname)[1].lower()
                     items.append({
-                        "id": str(idx0 + 1),
+                        "id": str(int(f.get("index", 0)) + 1),
                         "name": fname,
                         "path": rel,
-                        "sizeBytes": int(f.get("length") or 0),
+                        "sizeBytes": int(f.get("size") or 0),
                         "isVideo": ext in VIDEO_EXTS,
                         "ext": ext,
                     })
                 t_b64: str | None = None
-                tfile = str(t.get("torrentFile") or "")
-                if tfile and os.path.isfile(tfile) and os.path.getsize(tfile) <= 2_500_000:
-                    with open(tfile, "rb") as fh:
-                        t_b64 = base64.b64encode(fh.read()).decode("ascii")
+                try:
+                    exp = session._http.get(f"{session.base_url}/api/v2/torrents/export", params={"hash": t_hash}, timeout=15.0)
+                    if exp.status_code == 200 and exp.content and len(exp.content) <= 2_500_000:
+                        t_b64 = base64.b64encode(exp.content).decode("ascii")
+                except Exception:
+                    pass
                 return {
                     "source_type": "magnet",
                     "title": str(t.get("name") or (items[0]["name"] if items else "Torrent")),
@@ -855,7 +931,6 @@ def _download_via_aria2_fallback(
                 continue
             pct_m = re.search(r"\((\d{1,3})%\)", line)
             dl_m = re.search(r"DL:([0-9.]+[A-Za-z]+)", line)
-            eta_m = re.search(r"ETA:([0-9dhms]+)", line)
             sd_m = re.search(r"SD:(\d+)", line)
             cn_m = re.search(r"CN:(\d+)", line)
             if pct_m or dl_m or cn_m:
@@ -883,7 +958,6 @@ def _download_via_aria2_fallback(
             proc.kill()
         raise
 
-    # Strictly filter to selected_files if metadata is known (prevents boundary-piece spillover!)
     allowed_rel: set[str] | None = None
     if meta and selected_files and selected_files != "all":
         wanted = expand_index_set(selected_files)
