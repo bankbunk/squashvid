@@ -464,6 +464,18 @@ async function retryJobsBatch(
     return { ok: false, jobIds: [], batchId: null, skipped, error: msg };
   }
 
+  // Auto-remove replaced failed/cancelled rows once the replacement batch is dispatched cleanly
+  const replaceableOldIds = toRetry
+    .filter((r) => (r.status === 'failed' || r.status === 'cancelled') && !r.release_tag)
+    .map((r) => String(r.id));
+  for (const oldId of replaceableOldIds) {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(oldId),
+      env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(oldId),
+      env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(oldId),
+    ]);
+  }
+
   return { ok: true, jobIds: newIds, batchId, skipped };
 }
 
@@ -1321,6 +1333,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             .bind(newId, 'job', enc, ts)
             .run();
           await dispatchCompressWorkflow(e, [newId], 1);
+          if ((orig.status === 'failed' || orig.status === 'cancelled') && !orig.release_tag) {
+            await e.DB.batch([
+              e.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(origId),
+              e.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(origId),
+              e.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(origId),
+            ]);
+          }
           return { ok: true, newJobId: newId, title: String(orig.title) };
         },
         reassignJobAlbum: reassignSingleJobAlbum,
@@ -1682,8 +1701,15 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         binds.push(statusFilter);
       }
       if (q) {
-        where.push('(LOWER(title) LIKE ? OR LOWER(source_url) LIKE ? OR LOWER(COALESCE(album_name, \'\')) LIKE ?)');
-        binds.push(`%${q}%`, `%${q}%`, `%${q}%`);
+        // Use INSTR() instead of SQLite LIKE: avoids SQLITE_MAX_LIKE_PATTERN_LENGTH (50-byte) 500 errors,
+        // matches literal `_` and `%` characters in filenames, and supports multi-word queries.
+        const tokens = q.slice(0, 240).split(/\s+/).filter(Boolean).slice(0, 6);
+        for (const tok of tokens) {
+          where.push(
+            "(INSTR(LOWER(title), ?) > 0 OR INSTR(LOWER(source_url), ?) > 0 OR INSTR(LOWER(COALESCE(album_name, '')), ?) > 0 OR INSTR(LOWER(id), ?) > 0)",
+          );
+          binds.push(tok, tok, tok, tok);
+        }
       }
       const sql = `SELECT * FROM jobs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT ?`;
       binds.push(limit);
@@ -1995,6 +2021,21 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       );
     }
 
+    if (path === '/api/jobs/failed' && request.method === 'DELETE') {
+      const { results: deadRows } = await env.DB.prepare(
+        "SELECT id FROM jobs WHERE status IN ('failed','cancelled') AND (release_tag IS NULL OR release_tag = '') LIMIT 200",
+      ).all<{ id: string }>();
+      const deadIds = (deadRows || []).map((r) => r.id);
+      for (const id of deadIds) {
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(id),
+          env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(id),
+          env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(id),
+        ]);
+      }
+      return withCookie(json({ ok: true, deleted: deadIds.length }), slidingCookie);
+    }
+
     if (path === '/api/jobs/retry-batch' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as { jobIds?: string[]; dedupe?: boolean };
       const res = await retryJobsBatch(env, {
@@ -2114,6 +2155,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         .run();
 
       await dispatchCompressWorkflow(env, [newId], 1);
+      if ((orig.status === 'failed' || orig.status === 'cancelled') && !orig.release_tag) {
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(mRetry[1]),
+          env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(mRetry[1]),
+          env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(mRetry[1]),
+        ]);
+      }
       return withCookie(json({ ok: true, jobId: newId }), slidingCookie);
     }
 

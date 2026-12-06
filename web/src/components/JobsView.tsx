@@ -89,6 +89,7 @@ export function JobsView({
   const [savingAlbum, setSavingAlbum] = useState(false);
   const [refreshingAlbums, setRefreshingAlbums] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
+  const [clearingFailed, setClearingFailed] = useState(false);
 
   const visibleActiveJobs = useMemo(() => jobs.filter((j) => isActiveStatus(j.status)), [jobs]);
   const retryableFailedJobs = useMemo(() => {
@@ -249,6 +250,19 @@ export function JobsView({
     }
   }
 
+  async function handleClearFailed() {
+    setClearingFailed(true);
+    try {
+      const res = await api.clearFailedJobs();
+      notify(res.deleted > 0 ? `Removed ${res.deleted} failed/cancelled job(s)` : 'No failed jobs to clear', 'info');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not clear failed jobs', 'err');
+    } finally {
+      setClearingFailed(false);
+    }
+  }
+
   async function handleDelete(job: JobRecord, deleteRelease = false) {
     setBusyId(job.id);
     try {
@@ -403,6 +417,19 @@ export function JobsView({
             >
               {retryingFailed ? <Loader2 size={12} className="spin" /> : <RotateCcw size={12} />}
               Retry Failed ({retryableFailedJobs.length})
+            </button>
+          ) : null}
+          {statusFilter === 'failed' && stats.failedJobs > 0 ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ height: 32, whiteSpace: 'nowrap' }}
+              disabled={clearingFailed}
+              onClick={() => void handleClearFailed()}
+              title="Remove all failed/cancelled job cards from history"
+            >
+              {clearingFailed ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+              Clear Failed
             </button>
           ) : null}
           {visibleActiveJobs.length > 0 ? (

@@ -259,6 +259,8 @@ export const api = {
       body: JSON.stringify({ jobIds, dedupe }),
     }),
 
+  clearFailedJobs: () => req<{ ok: boolean; deleted: number }>('/api/jobs/failed', { method: 'DELETE' }),
+
   deleteJob: (id: string, deleteRelease = false) =>
     req<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}${deleteRelease ? '?deleteRelease=1' : ''}`, {
       method: 'DELETE',

@@ -136,6 +136,8 @@ export function App() {
           setVerifyNeeded(true);
         } else if (err instanceof ApiError && err.status === 401) {
           setAuthState('anon');
+        } else if (!opts?.silent) {
+          notify(err instanceof Error ? err.message : 'Failed to load jobs', 'err');
         }
       } finally {
         jobsInFlightRef.current = false;
