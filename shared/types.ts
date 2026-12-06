@@ -220,6 +220,12 @@ export interface MediaStreamInfo {
   encoderPresetUsed?: string;
   autoAdjustedReason?: string;
   uploadedOriginal?: boolean;
+  torrentUploadedBytes?: number;
+  torrentDownloadedBytes?: number;
+  torrentRatio?: number;
+  torrentSeedingSec?: number;
+  torrentPrivate?: boolean;
+  torrentRoute?: string;
 }
 
 export interface ProbeEstimate {

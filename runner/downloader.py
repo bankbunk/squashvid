@@ -856,6 +856,7 @@ def download_source(
         if target.strip().lower().startswith("torrent://"):
             raise RuntimeError("Cached .torrent file was not found; please re-upload the .torrent file.")
         use_warp = bool(config.get("torrentWarp", True)) if isinstance(config, dict) else True
+        t_stats: dict[str, Any] = {}
         downloaded, seed_sess = download_torrent_smart(
             target=target,
             out_dir=raw_dir,
@@ -864,9 +865,13 @@ def download_source(
             progress_cb=progress_cb,
             keep_private_seeding=True,
             use_warp=use_warp,
+            stats_out=t_stats,
         )
-        if seed_sess is not None and runtime_ctx is not None:
-            runtime_ctx["torrent_seeding_session"] = seed_sess
+        if runtime_ctx is not None:
+            if t_stats:
+                runtime_ctx["torrent_stats"] = t_stats
+            if seed_sess is not None:
+                runtime_ctx["torrent_seeding_session"] = seed_sess
 
     elif source_type in ("ytdlp", "hls"):
         downloaded = _run_ytdlp(

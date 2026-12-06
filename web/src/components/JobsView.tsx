@@ -546,9 +546,35 @@ export function JobsView({
                         <span className="badge">cancelled</span>
                       )}
                       <span className="badge">{sourceLabel(job.source_type)}</span>
-                      {(job.source_type === 'torrent' || job.source_type === 'magnet') && job.config?.torrentWarp !== false ? (
-                        <span className="badge cyan" title="Torrent routed via isolated Cloudflare WARP inside runner">WARP</span>
+                      {(job.source_type === 'torrent' || job.source_type === 'magnet') &&
+                      (job.output_info?.torrentRoute
+                        ? job.output_info.torrentRoute !== 'Direct'
+                        : job.config?.torrentWarp !== false) ? (
+                        <span
+                          className="badge cyan"
+                          title={`Torrent route: ${job.output_info?.torrentRoute || 'Cloudflare WARP (isolated inside runner)'}`}
+                        >
+                          {job.output_info?.torrentRoute || 'WARP'}
+                        </span>
                       ) : null}
+                      {typeof job.output_info?.torrentUploadedBytes === 'number' ? (() => {
+                        const upB = job.output_info.torrentUploadedBytes;
+                        const ratio = typeof job.output_info.torrentRatio === 'number' ? job.output_info.torrentRatio : 0;
+                        const seedSec = typeof job.output_info.torrentSeedingSec === 'number' ? job.output_info.torrentSeedingSec : 0;
+                        const seedNote = seedSec > 0 ? ` · seeded ${fmtDuration(seedSec)} during encode` : '';
+                        return (
+                          <span
+                            className={`badge ${upB > 0 ? 'green' : ''}`}
+                            title={
+                              upB > 0
+                                ? `Uploaded ${fmtBytes(upB)} back to swarm (ratio ${ratio.toFixed(2)}×${seedNote})`
+                                : `0 B requested by peers while seeding${seedNote}`
+                            }
+                          >
+                            ↑ {upB > 0 ? `${fmtBytes(upB)} seeded · ${ratio.toFixed(2)}×` : '0 B seeded'}
+                          </span>
+                        );
+                      })() : null}
                       <span className="badge">{job.preset_name}</span>
                       {job.runner_cores ? <span className="badge">{job.runner_cores}c</span> : null}
                       {job.disk_cleaned ? (

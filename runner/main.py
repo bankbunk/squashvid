@@ -409,13 +409,35 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 if probe_est.get("reason"):
                     warnings.append(probe_est["reason"])
 
+                _last_seed_poll = [0.0]
+                _last_seed_tag = [""]
+
                 def _enc_progress(pct: float, spd: str, eta: int | None) -> None:
                     overall = item_start_pct + (pct / 100.0) * (item_span * 0.78)
+                    eff_spd = spd or ""
+                    seed_s = runtime_ctx.get("torrent_seeding_session")
+                    if seed_s is not None:
+                        now_m = time.monotonic()
+                        if now_m - _last_seed_poll[0] >= 25.0:
+                            _last_seed_poll[0] = now_m
+                            try:
+                                st = seed_s.get_stats()
+                                runtime_ctx["torrent_stats"] = st
+                                up_b = int(st.get("uploadedBytes") or 0)
+                                if up_b >= 1_048_576:
+                                    up_txt = f"{up_b / 1_073_741_824:.2f} GB" if up_b >= 1_073_741_824 else f"{up_b / 1_048_576:.0f} MB"
+                                    _last_seed_tag[0] = f"↑{up_txt} seeded"
+                                else:
+                                    _last_seed_tag[0] = ""
+                            except Exception:
+                                pass
+                        if _last_seed_tag[0]:
+                            eff_spd = f"{eff_spd} · {_last_seed_tag[0]}" if eff_spd else _last_seed_tag[0]
                     client.progress(
                         "encoding",
                         f"Encoding {idx}/{total_items} ({pct:.0f}%)",
                         overall,
-                        speed_text=spd or None,
+                        speed_text=eff_spd or None,
                         eta_sec=eta,
                         current_file_index=idx,
                         total_files_count=total_items,
@@ -485,7 +507,10 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 keep_for_seeding = seed_sess is not None and shutil.disk_usage(work_dir).free >= 5_000_000_000
                 if not keep_for_seeding:
                     if seed_sess is not None:
-                        seed_sess.close(delete_data=False)
+                        try:
+                            runtime_ctx["torrent_stats"] = seed_sess.close(delete_data=False)
+                        except Exception:
+                            pass
                         runtime_ctx.pop("torrent_seeding_session", None)
                     try:
                         os.remove(src_path)
@@ -663,6 +688,25 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
             shutil.rmtree(item_out_dir, ignore_errors=True)
 
+        # Finalize any active background torrent seeding BEFORE reporting completion so final seeded bytes & ratio are saved
+        seed_sess_end = runtime_ctx.pop("torrent_seeding_session", None)
+        if seed_sess_end is not None:
+            try:
+                runtime_ctx["torrent_stats"] = seed_sess_end.close(delete_data=False)
+            except Exception:
+                pass
+        t_stats_final = runtime_ctx.get("torrent_stats")
+        if isinstance(t_stats_final, dict) and t_stats_final:
+            if first_output_info is None:
+                first_output_info = {}
+            first_output_info["torrentUploadedBytes"] = int(t_stats_final.get("uploadedBytes") or 0)
+            first_output_info["torrentDownloadedBytes"] = int(t_stats_final.get("downloadedBytes") or 0)
+            first_output_info["torrentRatio"] = float(t_stats_final.get("ratio") or 0.0)
+            first_output_info["torrentSeedingSec"] = int(t_stats_final.get("seedingSec") or 0)
+            first_output_info["torrentPrivate"] = bool(t_stats_final.get("isPrivate", False))
+            if t_stats_final.get("route"):
+                first_output_info["torrentRoute"] = str(t_stats_final["route"])
+
         duration_wall = int(time.monotonic() - started_at)
         saved_pct = (
             ((total_input_bytes - total_output_bytes) / total_input_bytes) * 100.0
@@ -717,11 +761,29 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             traceback.print_exc()
         else:
             print(f"[error] job failed ({exc.__class__.__name__}); details sent to dashboard.", flush=True)
+        seed_sess_err = runtime_ctx.pop("torrent_seeding_session", None)
+        if seed_sess_err is not None:
+            try:
+                runtime_ctx["torrent_stats"] = seed_sess_err.close(delete_data=False)
+            except Exception:
+                pass
+        fail_out_info: dict[str, Any] | None = None
+        t_stats_err = runtime_ctx.get("torrent_stats")
+        if isinstance(t_stats_err, dict) and t_stats_err:
+            fail_out_info = {
+                "torrentUploadedBytes": int(t_stats_err.get("uploadedBytes") or 0),
+                "torrentDownloadedBytes": int(t_stats_err.get("downloadedBytes") or 0),
+                "torrentRatio": float(t_stats_err.get("ratio") or 0.0),
+                "torrentSeedingSec": int(t_stats_err.get("seedingSec") or 0),
+                "torrentPrivate": bool(t_stats_err.get("isPrivate", False)),
+                "torrentRoute": str(t_stats_err.get("route") or ""),
+            }
         client.complete({
             "status": "failed",
             "stage_label": "Failed",
             "disk_cleaned": disk_cleaned,
             "runner_cores": cores,
+            "output_info": fail_out_info,
             "gh_duration_sec": int(time.monotonic() - started_at),
             "warnings": warnings,
             "error_message": err[:800],

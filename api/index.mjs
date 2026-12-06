@@ -958,8 +958,10 @@ async function sendCompletionNotifications(settings, summary, fallbackCreds) {
   const escHtml2 = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const isOk = summary.status === "completed";
   const pct = summary.inputBytes && summary.outputBytes && summary.inputBytes > 0 ? ` (-${((summary.inputBytes - summary.outputBytes) / summary.inputBytes * 100).toFixed(1)}%)` : "";
+  const seedLineMd = typeof summary.torrentUploadedBytes === "number" ? `
+\u{1F331} Seeded: ${summary.torrentUploadedBytes > 0 ? `${fmtSize2(summary.torrentUploadedBytes)} (${(summary.torrentRatio || 0).toFixed(2)}\xD7)` : "0 B"}${summary.torrentRoute ? ` \xB7 ${summary.torrentRoute}` : ""}` : "";
   const line = isOk ? `\u2705 **Compressed:** ${summary.title}
-${fmtSize2(summary.inputBytes)} \u2192 ${fmtSize2(summary.outputBytes)}${pct} \xB7 ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}
+${fmtSize2(summary.inputBytes)} \u2192 ${fmtSize2(summary.outputBytes)}${pct} \xB7 ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}${seedLineMd}
 ${summary.albumUrl || summary.firstUrl || ""}` : `\u274C **Failed:** ${summary.title}
 ${summary.error || "Unknown error"}`;
   const tasks = [];
@@ -979,9 +981,11 @@ ${summary.error || "Unknown error"}`;
   if (botToken && chatId && !skipTg) {
     const fileUrl = summary.firstUrl && /^https?:\/\//i.test(summary.firstUrl) ? summary.firstUrl : null;
     const albumUrl = summary.albumUrl && /^https?:\/\//i.test(summary.albumUrl) ? summary.albumUrl : null;
+    const seedLineHtml = typeof summary.torrentUploadedBytes === "number" ? `\u{1F331} Seeded: <code>${summary.torrentUploadedBytes > 0 ? `${fmtSize2(summary.torrentUploadedBytes)} (${(summary.torrentRatio || 0).toFixed(2)}\xD7)` : "0 B"}</code>${summary.torrentRoute ? ` \xB7 ${escHtml2(summary.torrentRoute)}` : ""}` : "";
     const html = isOk ? [
       `\u2705 <b>Compressed:</b> ${escHtml2(summary.title)}`,
       `\u{1F4E6} <code>${fmtSize2(summary.inputBytes)} \u2192 ${fmtSize2(summary.outputBytes)}${pct}</code> \xB7 ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}`,
+      seedLineHtml,
       summary.albumName ? `\u{1F4C1} Album: <b>${escHtml2(summary.albumName)}</b>` : "",
       fileUrl ? `\u{1F517} ${escHtml2(fileUrl)}` : "",
       albumUrl && albumUrl !== fileUrl ? `\u{1F4C2} ${escHtml2(albumUrl)}` : ""
@@ -5334,6 +5338,7 @@ async function handleWebhook(ctx, path) {
     const jobCfg = safeJsonParse(jobRow?.config_json, {});
     const targetChatId = jobCfg.tgMeta?.chatId ? String(jobCfg.tgMeta.chatId).trim() : null;
     const settings = await getAppSettings(env);
+    const outInfoObj = d.output_info && typeof d.output_info === "object" ? d.output_info : null;
     ctx.waitUntil(
       (async () => {
         await sendCompletionNotifications(
@@ -5352,7 +5357,10 @@ async function handleWebhook(ctx, path) {
             durationWallSec: typeof d.gh_duration_sec === "number" ? d.gh_duration_sec : null,
             destination: (typeof d.destination === "string" ? d.destination : jobRow?.destination) || "bunkr",
             telegramDelivered: Boolean(d.telegram_delivered),
-            targetChatId
+            targetChatId,
+            torrentUploadedBytes: typeof outInfoObj?.torrentUploadedBytes === "number" ? outInfoObj.torrentUploadedBytes : null,
+            torrentRatio: typeof outInfoObj?.torrentRatio === "number" ? outInfoObj.torrentRatio : null,
+            torrentRoute: typeof outInfoObj?.torrentRoute === "string" ? outInfoObj.torrentRoute : null
           },
           { botToken: env.TG_BOT_TOKEN, chatId: env.TG_OWNER_ID }
         );

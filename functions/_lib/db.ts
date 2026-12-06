@@ -154,6 +154,9 @@ export async function sendCompletionNotifications(
     destination?: string | null;
     telegramDelivered?: boolean;
     targetChatId?: string | null;
+    torrentUploadedBytes?: number | null;
+    torrentRatio?: number | null;
+    torrentRoute?: string | null;
   },
   fallbackCreds?: { botToken?: string; chatId?: string },
 ): Promise<void> {
@@ -178,8 +181,12 @@ export async function sendCompletionNotifications(
     summary.inputBytes && summary.outputBytes && summary.inputBytes > 0
       ? ` (-${(((summary.inputBytes - summary.outputBytes) / summary.inputBytes) * 100).toFixed(1)}%)`
       : '';
+  const seedLineMd =
+    typeof summary.torrentUploadedBytes === 'number'
+      ? `\n🌱 Seeded: ${summary.torrentUploadedBytes > 0 ? `${fmtSize(summary.torrentUploadedBytes)} (${(summary.torrentRatio || 0).toFixed(2)}×)` : '0 B'}${summary.torrentRoute ? ` · ${summary.torrentRoute}` : ''}`
+      : '';
   const line = isOk
-    ? `✅ **Compressed:** ${summary.title}\n${fmtSize(summary.inputBytes)} → ${fmtSize(summary.outputBytes)}${pct} · ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}\n${summary.albumUrl || summary.firstUrl || ''}`
+    ? `✅ **Compressed:** ${summary.title}\n${fmtSize(summary.inputBytes)} → ${fmtSize(summary.outputBytes)}${pct} · ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}${seedLineMd}\n${summary.albumUrl || summary.firstUrl || ''}`
     : `❌ **Failed:** ${summary.title}\n${summary.error || 'Unknown error'}`;
 
   const tasks: Promise<unknown>[] = [];
@@ -200,10 +207,15 @@ export async function sendCompletionNotifications(
   if (botToken && chatId && !skipTg) {
     const fileUrl = summary.firstUrl && /^https?:\/\//i.test(summary.firstUrl) ? summary.firstUrl : null;
     const albumUrl = summary.albumUrl && /^https?:\/\//i.test(summary.albumUrl) ? summary.albumUrl : null;
+    const seedLineHtml =
+      typeof summary.torrentUploadedBytes === 'number'
+        ? `🌱 Seeded: <code>${summary.torrentUploadedBytes > 0 ? `${fmtSize(summary.torrentUploadedBytes)} (${(summary.torrentRatio || 0).toFixed(2)}×)` : '0 B'}</code>${summary.torrentRoute ? ` · ${escHtml(summary.torrentRoute)}` : ''}`
+        : '';
     const html = isOk
       ? [
           `✅ <b>Compressed:</b> ${escHtml(summary.title)}`,
           `📦 <code>${fmtSize(summary.inputBytes)} → ${fmtSize(summary.outputBytes)}${pct}</code> · ${summary.fileCount || 1} file(s)${fmtWall(summary.durationWallSec)}`,
+          seedLineHtml,
           summary.albumName ? `📁 Album: <b>${escHtml(summary.albumName)}</b>` : '',
           fileUrl ? `🔗 ${escHtml(fileUrl)}` : '',
           albumUrl && albumUrl !== fileUrl ? `📂 ${escHtml(albumUrl)}` : '',

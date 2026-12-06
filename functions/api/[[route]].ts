@@ -793,6 +793,8 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     const targetChatId = jobCfg.tgMeta?.chatId ? String(jobCfg.tgMeta.chatId).trim() : null;
     const settings = await getAppSettings(env);
 
+    const outInfoObj =
+      d.output_info && typeof d.output_info === 'object' ? (d.output_info as Record<string, unknown>) : null;
     ctx.waitUntil(
       (async () => {
         await sendCompletionNotifications(
@@ -812,6 +814,10 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
             destination: (typeof d.destination === 'string' ? d.destination : jobRow?.destination) || 'bunkr',
             telegramDelivered: Boolean(d.telegram_delivered),
             targetChatId,
+            torrentUploadedBytes:
+              typeof outInfoObj?.torrentUploadedBytes === 'number' ? outInfoObj.torrentUploadedBytes : null,
+            torrentRatio: typeof outInfoObj?.torrentRatio === 'number' ? outInfoObj.torrentRatio : null,
+            torrentRoute: typeof outInfoObj?.torrentRoute === 'string' ? outInfoObj.torrentRoute : null,
           },
           { botToken: env.TG_BOT_TOKEN, chatId: env.TG_OWNER_ID },
         );

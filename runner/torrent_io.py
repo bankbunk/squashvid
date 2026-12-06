@@ -25,6 +25,13 @@ VIDEO_EXTS = {
 }
 
 PUBLIC_TRACKERS = [
+    # HTTP/HTTPS trackers work seamlessly over both WireGuard netns AND TCP-only WARP-Proxy SOCKS5
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker.opentrackr.org:443/announce",
+    "http://open.acgnxtracker.com:80/announce",
+    # UDP trackers (active on Direct & WireGuard netns)
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
@@ -32,7 +39,6 @@ PUBLIC_TRACKERS = [
     "udp://tracker.openbittorrent.com:6969/announce",
     "udp://exodus.desync.com:6969/announce",
     "udp://tracker.tiny-vps.com:6969/announce",
-    "https://tracker.tamersunion.org:443/announce",
     "udp://tracker.dler.org:6969/announce",
     "udp://explodie.org:6969/announce",
 ]
@@ -341,6 +347,16 @@ class QBittorrentSession:
         self.torrent_hash: str | None = None
         self.proc: subprocess.Popen[Any] | None = None
         self._log_fh: Any = None
+        self.seeding_started_at: float | None = None
+        self._last_stats: dict[str, Any] = {
+            "uploadedBytes": 0,
+            "downloadedBytes": 0,
+            "ratio": 0.0,
+            "upspeed": 0.0,
+            "isPrivate": is_private,
+            "route": warp_tunnel.label if (warp_tunnel and getattr(warp_tunnel, "active", False)) else "Direct",
+            "seedingSec": 0,
+        }
         self._http = requests.Session()
         self._http.headers.update({"Origin": self.base_url, "Referer": f"{self.base_url}/"})
 
@@ -370,10 +386,25 @@ class QBittorrentSession:
             "Session\\Encryption=0",
             "Session\\MaxActiveDownloads=4",
             "Session\\MaxActiveTorrents=4",
+            "Session\\QueueingSystemEnabled=false",
+            "Session\\IgnoreSlowTorrentsForQueueing=true",
+            "Session\\GlobalDLSpeedLimit=0",
+            "Session\\GlobalUPSpeedLimit=0",
+            "Session\\MaxUploads=-1",
+            "Session\\MaxUploadsPerTorrent=-1",
             "Session\\MaxConnections=300",
             "Session\\MaxConnectionsPerTorrent=150",
             "Session\\MaxHalfOpenConnections=100",
             "Session\\ConnectionSpeed=60",
+            "Session\\AnnounceToAllTrackers=true",
+            "Session\\AnnounceToAllTiers=true",
+            "Session\\ReannounceWhenAddressChanged=true",
+            "Session\\SuggestMode=true",
+            "Session\\ChokingAlgorithm=1",
+            "Session\\SeedChokingAlgorithm=1",
+            "Session\\SendBufferWatermark=5242880",
+            "Session\\SendBufferLowWatermark=1048576",
+            "Session\\SendBufferWatermarkFactor=150",
             f"Session\\Port={peer_port}",
             "Session\\Preallocation=false",
             "Session\\ShareLimitAction=Stop",
@@ -504,29 +535,65 @@ class QBittorrentSession:
             except Exception:
                 pass
 
-    def close(self, delete_data: bool = False) -> None:
+    def reannounce(self) -> None:
+        if not self.torrent_hash or self.proc is None or self.proc.poll() is not None:
+            return
+        try:
+            self._http.post(
+                f"{self.base_url}/api/v2/torrents/reannounce",
+                data={"hashes": self.torrent_hash},
+                timeout=5.0,
+            )
+        except Exception:
+            pass
+
+    def get_stats(self) -> dict[str, Any]:
+        """Return live (or last cached) torrent upload/download/ratio/route stats."""
+        if self.seeding_started_at is not None:
+            self._last_stats["seedingSec"] = int(max(0.0, time.monotonic() - self.seeding_started_at))
+        if self.proc is not None and self.proc.poll() is None and self.torrent_hash:
+            try:
+                r = self._http.get(
+                    f"{self.base_url}/api/v2/torrents/info",
+                    params={"hashes": self.torrent_hash},
+                    timeout=4.0,
+                )
+                if r.status_code == 200 and r.json():
+                    t = r.json()[0]
+                    up_b = int(t.get("uploaded") or 0)
+                    dl_b = int(t.get("downloaded") or 0)
+                    ratio = float(t.get("ratio") or 0.0)
+                    if ratio <= 0.0 and dl_b > 0 and up_b > 0:
+                        ratio = up_b / dl_b
+                    self._last_stats.update({
+                        "uploadedBytes": up_b,
+                        "downloadedBytes": dl_b,
+                        "ratio": round(max(0.0, ratio), 3),
+                        "upspeed": float(t.get("upspeed") or 0.0),
+                        "isPrivate": self.is_private,
+                        "route": self.warp_tunnel.label if (self.warp_tunnel and self.warp_tunnel.active) else "Direct",
+                    })
+            except Exception:
+                pass
+        return dict(self._last_stats)
+
+    def close(self, delete_data: bool = False) -> dict[str, Any]:
         """Stop torrent cleanly (sends event=stopped to tracker!) and shut down qbittorrent-nox."""
+        final_stats = self.get_stats()
         if self.proc is not None and self.proc.poll() is None:
             if self.torrent_hash:
-                try:
-                    r = self._http.get(
-                        f"{self.base_url}/api/v2/torrents/info",
-                        params={"hashes": self.torrent_hash},
-                        timeout=5.0,
+                up_b = int(final_stats.get("uploadedBytes") or 0)
+                dl_b = int(final_stats.get("downloadedBytes") or 0)
+                ratio = float(final_stats.get("ratio") or 0.0)
+                seed_s = int(final_stats.get("seedingSec") or 0)
+                route = str(final_stats.get("route") or "Direct")
+                if dl_b > 0 or up_b > 0 or self.is_private:
+                    print(
+                        f"[torrent] session summary (private={self.is_private}, route={route}): "
+                        f"seeded {up_b / 1_048_576:.1f} MB / downloaded {dl_b / 1_048_576:.1f} MB "
+                        f"(ratio {max(0.0, ratio):.2f}, background_seed={seed_s}s)",
+                        flush=True,
                     )
-                    if r.status_code == 200 and r.json():
-                        t = r.json()[0]
-                        up_b = int(t.get("uploaded") or 0)
-                        dl_b = int(t.get("downloaded") or 0)
-                        ratio = float(t.get("ratio") or 0.0)
-                        if self.is_private and up_b > 0:
-                            print(
-                                f"[torrent] private tracker session summary: uploaded {up_b / 1_048_576:.1f} MB "
-                                f"(downloaded {dl_b / 1_048_576:.1f} MB, ratio {max(0.0, ratio):.2f})",
-                                flush=True,
-                            )
-                except Exception:
-                    pass
                 self._stop_or_pause(self.torrent_hash)
                 time.sleep(0.8)  # Allow clean event=stopped announce to reach tracker
                 try:
@@ -571,6 +638,7 @@ class QBittorrentSession:
                 pass
             self.warp_tunnel = None
         shutil.rmtree(self.profile_dir, ignore_errors=True)
+        return final_stats
 
 
 def _summarize_qbt_trackers(trackers: list[dict[str, Any]], known_secrets: list[str]) -> tuple[int, int, str | None, bool]:
@@ -609,6 +677,7 @@ def _download_via_qbittorrent(
     progress_cb: ProgressFn | None,
     keep_private_seeding: bool,
     warp_tunnel: Any = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> tuple[list[str], QBittorrentSession | None]:
     session = QBittorrentSession(
         work_dir=work_dir,
@@ -678,6 +747,8 @@ def _download_via_qbittorrent(
         last_progress_at = started_at
         last_bytes = -1
         first_fatal_tracker_err_at: float | None = None
+        reannounce_marks = [45.0, 120.0]
+        reannounce_idx = 0
         stall_limit_sec = 420.0
         tracker_err_limit_sec = 150.0
         wanted_1based = expand_index_set(selected_files) if needs_file_filter and selected_files else set()
@@ -748,6 +819,16 @@ def _download_via_qbittorrent(
                 last_bytes = dl_ever
                 last_progress_at = now
                 first_fatal_tracker_err_at = None
+
+            # Tracker-safe early reannounce on small/slow swarms (libtorrent enforces min_interval automatically)
+            elapsed = now - started_at
+            if (
+                reannounce_idx < len(reannounce_marks)
+                and elapsed >= reannounce_marks[reannounce_idx]
+            ):
+                reannounce_idx += 1
+                if applied_selection and state != "metaDL" and peers_conn <= 1 and rate_dl < 150_000 and max_seeds > peers_conn:
+                    session.reannounce()
 
             # Completion check!
             is_complete = (
@@ -823,7 +904,12 @@ def _download_via_qbittorrent(
         if not selected_paths:
             raise RuntimeError("Torrent finished but no selected files were found on disk.")
 
+        snap = session.get_stats()
+        if stats_out is not None:
+            stats_out.update(snap)
+
         if is_private and keep_private_seeding:
+            session.seeding_started_at = time.monotonic()
             keep_alive = True
             print(
                 "[torrent] private torrent downloaded — keeping qBittorrent seeding in background "
@@ -832,7 +918,9 @@ def _download_via_qbittorrent(
             )
             return selected_paths, session
 
-        session.close(delete_data=False)
+        final_s = session.close(delete_data=False)
+        if stats_out is not None:
+            stats_out.update(final_s)
         return selected_paths, None
     except Exception:
         session.close(delete_data=False)
@@ -850,6 +938,7 @@ def download_torrent_smart(
     progress_cb: ProgressFn | None = None,
     keep_private_seeding: bool = True,
     use_warp: bool = True,
+    stats_out: dict[str, Any] | None = None,
 ) -> tuple[list[str], Any]:
     """Download a .torrent file or magnet URI via qBittorrent-nox (libtorrent 2.0) with optional isolated WARP."""
     is_local_torrent = os.path.isfile(target)
@@ -890,6 +979,7 @@ def download_torrent_smart(
             progress_cb=progress_cb,
             keep_private_seeding=keep_private_seeding,
             warp_tunnel=warp_tunnel,
+            stats_out=stats_out,
         )
 
     files = _download_via_aria2_fallback(

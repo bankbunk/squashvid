@@ -292,10 +292,20 @@ class WarpTunnel:
             return False
 
     def _start_wireguard_netns(self) -> None:
-        if not _ensure_wireguard_tools():
-            raise RuntimeError("wireguard-tools unavailable")
         if not shutil.which("ip"):
             raise RuntimeError("iproute2 (`ip`) unavailable")
+
+        # Fast-fail BEFORE apt install if kernel lacks wireguard support
+        _run_cmd(["sudo", "-n", "modprobe", "wireguard"], timeout=8, check=False)
+        probe_if = f"wgp{random.randint(1000, 9999)}"
+        probe_res = _run_cmd(["sudo", "-n", "ip", "link", "add", probe_if, "type", "wireguard"], timeout=8, check=False)
+        if probe_res.returncode != 0:
+            err_msg = (probe_res.stderr or f"rc={probe_res.returncode}").strip()[:120]
+            raise RuntimeError(f"kernel wireguard unsupported ({err_msg})")
+        _run_cmd(["sudo", "-n", "ip", "link", "del", probe_if], timeout=6, check=False)
+
+        if not _ensure_wireguard_tools():
+            raise RuntimeError("wireguard-tools unavailable")
 
         creds = register_free_warp()
         suffix = str(random.randint(1000, 9999))
@@ -306,9 +316,6 @@ class WarpTunnel:
         self.veth_n = f"vsqn{suffix}"
         self.host_ip = f"10.200.{octet}.1"
         self.ns_ip = f"10.200.{octet}.2"
-
-        # Ensure kernel module is loaded
-        _run_cmd(["sudo", "-n", "modprobe", "wireguard"], timeout=10, check=False)
 
         # Configure namespace-local DNS (1.1.1.1 / 1.0.0.1) so ip netns exec bind-mounts /etc/resolv.conf
         ns_etc = f"/etc/netns/{self.ns_name}"
@@ -363,16 +370,16 @@ class WarpTunnel:
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "addr", "add", f"{self.ns_ip}/30", "dev", self.veth_n], timeout=10)
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "link", "set", self.veth_n, "up"], timeout=10)
 
-        # Verify real IPv4 connectivity through Cloudflare WARP inside the namespace
+        # Verify real IPv4 connectivity through Cloudflare WARP inside the namespace (fast 2x5s check)
         trace_ok = False
         last_trace_err = ""
-        for _ in range(3):
+        for _ in range(2):
             res = _run_cmd(
                 [
                     "sudo", "-n", "ip", "netns", "exec", self.ns_name,
-                    "curl", "-4", "-fsS", "--max-time", "8", "https://www.cloudflare.com/cdn-cgi/trace",
+                    "curl", "-4", "-fsS", "--max-time", "5", "https://www.cloudflare.com/cdn-cgi/trace",
                 ],
-                timeout=12,
+                timeout=8,
                 check=False,
             )
             if res.returncode == 0 and res.stdout:
@@ -385,7 +392,7 @@ class WarpTunnel:
                 last_trace_err = f"warp={kv.get('warp', 'off')}"
             else:
                 last_trace_err = (res.stderr or f"curl rc={res.returncode}").strip()[:140]
-            time.sleep(1.0)
+            time.sleep(0.8)
 
         if not trace_ok:
             raise RuntimeError(f"WARP WireGuard handshake/trace verification failed ({last_trace_err})")
