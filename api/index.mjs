@@ -287,14 +287,19 @@ async function bunkrListAlbums(env) {
     url: `${domain}/a/${a.identifier}`
   }));
 }
-async function bunkrCreateAlbum(env, name, description = "", isPublic = false) {
+async function bunkrCreateAlbum(env, name, description = "", publicListing = false) {
+  const cleanName = name.trim().slice(0, 120);
+  const cleanDesc = description.trim().slice(0, 300);
   const res = await fetch(`${BUNKR_API}/albums`, {
     method: "POST",
     headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
     body: JSON.stringify({
-      name: name.trim().slice(0, 120),
-      description: description.trim().slice(0, 300),
-      public: isPublic
+      name: cleanName,
+      description: cleanDesc,
+      // Bunkr API quirk: `download` controls "Enable Public Listing on bunkr-albums.io"
+      // and `public` controls "Enable public link" (/a/<identifier> accessibility).
+      download: Boolean(publicListing),
+      public: true
     })
   });
   if (!res.ok) throw new Error(`Create album failed (HTTP ${res.status})`);
@@ -302,15 +307,29 @@ async function bunkrCreateAlbum(env, name, description = "", isPublic = false) {
   if (!data.success || !data.id) {
     throw new Error(data.description || "Bunkr rejected album creation");
   }
+  await fetch(`${BUNKR_API}/albums/edit`, {
+    method: "POST",
+    headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      id: data.id,
+      name: cleanName,
+      description: cleanDesc,
+      download: Boolean(publicListing),
+      public: true,
+      requestLink: false
+    })
+  }).catch(() => {
+  });
   const albums = await bunkrListAlbums(env);
   const created = albums.find((a) => a.id === data.id);
   if (created) return created;
   return {
     id: data.id,
-    name: name.trim(),
+    name: cleanName,
     identifier: "",
-    public: isPublic,
-    description,
+    download: Boolean(publicListing),
+    public: true,
+    description: cleanDesc,
     uploads: 0,
     size: 0,
     url: "https://dash.bunkr.cr/dashboard"

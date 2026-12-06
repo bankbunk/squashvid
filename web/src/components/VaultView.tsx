@@ -129,8 +129,17 @@ export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
                     <span style={{ fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={a.name}>
                       {a.name}
                     </span>
-                    <span className={`badge ${a.public ? 'amber' : 'green'}`}>
-                      {a.public ? 'public' : 'private'}
+                    <span
+                      className={`badge ${a.public === false ? 'rose' : a.download ? 'amber' : 'green'}`}
+                      title={
+                        a.public === false
+                          ? 'Album link disabled on Bunkr'
+                          : a.download
+                            ? 'Publicly listed on bunkr-albums.io'
+                            : 'Unlisted — accessible via direct link, hidden from bunkr-albums.io'
+                      }
+                    >
+                      {a.public === false ? 'link off' : a.download ? 'listed' : 'unlisted'}
                     </span>
                   </div>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
@@ -333,7 +342,7 @@ export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
         </div>
         <label className="check-row">
           <input type="checkbox" checked={albumPublic} onChange={(e) => setAlbumPublic(e.target.checked)} />
-          <span>Make album public (anyone with Bunkr search can browse)</span>
+          <span>List publicly on bunkr-albums.io (leave off for unlisted accessible link)</span>
         </label>
       </Modal>
 

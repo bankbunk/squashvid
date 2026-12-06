@@ -1130,7 +1130,7 @@ export function JobsView({
                   checked={newAlbumPublic}
                   onChange={(e) => setNewAlbumPublic(e.target.checked)}
                 />
-                <span>Make new album public on Bunkr</span>
+                <span>List publicly on bunkr-albums.io (leave off for unlisted link)</span>
               </label>
             </div>
           ) : null}

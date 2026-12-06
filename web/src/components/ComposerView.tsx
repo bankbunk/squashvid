@@ -1676,13 +1676,17 @@ export function ComposerView({
                       value={state.newAlbumName}
                       onChange={(e) => onStateChange({ ...state, newAlbumName: e.target.value })}
                     />
-                    <label className="check-row" style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
+                    <label
+                      className="check-row"
+                      style={{ whiteSpace: 'nowrap', fontSize: 12 }}
+                      title="Enable Public Listing on bunkr-albums.io (leave off for an unlisted accessible link)"
+                    >
                       <input
                         type="checkbox"
                         checked={state.newAlbumPublic}
                         onChange={(e) => onStateChange({ ...state, newAlbumPublic: e.target.checked })}
                       />
-                      <span>Public</span>
+                      <span>List publicly</span>
                     </label>
                   </div>
                 ) : null}

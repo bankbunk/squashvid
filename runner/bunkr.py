@@ -206,10 +206,14 @@ class BunkrClient:
         description: str = "",
         public: bool = False,
     ) -> dict[str, Any]:
+        clean_name = name.strip()[:120] or "Compressed Videos"
+        clean_desc = description.strip()[:300]
+        # Bunkr API: `download` = Public Listing on bunkr-albums.io; `public` = Enable public link (/a/<id>)
         payload: dict[str, Any] = {
-            "name": name.strip()[:120] or "Compressed Videos",
-            "description": description.strip()[:300],
-            "public": bool(public),
+            "name": clean_name,
+            "description": clean_desc,
+            "download": bool(public),
+            "public": True,
         }
         resp = self.session.post(
             f"{BUNKR_API_BASE}/albums",
@@ -222,6 +226,23 @@ class BunkrClient:
         data = resp.json()
         if not data.get("success"):
             raise RuntimeError(data.get("description") or "Bunkr album creation rejected")
+        if data.get("id"):
+            try:
+                self.session.post(
+                    f"{BUNKR_API_BASE}/albums/edit",
+                    headers=self._auth_headers(),
+                    json={
+                        "id": data["id"],
+                        "name": clean_name,
+                        "description": clean_desc,
+                        "download": bool(public),
+                        "public": True,
+                        "requestLink": False,
+                    },
+                    timeout=25,
+                )
+            except Exception:
+                pass
         return data
 
     def upload_file(
