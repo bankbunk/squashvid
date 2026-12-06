@@ -325,6 +325,7 @@ class QBittorrentSession:
         is_private: bool = False,
         keep_seeding: bool = False,
         known_secrets: list[str] | None = None,
+        warp_tunnel: Any = None,
     ) -> None:
         self.work_dir = work_dir
         self.download_dir = os.path.abspath(download_dir)
@@ -332,10 +333,14 @@ class QBittorrentSession:
         self.is_private = is_private
         self.keep_seeding = keep_seeding
         self.known_secrets = list(known_secrets or [])
-        self.web_port = _find_free_port()
-        self.base_url = f"http://127.0.0.1:{self.web_port}"
+        self.warp_tunnel = warp_tunnel
+        self._owns_netns = bool(warp_tunnel and getattr(warp_tunnel, "mode", "direct") == "netns" and getattr(warp_tunnel, "ns_ip", None))
+        self.web_host = str(warp_tunnel.ns_ip) if self._owns_netns else "127.0.0.1"
+        self.web_port = random.randint(18000, 28000) if self._owns_netns else _find_free_port()
+        self.base_url = f"http://{self.web_host}:{self.web_port}"
         self.torrent_hash: str | None = None
         self.proc: subprocess.Popen[Any] | None = None
+        self._log_fh: Any = None
         self._http = requests.Session()
         self._http.headers.update({"Origin": self.base_url, "Referer": f"{self.base_url}/"})
 
@@ -348,12 +353,14 @@ class QBittorrentSession:
         pex_flag = "false" if self.is_private else "true"
         ratio_enabled = "false" if self.keep_seeding else "true"
         peer_port = random.randint(49152, 64999)
-        conf_text = "\n".join([
+        is_socks5 = bool(self.warp_tunnel and getattr(self.warp_tunnel, "mode", "direct") == "socks5")
+        bt_proto = "TCP" if is_socks5 else "Both"
+        conf_lines = [
             "[LegalNotice]",
             "Accepted=true",
             "",
             "[BitTorrent]",
-            "Session\\BTProtocol=Both",
+            f"Session\\BTProtocol={bt_proto}",
             "Session\\uTPMixedMode=0",
             f"Session\\DHTEnabled={dht_flag}",
             f"Session\\PeXEnabled={pex_flag}",
@@ -379,14 +386,17 @@ class QBittorrentSession:
             f"Connection\\PortRangeMin={peer_port}",
             "Connection\\UPnP=false",
             "General\\UseRandomPort=false",
-            "WebUI\\Address=127.0.0.1",
+            f"WebUI\\Address={self.web_host}",
             f"WebUI\\Port={self.web_port}",
             "WebUI\\LocalHostAuth=false",
+            "WebUI\\AuthSubnetWhitelistEnabled=true",
+            "WebUI\\AuthSubnetWhitelist=10.200.0.0/16",
             "WebUI\\CSRFProtection=false",
             "WebUI\\ClickjackingProtection=false",
             "WebUI\\HostHeaderValidation=false",
             "",
-        ])
+        ]
+        conf_text = "\n".join(conf_lines)
         for target_conf in (
             os.path.join(cfg_sub, "qBittorrent.conf"),
             os.path.join(self.profile_dir, "qBittorrent", "qBittorrent.conf"),
@@ -394,33 +404,87 @@ class QBittorrentSession:
             with open(target_conf, "w", encoding="utf-8") as fh:
                 fh.write(conf_text)
 
-        env = {**os.environ, "HOME": self.profile_dir, "XDG_CONFIG_HOME": self.profile_dir, "XDG_DATA_HOME": self.profile_dir}
-        cmd = [
+        env_overrides = {
+            "HOME": self.profile_dir,
+            "XDG_CONFIG_HOME": self.profile_dir,
+            "XDG_DATA_HOME": self.profile_dir,
+        }
+        env = {**os.environ, **env_overrides}
+        base_cmd = [
             "qbittorrent-nox",
             "--confirm-legal-notice",
             f"--profile={self.profile_dir}",
             f"--webui-port={self.web_port}",
         ]
+        cmd = self.warp_tunnel.wrap_command(base_cmd, env_overrides=env_overrides) if self._owns_netns else base_cmd
+        log_path = os.path.join(self.profile_dir, "qbt_stderr.log")
+        self._log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=self._log_fh,
             env=env,
         )
 
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"qbittorrent-nox exited unexpectedly (code {self.proc.returncode})")
+                err_tail = ""
+                try:
+                    self._log_fh.flush()
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as ef:
+                        err_tail = scrub_tracker_secrets(ef.read()[-240:].strip(), self.known_secrets)
+                except Exception:
+                    pass
+                extra = f": {err_tail}" if err_tail else ""
+                raise RuntimeError(f"qbittorrent-nox exited unexpectedly (code {self.proc.returncode}{extra})")
             try:
                 r = self._http.get(f"{self.base_url}/api/v2/app/version", timeout=3.0)
                 if r.status_code == 200 and r.text.strip():
-                    print(f"[torrent] started qBittorrent {r.text.strip()} (private={self.is_private})", flush=True)
+                    if is_socks5:
+                        self._configure_socks5_proxy()
+                    route_lbl = self.warp_tunnel.label if (self.warp_tunnel and self.warp_tunnel.active) else "Direct"
+                    print(
+                        f"[torrent] started qBittorrent {r.text.strip()} (private={self.is_private}, route={route_lbl})",
+                        flush=True,
+                    )
                     return
             except Exception:
                 pass
             time.sleep(0.3)
         raise RuntimeError("Timed out waiting for qbittorrent-nox WebUI API to start.")
+
+    def _configure_socks5_proxy(self) -> None:
+        """Apply local WARP SOCKS5 proxy strictly via qBittorrent WebUI API before adding any torrent."""
+        if not self.warp_tunnel or not self.warp_tunnel.proxy_host or not self.warp_tunnel.proxy_port:
+            return
+        use_str_type = True
+        try:
+            pr = self._http.get(f"{self.base_url}/api/v2/app/preferences", timeout=5.0)
+            if pr.status_code == 200:
+                cur_t = pr.json().get("proxy_type")
+                use_str_type = isinstance(cur_t, str)
+        except Exception:
+            pass
+        prefs = {
+            "proxy_type": "SOCKS5" if use_str_type else 2,
+            "proxy_ip": str(self.warp_tunnel.proxy_host),
+            "proxy_port": int(self.warp_tunnel.proxy_port),
+            "proxy_auth_enabled": False,
+            "proxy_bittorrent": True,
+            "proxy_peer_connections": True,
+            "proxy_hostname_lookup": True,
+            "proxy_misc": True,
+            "proxy_rss": True,
+            "bittorrent_protocol": 1,  # TCP-only for TCP-only warp-cli SOCKS5 proxy
+        }
+        r = self._http.post(
+            f"{self.base_url}/api/v2/app/setPreferences",
+            data={"json": json.dumps(prefs)},
+            timeout=5.0,
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"Failed to configure qBittorrent WARP SOCKS5 proxy (HTTP {r.status_code})")
 
     def _stop_or_pause(self, hashes: str) -> None:
         for ep in ("stop", "pause"):
@@ -478,16 +542,34 @@ class QBittorrentSession:
                 self.proc.wait(timeout=6)
             except Exception:
                 try:
-                    self.proc.terminate()
+                    if self._owns_netns:
+                        subprocess.run(["sudo", "-n", "kill", "-TERM", str(self.proc.pid)], check=False, timeout=4)
+                    else:
+                        self.proc.terminate()
                     self.proc.wait(timeout=4)
                 except Exception:
                     try:
-                        self.proc.kill()
+                        if self._owns_netns:
+                            subprocess.run(["sudo", "-n", "kill", "-KILL", str(self.proc.pid)], check=False, timeout=4)
+                        else:
+                            self.proc.kill()
                         self.proc.wait(timeout=3)
                     except Exception:
                         pass
         self.proc = None
         self.torrent_hash = None
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+        if self.warp_tunnel is not None:
+            try:
+                self.warp_tunnel.close()
+            except Exception:
+                pass
+            self.warp_tunnel = None
         shutil.rmtree(self.profile_dir, ignore_errors=True)
 
 
@@ -526,6 +608,7 @@ def _download_via_qbittorrent(
     selected_files: str | None,
     progress_cb: ProgressFn | None,
     keep_private_seeding: bool,
+    warp_tunnel: Any = None,
 ) -> tuple[list[str], QBittorrentSession | None]:
     session = QBittorrentSession(
         work_dir=work_dir,
@@ -533,7 +616,9 @@ def _download_via_qbittorrent(
         is_private=is_private,
         keep_seeding=(is_private and keep_private_seeding),
         known_secrets=known_secrets,
+        warp_tunnel=warp_tunnel,
     )
+    route_suffix = f" · {warp_tunnel.label}" if (warp_tunnel and warp_tunnel.active) else ""
     keep_alive = False
     try:
         session.start()
@@ -678,7 +763,7 @@ def _download_via_qbittorrent(
 
             if progress_cb:
                 if state == "metaDL":
-                    progress_cb(0.0, f"{peers_conn} peers", None, f"Fetching magnet metadata ({peers_conn} peers)...")
+                    progress_cb(0.0, f"{peers_conn} peers{route_suffix}", None, f"Fetching magnet metadata ({peers_conn} peers)...")
                 elif state in ("checkingDL", "checkingUP", "checkingResumeData"):
                     progress_cb(pct, None, None, f"Verifying torrent files ({pct:.0f}%)")
                 elif rate_dl <= 0:
@@ -686,15 +771,15 @@ def _download_via_qbittorrent(
                     if tracker_err and (now - started_at) > 15:
                         lbl = f"Waiting for tracker ({tracker_err[:60]})"
                     else:
-                        lbl = f"Connecting to peers ({peers_conn} peers · {seed_txt})"
-                    progress_cb(pct, f"0 B/s · {peers_conn} peers", None, lbl)
+                        lbl = f"Connecting to peers ({peers_conn} peers · {seed_txt}{route_suffix})"
+                    progress_cb(pct, f"0 B/s · {peers_conn} peers{route_suffix}", None, lbl)
                 else:
                     peer_info = f"{seeds_conn}/{peers_conn} peers"
                     if max_seeds >= 0:
                         peer_info += f" · {max_seeds} seeds"
                     if is_private and rate_up >= 50_000:
                         peer_info += f" · ↑{_fmt_speed(rate_up)}"
-                    progress_cb(pct, f"{_fmt_speed(rate_dl)} · {peer_info}", eta, f"Downloading ({pct:.0f}%)")
+                    progress_cb(pct, f"{_fmt_speed(rate_dl)} · {peer_info}{route_suffix}", eta, f"Downloading ({pct:.0f}%)")
 
             if tracker_err and not tracker_ok and dl_ever == 0 and peers_conn == 0:
                 if first_fatal_tracker_err_at is None:
@@ -709,7 +794,7 @@ def _download_via_qbittorrent(
                 detail = f"Tracker: {tracker_err}" if tracker_err else (
                     f"tracker reported {max_seeds} seeds, {max_leech} leechers" if max_seeds >= 0 else "no seeders reachable"
                 )
-                raise RuntimeError(f"Torrent stalled at {pct:.1f}% for 7m ({detail}).")
+                raise RuntimeError(f"Torrent stalled at {pct:.1f}% for 7m ({detail}{route_suffix}).")
 
             time.sleep(2.0)
 
@@ -764,8 +849,9 @@ def download_torrent_smart(
     selected_files: str | None = None,
     progress_cb: ProgressFn | None = None,
     keep_private_seeding: bool = True,
+    use_warp: bool = True,
 ) -> tuple[list[str], Any]:
-    """Download a .torrent file or magnet URI via qBittorrent-nox (libtorrent 2.0) with hardened aria2 fallback."""
+    """Download a .torrent file or magnet URI via qBittorrent-nox (libtorrent 2.0) with optional isolated WARP."""
     is_local_torrent = os.path.isfile(target)
     meta: dict[str, Any] | None = None
     known_secrets: list[str] = []
@@ -777,11 +863,22 @@ def download_torrent_smart(
         known_secrets = extract_and_mask_torrent_secrets(meta)
         print(
             f"[torrent] parsed .torrent: files={len(meta['files'])} total={meta['total_size_bytes'] / 1_048_576:.1f} MB "
-            f"private={is_private} v2_only={meta.get('is_v2_only', False)} trackers={len(meta['trackers'])}",
+            f"private={is_private} v2_only={meta.get('is_v2_only', False)} trackers={len(meta['trackers'])} warp={use_warp}",
             flush=True,
         )
 
     if _ensure_qbittorrent_nox():
+        warp_tunnel = None
+        if use_warp:
+            from warp_net import WarpTunnel
+
+            if progress_cb:
+                progress_cb(0.0, None, None, "Connecting Cloudflare WARP tunnel...")
+            tunnel = WarpTunnel()
+            if tunnel.start():
+                warp_tunnel = tunnel
+            else:
+                tunnel.close()
         return _download_via_qbittorrent(
             target=target,
             out_dir=out_dir,
@@ -792,6 +889,7 @@ def download_torrent_smart(
             selected_files=selected_files,
             progress_cb=progress_cb,
             keep_private_seeding=keep_private_seeding,
+            warp_tunnel=warp_tunnel,
         )
 
     files = _download_via_aria2_fallback(
@@ -806,11 +904,31 @@ def download_torrent_smart(
     return files, None
 
 
-def resolve_magnet_via_transmission(magnet_uri: str, out_dir: str, timeout_sec: int = 180) -> dict[str, Any] | None:
-    """Resolve a magnet URI's file list cleanly via qbittorrent-nox (supports uTP + DHT + PEX + BT v2)."""
+def resolve_magnet_via_transmission(
+    magnet_uri: str,
+    out_dir: str,
+    timeout_sec: int = 180,
+    use_warp: bool = True,
+) -> dict[str, Any] | None:
+    """Resolve a magnet URI's file list cleanly via qbittorrent-nox (supports uTP + DHT + PEX + BT v2 + WARP)."""
     if not _ensure_qbittorrent_nox():
         return None
-    session = QBittorrentSession(work_dir=out_dir, download_dir=out_dir, is_private=False, keep_seeding=False)
+    warp_tunnel = None
+    if use_warp:
+        from warp_net import WarpTunnel
+
+        tunnel = WarpTunnel()
+        if tunnel.start():
+            warp_tunnel = tunnel
+        else:
+            tunnel.close()
+    session = QBittorrentSession(
+        work_dir=out_dir,
+        download_dir=out_dir,
+        is_private=False,
+        keep_seeding=False,
+        warp_tunnel=warp_tunnel,
+    )
     try:
         session.start()
         r = session._http.post(

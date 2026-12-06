@@ -50,6 +50,7 @@ export const BASE_ENCODER_CONFIG: EncoderConfig = {
   referer: '',
   userAgent: '',
   sourceOverride: 'auto',
+  torrentWarp: true,
   delivery: 'bunkr',
 };
 

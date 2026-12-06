@@ -642,7 +642,7 @@ def _run_ytdlp(
     return files
 
 
-def resolve_torrent_metadata(url: str, out_dir: str, timeout_sec: int = 180) -> str:
+def resolve_torrent_metadata(url: str, out_dir: str, timeout_sec: int = 180, use_warp: bool = True) -> str:
     """Resolve a magnet URI or HTTP .torrent URL into a local .torrent file path."""
     os.makedirs(out_dir, exist_ok=True)
     low = url.strip().lower()
@@ -651,7 +651,7 @@ def resolve_torrent_metadata(url: str, out_dir: str, timeout_sec: int = 180) -> 
     if low.startswith("magnet:"):
         from torrent_io import resolve_magnet_via_transmission
 
-        tx_res = resolve_magnet_via_transmission(url, out_dir, timeout_sec=timeout_sec)
+        tx_res = resolve_magnet_via_transmission(url, out_dir, timeout_sec=timeout_sec, use_warp=use_warp)
         if tx_res and tx_res.get("torrent_b64"):
             dest = os.path.join(out_dir, "magnet_resolved.torrent")
             with open(dest, "wb") as fh:
@@ -855,6 +855,7 @@ def download_source(
         target = cached_torrent_path if (cached_torrent_path and os.path.isfile(cached_torrent_path)) else url
         if target.strip().lower().startswith("torrent://"):
             raise RuntimeError("Cached .torrent file was not found; please re-upload the .torrent file.")
+        use_warp = bool(config.get("torrentWarp", True)) if isinstance(config, dict) else True
         downloaded, seed_sess = download_torrent_smart(
             target=target,
             out_dir=raw_dir,
@@ -862,6 +863,7 @@ def download_source(
             selected_files=selected_files,
             progress_cb=progress_cb,
             keep_private_seeding=True,
+            use_warp=use_warp,
         )
         if seed_sess is not None and runtime_ctx is not None:
             runtime_ctx["torrent_seeding_session"] = seed_sess
@@ -1019,14 +1021,15 @@ def inspect_source(
     os.makedirs(meta_dir, exist_ok=True)
 
     if stype in ("magnet", "torrent"):
+        use_warp = bool(cfg.get("torrentWarp", True))
         if url.strip().lower().startswith("magnet:"):
             from torrent_io import resolve_magnet_via_transmission
 
-            tx_res = resolve_magnet_via_transmission(url, meta_dir, timeout_sec=180)
+            tx_res = resolve_magnet_via_transmission(url, meta_dir, timeout_sec=180, use_warp=use_warp)
             if tx_res and tx_res.get("files"):
                 return tx_res
 
-        tpath = resolve_torrent_metadata(url, meta_dir, timeout_sec=180)
+        tpath = resolve_torrent_metadata(url, meta_dir, timeout_sec=180, use_warp=use_warp)
         from torrent_io import extract_and_mask_torrent_secrets, parse_torrent_file
 
         meta = parse_torrent_file(tpath)

@@ -233,7 +233,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 if url.strip().lower().startswith("torrent://"):
                     raise RuntimeError("Cached .torrent file was not found in database; please re-upload the .torrent file.")
                 client.progress("preflight", "Resolving torrent metadata...", 7.0, force=True)
-                cached_torrent_path = resolve_torrent_metadata(url, meta_dir, timeout_sec=180)
+                cached_torrent_path = resolve_torrent_metadata(
+                    url, meta_dir, timeout_sec=180, use_warp=bool(config.get("torrentWarp", True))
+                )
             if cached_torrent_path and os.path.isfile(cached_torrent_path):
                 try:
                     t_meta = parse_torrent_file(cached_torrent_path)

@@ -400,6 +400,7 @@ var BASE_ENCODER_CONFIG = {
   referer: "",
   userAgent: "",
   sourceOverride: "auto",
+  torrentWarp: true,
   delivery: "bunkr"
 };
 var BUILTIN_PRESETS = [

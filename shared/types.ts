@@ -150,6 +150,7 @@ export interface EncoderConfig {
   referer: string;
   userAgent: string;
   sourceOverride: SourceType;
+  torrentWarp?: boolean; // Route BitTorrent/magnet traffic through isolated Free Cloudflare WARP inside runner
   delivery?: DeliveryMode;
   tgMeta?: TelegramSourceMeta;
 }

@@ -946,6 +946,18 @@ export function EncoderTabs({
                   <span className="check-sub">Downloads every video in a playlist link</span>
                 </span>
               </label>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  {...({ switch: '' } as Record<string, string>)}
+                  checked={config.torrentWarp !== false}
+                  onChange={(e) => onChange({ torrentWarp: e.target.checked })}
+                />
+                <span>
+                  Cloudflare WARP tunnel (Torrents / Magnets)
+                  <span className="check-sub">Isolated Free WARP WireGuard (TCP+UDP) inside runner</span>
+                </span>
+              </label>
             </div>
 
             <div className="divider" />

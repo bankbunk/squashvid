@@ -23,6 +23,7 @@ import {
   X,
   RotateCcw,
   Send,
+  Shield,
 } from 'lucide-react';
 import {
   BUILTIN_PRESETS,
@@ -299,6 +300,7 @@ export function ComposerView({
         neverInflate: state.config.neverInflate,
         autoFitTimeout: state.config.autoFitTimeout,
         overLimitPolicy: state.config.overLimitPolicy,
+        torrentWarp: state.config.torrentWarp,
       },
     });
   }
@@ -777,6 +779,13 @@ export function ComposerView({
   const estBytes = estimateOutputSizeBytes(state.config, knownDur);
   const estMins = estimateEncodeMinutes(state.config, knownDur, runnerCores);
   const fitsBunkr = estBytes <= 1_950_000_000;
+  const hasTorrentSource =
+    localTorrents.length > 0 ||
+    state.config.sourceOverride === 'torrent' ||
+    state.config.sourceOverride === 'magnet' ||
+    parsedUrls.some((u) => /^magnet:/i.test(u) || /\.torrent(\?|$)/i.test(u)) ||
+    preflights.some((p) => p.sourceType === 'torrent' || p.sourceType === 'magnet');
+  const torrentWarpOn = state.config.torrentWarp !== false;
 
   return (
     <div className="stack-lg">
@@ -1486,6 +1495,47 @@ export function ComposerView({
               </div>
             );
           })}
+
+          {/* Contextual Cloudflare WARP toggle — shown only for torrent / magnet sources */}
+          {hasTorrentSource ? (
+            <div className={`warp-bar ${torrentWarpOn ? 'is-on' : ''}`}>
+              <label htmlFor="torrent-warp-switch" className="warp-bar-label">
+                <div className="row" style={{ gap: 9, minWidth: 0, flex: 1 }}>
+                  <Shield
+                    size={15}
+                    style={{ color: torrentWarpOn ? 'var(--accent-bright)' : 'var(--text-3)', flexShrink: 0 }}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div className="row-wrap" style={{ gap: 6 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-1)' }}>
+                        Cloudflare WARP Tunnel
+                      </span>
+                      <span className={`badge ${torrentWarpOn ? 'green' : ''}`}>
+                        {torrentWarpOn ? 'WARP ON' : 'Direct Azure'}
+                      </span>
+                    </div>
+                    <span className="check-sub">
+                      {torrentWarpOn
+                        ? 'Routes torrent traffic via isolated Free WARP (TCP+UDP) inside the runner — never touches your VPS'
+                        : 'Direct GitHub Actions Azure network (best for fast public swarms without datacenter IP blocks)'}
+                    </span>
+                  </div>
+                </div>
+                <input
+                  id="torrent-warp-switch"
+                  type="checkbox"
+                  {...({ switch: '' } as Record<string, string>)}
+                  checked={torrentWarpOn}
+                  onChange={(e) =>
+                    onStateChange({
+                      ...state,
+                      config: { ...state.config, torrentWarp: e.target.checked },
+                    })
+                  }
+                />
+              </label>
+            </div>
+          ) : null}
         </div>
       </section>
 

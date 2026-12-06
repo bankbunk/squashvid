@@ -546,6 +546,9 @@ export function JobsView({
                         <span className="badge">cancelled</span>
                       )}
                       <span className="badge">{sourceLabel(job.source_type)}</span>
+                      {(job.source_type === 'torrent' || job.source_type === 'magnet') && job.config?.torrentWarp !== false ? (
+                        <span className="badge cyan" title="Torrent routed via isolated Cloudflare WARP inside runner">WARP</span>
+                      ) : null}
                       <span className="badge">{job.preset_name}</span>
                       {job.runner_cores ? <span className="badge">{job.runner_cores}c</span> : null}
                       {job.disk_cleaned ? (
