@@ -40,6 +40,8 @@ export interface TorrentFileBrowserProps {
   onNoCompressChange?: (v: boolean) => void;
   bundleNonVideo?: boolean;
   onBundleNonVideoChange?: (v: boolean) => void;
+  packZip?: boolean;
+  onPackZipChange?: (v: boolean) => void;
   packMode?: TorrentPackMode;
   onPackModeChange?: (m: TorrentPackMode) => void;
 }
@@ -99,6 +101,8 @@ export function TorrentFileBrowser({
   onNoCompressChange,
   bundleNonVideo = false,
   onBundleNonVideoChange,
+  packZip = false,
+  onPackZipChange,
   packMode = 'balanced',
   onPackModeChange,
 }: TorrentFileBrowserProps) {
@@ -511,7 +515,36 @@ export function TorrentFileBrowser({
             ) : null}
           </div>
 
-          {counts.selNonVideo > 0 ? (
+          {noCompress && selectedIds.size > 1 && onPackZipChange ? (
+            <div className="torrent-opt-grp">
+              <span className="torrent-opt-lbl">
+                <Archive size={10} style={{ verticalAlign: -1, marginRight: 3 }} />
+                Output
+              </span>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`seg-btn accent ${!packZip ? 'active' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => onPackZipChange(false)}
+                  title="Upload each selected file individually (duplicate folder basenames are auto-prefixed)"
+                >
+                  Loose Files
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn accent ${packZip ? 'active' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => onPackZipChange(true)}
+                  title="Pack all selected files preserving exact folder structure (ideal for DVD VIDEO_TS / Blu-ray / multi-disc packs) into stored split .zip parts"
+                >
+                  Split .zip
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {counts.selNonVideo > 0 && !(noCompress && packZip) ? (
             <div className="torrent-opt-grp">
               <span className="torrent-opt-lbl">
                 <Archive size={10} style={{ verticalAlign: -1, marginRight: 3 }} />

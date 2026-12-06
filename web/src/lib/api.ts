@@ -212,6 +212,7 @@ export const api = {
       torrentSelectedNames?: string[];
       torrentNoCompress?: boolean;
       torrentBundleNonVideo?: boolean;
+      torrentPackZip?: boolean;
     }>;
     presetId: string;
     presetName: string;

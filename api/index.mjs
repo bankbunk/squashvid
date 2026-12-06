@@ -5489,7 +5489,9 @@ async function handleWebhook(ctx, path) {
           ts
         )
       );
-      await env.DB.batch(stmts);
+      for (let i = 0; i < stmts.length; i += 30) {
+        await env.DB.batch(stmts.slice(i, i + 30));
+      }
     }
     await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
     const jobRow = await env.DB.prepare("SELECT title, album_name, album_url, gh_run_id, destination, config_json FROM jobs WHERE id = ?").bind(jobId).first();
@@ -6377,7 +6379,8 @@ var onRequest = async (ctx) => {
           ...cleanInfoHash ? { torrentInfoHash: cleanInfoHash } : {},
           ...cleanSelNames?.length ? { torrentSelectedNames: cleanSelNames } : {},
           ...typeof item.torrentNoCompress === "boolean" ? { torrentNoCompress: item.torrentNoCompress } : {},
-          ...typeof item.torrentBundleNonVideo === "boolean" ? { torrentBundleNonVideo: item.torrentBundleNonVideo } : {}
+          ...typeof item.torrentBundleNonVideo === "boolean" ? { torrentBundleNonVideo: item.torrentBundleNonVideo } : {},
+          ...typeof item.torrentPackZip === "boolean" ? { torrentPackZip: item.torrentPackZip } : {}
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId("j");

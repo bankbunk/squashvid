@@ -99,6 +99,8 @@ class BunkrClient:
         self.max_size_bytes = BUNKR_SAFE_MAX_BYTES
         self.max_chunk_bytes = 90_000_000
         self.default_chunk_bytes = 25_000_000
+        self._cached_node_url: str | None = None
+        self._cached_node_at: float = 0.0
 
     def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         h = {"token": self.token}
@@ -143,8 +145,17 @@ class BunkrClient:
         self,
         exclude: set[str] | None = None,
         verify_health: bool = True,
+        use_cache: bool = False,
     ) -> str:
         """Fetch an active, healthy storage node upload endpoint (skipping dead/excluded nodes)."""
+        if (
+            use_cache
+            and not exclude
+            and self._cached_node_url
+            and (time.monotonic() - self._cached_node_at) < 300.0
+        ):
+            return self._cached_node_url
+
         last_err = ""
         fallback_url: str | None = None
         for attempt in range(1, 13):
@@ -174,6 +185,8 @@ class BunkrClient:
                                 last_err = f"{_node_host(url)}: {reason}"
                                 time.sleep(0.3)
                                 continue
+                        self._cached_node_url = url
+                        self._cached_node_at = time.monotonic()
                         return url
                     last_err = f"Unexpected /api/node body: {data}"
                 else:
@@ -182,6 +195,8 @@ class BunkrClient:
                 last_err = str(exc)
             time.sleep(min(8, 2 * attempt))
         if fallback_url:
+            self._cached_node_url = fallback_url
+            self._cached_node_at = time.monotonic()
             return fallback_url
         raise RuntimeError(f"Failed to acquire Bunkr upload node: {last_err}")
 
@@ -233,7 +248,7 @@ class BunkrClient:
         album_str = str(album_id).strip() if album_id not in (None, "", "0") else ""
 
         bad_nodes: set[str] = set()
-        upload_url = self.get_upload_node(exclude=bad_nodes, verify_health=True)
+        upload_url = self.get_upload_node(exclude=bad_nodes, verify_health=True, use_cache=True)
         print(
             f"[bunkr] uploading {file_size / 1_000_000:.1f} MB via {_node_host(upload_url)} "
             f"(chunk={chunk_bytes // 1_000_000} MB, mode={'single' if file_size <= chunk_bytes else 'chunked'})",
@@ -253,6 +268,8 @@ class BunkrClient:
 
     def _next_node(self, prev_url: str, bad_nodes: set[str], round_idx: int) -> tuple[str, bool]:
         """Mark prev_url unhealthy and select another node. Returns (url, pool_was_reset)."""
+        self._cached_node_url = None
+        self._cached_node_at = 0.0
         bad_nodes.add(prev_url)
         candidate = self.get_upload_node(exclude=bad_nodes, verify_health=True)
         if candidate not in bad_nodes:

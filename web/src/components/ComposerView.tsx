@@ -64,6 +64,8 @@ interface LocalTorrentEntry {
   selectedIds: Set<string>;
   noCompress: boolean;
   bundleNonVideo: boolean;
+  packZip: boolean;
+  packZipManual?: boolean;
   packMode: TorrentPackMode;
   packModeManual?: boolean;
 }
@@ -71,8 +73,14 @@ interface LocalTorrentEntry {
 interface UrlTorrentOpts {
   noCompress: boolean;
   bundleNonVideo: boolean;
+  packZip: boolean;
+  packZipManual?: boolean;
   packMode: TorrentPackMode;
   packModeManual?: boolean;
+}
+
+function isDiscFolderTorrent(files: InspectedFileItem[]): boolean {
+  return files.some((f) => /(?:^|\/)(?:VIDEO_TS|BDMV)(?:\/|$)/i.test(f.path || f.relPath || ''));
 }
 
 interface ComposerViewProps {
@@ -294,6 +302,8 @@ export function ComposerView({
                 [url]: {
                   noCompress: cur?.noCompress ?? false,
                   bundleNonVideo: cur?.bundleNonVideo ?? false,
+                  packZip: cur?.packZip ?? isDiscFolderTorrent(next.files),
+                  packZipManual: cur?.packZipManual,
                   packMode: nextPack,
                 },
               };
@@ -412,6 +422,7 @@ export function ComposerView({
             selectedIds: initialSel,
             noCompress: false,
             bundleNonVideo: false,
+            packZip: isDiscFolderTorrent(insp.files),
             packMode: defaultPack,
           },
         ]);
@@ -505,13 +516,13 @@ export function ComposerView({
   }
 
   function getUrlTorrentOpts(url: string): UrlTorrentOpts {
-    return urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packMode: 'balanced' };
+    return urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: 'balanced' };
   }
 
   function updateUrlTorrentOpts(url: string, patch: Partial<UrlTorrentOpts>) {
     setUrlTorrentOpts((prev) => ({
       ...prev,
-      [url]: { ...(prev[url] || { noCompress: false, bundleNonVideo: false, packMode: 'balanced' }), ...patch },
+      [url]: { ...(prev[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: 'balanced' }), ...patch },
     }));
   }
 
@@ -573,6 +584,7 @@ export function ComposerView({
       torrentSelectedNames?: string[];
       torrentNoCompress?: boolean;
       torrentBundleNonVideo?: boolean;
+      torrentPackZip?: boolean;
     }> = [];
 
     const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
@@ -582,7 +594,7 @@ export function ComposerView({
       const rem = remoteInspections[url];
       const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
       const isTorUrl = baseType === 'torrent' || baseType === 'magnet';
-      const uOpts = urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packMode: 'balanced' as TorrentPackMode };
+      const uOpts = urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: 'balanced' as TorrentPackMode };
       if (pf?.status === 'error' && !overrideErrors[url]) {
         const files = rem?.files || pf.files;
         const sel = selectedByUrl[url];
@@ -617,6 +629,7 @@ export function ComposerView({
                 torrentSelectedNames: selNames,
                 torrentNoCompress: uOpts.noCompress,
                 torrentBundleNonVideo: uOpts.bundleNonVideo,
+                torrentPackZip: uOpts.noCompress && uOpts.packZip,
               }
             : {};
           if (grp.files.length === 1) {
@@ -696,6 +709,7 @@ export function ComposerView({
           torrentSelectedNames: selNames,
           torrentNoCompress: lt.noCompress,
           torrentBundleNonVideo: lt.bundleNonVideo,
+          torrentPackZip: lt.noCompress && lt.packZip,
         };
         if (grp.files.length === 1) {
           const f = grp.files[0];
@@ -1273,6 +1287,7 @@ export function ComposerView({
                           onNoCompressChange={(v) =>
                             updateUrlTorrentOpts(pf.normalizedUrl, {
                               noCompress: v,
+                              ...(v && !uo.packZipManual && isDiscFolderTorrent(pickerFiles) ? { packZip: true } : {}),
                               ...(!uo.packModeManual || (v && uo.packMode === 'parallel')
                                 ? {
                                     packMode: chooseDefaultTorrentPackMode(pickerFiles, selSet || new Set(), {
@@ -1285,6 +1300,8 @@ export function ComposerView({
                           }
                           bundleNonVideo={uo.bundleNonVideo}
                           onBundleNonVideoChange={(v) => updateUrlTorrentOpts(pf.normalizedUrl, { bundleNonVideo: v })}
+                          packZip={uo.packZip}
+                          onPackZipChange={(v) => updateUrlTorrentOpts(pf.normalizedUrl, { packZip: v, packZipManual: true })}
                           packMode={uo.packMode}
                           onPackModeChange={(m) => updateUrlTorrentOpts(pf.normalizedUrl, { packMode: m, packModeManual: true })}
                         />
@@ -1371,6 +1388,7 @@ export function ComposerView({
                   onNoCompressChange={(v) =>
                     updateLocalTorrent(lt.id, {
                       noCompress: v,
+                      ...(v && !lt.packZipManual && isDiscFolderTorrent(lt.files) ? { packZip: true } : {}),
                       ...(!lt.packModeManual || (v && lt.packMode === 'parallel')
                         ? {
                             packMode: chooseDefaultTorrentPackMode(lt.files, lt.selectedIds, {
@@ -1383,6 +1401,8 @@ export function ComposerView({
                   }
                   bundleNonVideo={lt.bundleNonVideo}
                   onBundleNonVideoChange={(v) => updateLocalTorrent(lt.id, { bundleNonVideo: v })}
+                  packZip={lt.packZip}
+                  onPackZipChange={(v) => updateLocalTorrent(lt.id, { packZip: v, packZipManual: true })}
                   packMode={lt.packMode}
                   onPackModeChange={(m) => updateLocalTorrent(lt.id, { packMode: m, packModeManual: true })}
                 />

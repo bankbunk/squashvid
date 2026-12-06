@@ -1032,26 +1032,43 @@ def _download_via_qbittorrent(
 def plan_torrent_waves(
     meta_files: list[dict[str, Any]],
     selected_files: str | None = None,
+    no_compress: bool = False,
+    pack_all_zip: bool = False,
     small_threshold_bytes: int = 200_000_000,
-    small_wave_max_bytes: int = 2_000_000_000,
-    small_wave_max_files: int = 80,
+    small_wave_max_bytes: int = 3_000_000_000,
+    small_wave_max_files: int = 120,
 ) -> list[dict[str, Any]]:
-    """Partition selected torrent files into storage-safe sequential waves for 1 Streaming Runner.
+    """Partition selected torrent files into storage-safe waves without unnecessary stop-and-go.
 
-    - Small files (<200 MB, e.g. screenshots/subtitles/docs) are grouped into compact wave(s).
-    - Large files (>=200 MB, e.g. 5-10 GB TV episodes or movies) get 1 file per wave so peak SSD
-      usage stays bounded by a single file + its encode/split output at a time.
+    - If the entire selection comfortably fits on the runner SSD in one pass
+      (<= 18 GB Direct Leech, <= 12 GB Compress, or <= 22 GB when packing all files as one .zip),
+      returns 1 single wave so qBittorrent keeps warm peers at full speed with zero restarts.
+    - Only when total size exceeds single-pass SSD comfort does it split into bounded waves
+      (~10 GB Direct Leech / ~8 GB Compress per wave, or 1 file per wave for single files >= target).
     """
     wanted = expand_index_set(selected_files) if (selected_files and selected_files != "all") else None
     chosen = [f for f in meta_files if wanted is None or int(f["id"]) in wanted]
     if not chosen:
         return []
 
+    total_chosen_bytes = sum(int(f.get("sizeBytes") or 0) for f in chosen)
+    single_pass_limit = (
+        22 * 1024 ** 3
+        if pack_all_zip
+        else (18 * 1024 ** 3 if no_compress else 12 * 1024 ** 3)
+    )
+    if len(chosen) == 1 or total_chosen_bytes <= single_pass_limit:
+        return [{
+            "ids": {int(x["id"]) for x in chosen},
+            "files": chosen,
+            "bytes": total_chosen_bytes,
+        }]
+
     small = [f for f in chosen if int(f.get("sizeBytes") or 0) < small_threshold_bytes]
     big = [f for f in chosen if int(f.get("sizeBytes") or 0) >= small_threshold_bytes]
 
     waves: list[dict[str, Any]] = []
-    # Small files first so quick galleries/extras finish & upload in seconds
+    # Small files first so quick galleries/extras finish & upload quickly
     if small:
         cur: list[dict[str, Any]] = []
         cur_bytes = 0
@@ -1074,12 +1091,30 @@ def plan_torrent_waves(
                 "bytes": cur_bytes,
             })
 
-    for bf in big:
-        waves.append({
-            "ids": {int(bf["id"])},
-            "files": [bf],
-            "bytes": int(bf.get("sizeBytes") or 0),
-        })
+    # Group medium/large files into storage-safe waves (~10 GB raw / ~8 GB compress) instead of 1 per tiny file
+    wave_target_bytes = (12 * 1024 ** 3) if pack_all_zip else ((10 * 1024 ** 3) if no_compress else (8 * 1024 ** 3))
+    wave_max_big = 8 if no_compress else 4
+    if big:
+        cur_b: list[dict[str, Any]] = []
+        cur_b_bytes = 0
+        for bf in big:
+            sz = int(bf.get("sizeBytes") or 0)
+            if cur_b and (cur_b_bytes + sz > wave_target_bytes or len(cur_b) >= wave_max_big):
+                waves.append({
+                    "ids": {int(x["id"]) for x in cur_b},
+                    "files": cur_b,
+                    "bytes": cur_b_bytes,
+                })
+                cur_b = []
+                cur_b_bytes = 0
+            cur_b.append(bf)
+            cur_b_bytes += sz
+        if cur_b:
+            waves.append({
+                "ids": {int(x["id"]) for x in cur_b},
+                "files": cur_b,
+                "bytes": cur_b_bytes,
+            })
     return waves
 
 

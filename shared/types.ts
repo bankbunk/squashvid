@@ -160,8 +160,9 @@ export interface EncoderConfig {
   userAgent: string;
   sourceOverride: SourceType;
   torrentWarp?: boolean; // Route BitTorrent/magnet traffic through isolated Free Cloudflare WARP inside runner
-  torrentNoCompress?: boolean; // Direct Leech: upload torrent files raw without FFmpeg encoding (lossless split if >1950 MB)
+  torrentNoCompress?: boolean; // Direct Leech: upload torrent files raw without FFmpeg encoding (split .zip if >1950 MB)
   torrentBundleNonVideo?: boolean; // Bundle selected non-video torrent files into one .zip archive
+  torrentPackZip?: boolean; // Pack ALL selected Direct Leech files (preserving folder tree) into stored split .zip parts
   torrentInfoHash?: string; // Canonical BitTorrent info_hash for automatic per-file duplicate tagging
   torrentSelectedNames?: string[]; // Exact original filenames included in this job for duplicate tagging
   skipEncodeRequested?: boolean; // Mid-job signal to abort FFmpeg and upload raw downloaded file directly

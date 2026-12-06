@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import {
   Activity,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   FolderOpen,
@@ -96,6 +98,7 @@ export function JobsView({
   const [previewJob, setPreviewJob] = useState<JobRecord | null>(null);
   const [loadedPreviews, setLoadedPreviews] = useState<Set<string>>(() => new Set());
   const [failedPreviews, setFailedPreviews] = useState<Set<string>>(() => new Set());
+  const [expandedFileJobIds, setExpandedFileJobIds] = useState<Set<string>>(() => new Set());
   const [skipEncodeTarget, setSkipEncodeTarget] = useState<JobRecord | null>(null);
   const [skipEncodeDelivery, setSkipEncodeDelivery] = useState<DeliveryMode>('bunkr');
   const [submittingSkipEncode, setSubmittingSkipEncode] = useState(false);
@@ -645,7 +648,12 @@ export function JobsView({
                       )}
                       <span className="badge">{sourceLabel(job.source_type)}</span>
                       {job.config?.torrentNoCompress ? (
-                        <span className="badge amber" title="Direct Leech: uploaded raw without FFmpeg compression">Direct Leech</span>
+                        <>
+                          <span className="badge amber" title="Direct Leech: uploaded raw without FFmpeg compression">Direct Leech</span>
+                          {job.config?.torrentPackZip ? (
+                            <span className="badge" title="Packed preserving folder tree into stored split .zip parts">Split .zip</span>
+                          ) : null}
+                        </>
                       ) : skipAlreadyRequested && active ? (
                         <span className="badge amber" title="Compression will be skipped and the raw file uploaded directly">Sending Raw</span>
                       ) : null}
@@ -678,7 +686,7 @@ export function JobsView({
                           </span>
                         );
                       })() : null}
-                      <span className="badge">{job.preset_name}</span>
+                      {!job.config?.torrentNoCompress ? <span className="badge">{job.preset_name}</span> : null}
                       {job.runner_cores ? <span className="badge">{job.runner_cores}c</span> : null}
                       {job.disk_cleaned ? (
                         <span className="badge amber">
@@ -933,52 +941,83 @@ export function JobsView({
                   </div>
                 ) : null}
 
-                {/* Output Files */}
-                {job.files.length > 0 ? (
-                  <div className="stack-sm">
-                    {job.files.map((f) => (
-                      <div key={f.id} className="out-file-row">
-                        <div className="row" style={{ minWidth: 0, flex: 1, gap: 8 }}>
-                          <span
-                            className="mono"
-                            style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                            title={f.file_name}
-                          >
-                            {f.file_name}
-                          </span>
-                          {f.part_total > 1 ? (
-                            <span className="badge">part {f.part_index}/{f.part_total}</span>
-                          ) : null}
-                          {f.skipped_reencode ? (
-                            <span className="badge amber">original kept</span>
-                          ) : null}
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)', flexShrink: 0 }}>
-                            {fmtBytes(f.output_size_bytes)}
-                          </span>
-                        </div>
-                        <div className="row" style={{ gap: 5, flexShrink: 0 }}>
-                          {/^https?:\/\//i.test(f.url) ? (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-xs"
-                                onClick={() => void doCopy(f.id, f.url, 'Copied link')}
+                {/* Output Files (collapsed cleanly when > 4 files so multi-file packs never stretch the list) */}
+                {job.files.length > 0 ? (() => {
+                  const hasManyFiles = job.files.length > 4;
+                  const isFilesExpanded = expandedFileJobIds.has(job.id);
+                  const visibleFiles = hasManyFiles && !isFilesExpanded ? job.files.slice(0, 3) : job.files;
+                  return (
+                    <div className="stack-sm">
+                      <div className={hasManyFiles && isFilesExpanded ? 'out-files-scroll stack-sm' : 'stack-sm'}>
+                        {visibleFiles.map((f) => (
+                          <div key={f.id} className="out-file-row">
+                            <div className="row" style={{ minWidth: 0, flex: 1, gap: 8 }}>
+                              <span
+                                className="mono"
+                                style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                title={f.file_name}
                               >
-                                {copiedKey === f.id ? <Check size={11} /> : <Copy size={11} />}
-                                Copy
-                              </button>
-                              <a href={f.url} target="_blank" rel="noreferrer" className="btn btn-xs btn-primary">
-                                Open <ExternalLink size={10} />
-                              </a>
+                                {f.file_name}
+                              </span>
+                              {f.part_total > 1 ? (
+                                <span className="badge">part {f.part_index}/{f.part_total}</span>
+                              ) : null}
+                              {f.skipped_reencode ? (
+                                <span className="badge amber">original kept</span>
+                              ) : null}
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)', flexShrink: 0 }}>
+                                {fmtBytes(f.output_size_bytes)}
+                              </span>
+                            </div>
+                            <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                              {/^https?:\/\//i.test(f.url) ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs"
+                                    onClick={() => void doCopy(f.id, f.url, 'Copied link')}
+                                  >
+                                    {copiedKey === f.id ? <Check size={11} /> : <Copy size={11} />}
+                                    Copy
+                                  </button>
+                                  <a href={f.url} target="_blank" rel="noreferrer" className="btn btn-xs btn-primary">
+                                    Open <ExternalLink size={10} />
+                                  </a>
+                                </>
+                              ) : (
+                                <span className="badge cyan">Sent in Telegram</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      {hasManyFiles ? (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost out-files-toggle"
+                          onClick={() =>
+                            setExpandedFileJobIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(job.id)) next.delete(job.id);
+                              else next.add(job.id);
+                              return next;
+                            })
+                          }
+                        >
+                          {isFilesExpanded ? (
+                            <>
+                              <ChevronUp size={12} /> Collapse ({job.files.length} files)
                             </>
                           ) : (
-                            <span className="badge cyan">Sent in Telegram</span>
+                            <>
+                              <ChevronDown size={12} /> Show all {job.files.length} files (+{job.files.length - 3} more)
+                            </>
                           )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })() : null}
                   </div>
                 </div>
               </article>

@@ -69,54 +69,104 @@ def _lookup_custom_file_name(file_names: dict[str, str], orig_name: str) -> str 
     return None
 
 
-def _bundle_non_video_zip(
-    other_files: list[str],
+def _bundle_files_zip(
+    files_to_pack: list[str],
     out_dir: str,
     bundle_name: str,
     raw_root: str | None = None,
-    max_part_bytes: int = 1_850_000_000,
+    max_part_bytes: int = BUNKR_SAFE_MAX_BYTES,
 ) -> list[str]:
-    """Bundle selected non-video files into one stored .zip (auto-split at 1,850 MB if huge)."""
+    """Pack selected files (preserving relative folder tree) into stored .zip / split .zip parts."""
     os.makedirs(out_dir, exist_ok=True)
     safe_stem = sanitize_filename(bundle_name)
     if safe_stem.lower().endswith(".zip"):
         safe_stem = safe_stem[:-4]
     safe_stem = safe_stem[:110].strip(" ._-") or "files"
     zip_dir = os.path.join(out_dir, "_bundle_zip")
+    shutil.rmtree(zip_dir, ignore_errors=True)
     os.makedirs(zip_dir, exist_ok=True)
     zip_target = os.path.join(zip_dir, f"{safe_stem}.zip")
-    total_sz = sum(os.path.getsize(p) for p in other_files if os.path.isfile(p))
-
-    cmd = ["zip", "-0", "-q"]
-    if total_sz > max_part_bytes:
-        cmd.extend(["-s", "1850m"])
+    valid_files = [p for p in files_to_pack if os.path.isfile(p) and os.path.getsize(p) > 0]
+    if not valid_files:
+        return []
+    total_sz = sum(os.path.getsize(p) for p in valid_files)
+    part_mib = max(250, min(1840, int((max_part_bytes - 60_000_000) / (1024 * 1024))))
+    needs_split = total_sz > (max_part_bytes - 40_000_000)
 
     rel_cwd = raw_root if (raw_root and os.path.isdir(raw_root)) else None
+    rels: list[str] | None = None
     if rel_cwd:
-        rels: list[str] = []
+        tmp_rels: list[str] = []
         ok_rel = True
-        for p in other_files:
+        for p in valid_files:
             try:
                 rp = os.path.relpath(p, rel_cwd)
                 if rp.startswith(".."):
                     ok_rel = False
                     break
-                rels.append(rp)
+                tmp_rels.append(rp)
             except ValueError:
                 ok_rel = False
                 break
-        if ok_rel and rels:
-            subprocess.run([*cmd, zip_target, *rels], cwd=rel_cwd, check=True)
+        if ok_rel and tmp_rels:
+            rels = tmp_rels
+
+    zip_cmd = ["zip", "-0", "-q"]
+    if needs_split:
+        zip_cmd.extend(["-s", f"{part_mib}m"])
+    try:
+        if rel_cwd and rels:
+            subprocess.run([*zip_cmd, zip_target, *rels], cwd=rel_cwd, check=True)
         else:
-            subprocess.run([*cmd, "-j", zip_target, *other_files], check=True)
-    else:
-        subprocess.run([*cmd, "-j", zip_target, *other_files], check=True)
+            subprocess.run([*zip_cmd, "-j", zip_target, *valid_files], check=True)
+    except Exception as z_exc:
+        shutil.rmtree(zip_dir, ignore_errors=True)
+        os.makedirs(zip_dir, exist_ok=True)
+        print(f"[zip] zip pack failed ({z_exc}); falling back to 7z stored split zip", flush=True)
+        sz_cmd = ["7z", "a", "-tzip", "-mx=0"]
+        if needs_split:
+            sz_cmd.append(f"-v{part_mib}m")
+        if rel_cwd and rels:
+            subprocess.run([*sz_cmd, zip_target, *rels], cwd=rel_cwd, check=True)
+        else:
+            subprocess.run([*sz_cmd, zip_target, *valid_files], check=True)
 
     return sorted(
         os.path.join(zip_dir, f)
         for f in os.listdir(zip_dir)
         if os.path.isfile(os.path.join(zip_dir, f)) and os.path.getsize(os.path.join(zip_dir, f)) > 0
     )
+
+
+def _build_disambiguated_names(paths: list[str], raw_root: str | None) -> dict[str, str]:
+    """Prefix duplicate basenames across folders (e.g. DISC1/VTS_01_1.VOB vs DISC2/VTS_01_1.VOB)."""
+    by_base: dict[str, list[str]] = {}
+    for p in paths:
+        b = os.path.basename(p).lower()
+        by_base.setdefault(b, []).append(p)
+    out: dict[str, str] = {}
+    for _base, group in by_base.items():
+        if len(group) < 2:
+            continue
+        seg_lists: list[tuple[str, list[str]]] = []
+        for p in group:
+            try:
+                rel = os.path.relpath(p, raw_root) if (raw_root and os.path.isdir(raw_root)) else p
+            except ValueError:
+                rel = p
+            parts = [seg for seg in rel.replace("\\", "/").split("/") if seg and seg != "."]
+            seg_lists.append((p, parts[:-1]))
+        # Strip folder segments shared identically by every colliding file (e.g. root name & VIDEO_TS)
+        common_counts: dict[str, int] = {}
+        for _, dirs in seg_lists:
+            for d in set(dirs):
+                common_counts[d] = common_counts.get(d, 0) + 1
+        shared = {d for d, cnt in common_counts.items() if cnt == len(seg_lists)}
+        for idx, (p, dirs) in enumerate(seg_lists, start=1):
+            uniq = [d for d in dirs if d not in shared]
+            prefix = " - ".join(uniq[-2:]) if uniq else (dirs[-1] if dirs else f"part{idx}")
+            out[os.path.abspath(p)] = sanitize_filename(f"{prefix} - {os.path.basename(p)}")
+    return out
 
 
 def _upload_to_github_release(
@@ -302,12 +352,30 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
         no_compress = bool(config.get("torrentNoCompress", False)) and source_type in ("torrent", "magnet")
         bundle_non_video = bool(config.get("torrentBundleNonVideo", False)) and source_type in ("torrent", "magnet")
+        pack_all_zip = bool(config.get("torrentPackZip", False)) and no_compress
         planned_waves: list[dict[str, Any]] = []
         if source_type in ("torrent", "magnet") and cached_torrent_path and t_meta and t_meta.get("files"):
             from torrent_io import plan_torrent_waves
 
-            planned_waves = plan_torrent_waves(t_meta["files"], selected_files)
+            planned_waves = plan_torrent_waves(
+                t_meta["files"],
+                selected_files,
+                no_compress=no_compress,
+                pack_all_zip=pack_all_zip,
+            )
         use_streaming_waves = len(planned_waves) > 1
+
+        # Precompute disambiguated display names across the full torrent so DISC1/VTS_01_1.VOB
+        # and DISC2/VTS_01_1.VOB never collide on Bunkr even across separate waves!
+        torrent_dup_basenames: set[str] = set()
+        if t_meta and t_meta.get("files"):
+            _seen_b: set[str] = set()
+            for _mf in t_meta["files"]:
+                _bn = str(_mf.get("name") or "").lower()
+                if _bn in _seen_b:
+                    torrent_dup_basenames.add(_bn)
+                elif _bn:
+                    _seen_b.add(_bn)
 
         # 3. Remote size check + CONDITIONAL disk cleanup (storage-aware for streaming waves!)
         est_input_bytes = known_size or probe_remote_size(
@@ -320,8 +388,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             if use_streaming_waves
             else est_input_bytes
         )
-        is_arc = source_type == "archive" or is_archive_file(url.split("?")[0])
-        audio_only = config.get("videoCodec") == "none" or no_compress
+        is_arc = source_type == "archive" or pack_all_zip or is_archive_file(url.split("?")[0])
+        audio_only = (config.get("videoCodec") == "none" or no_compress) and not pack_all_zip
 
         def _on_cleanup(msg: str) -> None:
             client.progress("cleanup", msg, 8.0, force=True)
@@ -429,8 +497,63 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 delivery = "both" if (wants_bunkr and wants_telegram) else ("telegram" if wants_telegram else "bunkr")
                 used_destination = delivery
 
-        def _build_work_queue(files_batch: list[str], bundle_dir: str, raw_root: str | None) -> list[tuple[str, bool, bool]]:
+        def _build_work_queue(
+            files_batch: list[str],
+            bundle_dir: str,
+            raw_root: str | None,
+            wave_suffix: str = "",
+        ) -> list[tuple[str, bool, bool]]:
             """Returns list of (path, should_encode, is_generated_temp)."""
+            nonlocal disk_cleaned
+            non_empty = []
+            for fp in files_batch:
+                if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                    non_empty.append(fp)
+                elif os.path.isfile(fp):
+                    warnings.append(f"Skipped empty 0-byte file: {os.path.basename(fp)}")
+            files_batch = non_empty
+            if not files_batch:
+                return []
+
+            # Direct Leech "Pack ALL as split .zip": preserve complete folder tree (e.g. DVD5 DISC1/DISC2)
+            if pack_all_zip and len(files_batch) > 1:
+                # Generate video collage BEFORE packing into .zip so the job card still shows real frames!
+                if not preview_uploaded:
+                    v_cands = sorted(
+                        [(os.path.getsize(p), p) for p in files_batch if is_video_file(p)],
+                        key=lambda t: t[0],
+                        reverse=True,
+                    )
+                    for c_sz, c_path in v_cands[:3]:
+                        if preview_uploaded:
+                            break
+                        try:
+                            c_dur = float(probe_media(c_path).get("durationSec") or 0.0)
+                        except Exception:
+                            c_dur = 0.0
+                        _maybe_upload_preview(c_path, c_dur, file_size_bytes=c_sz, allow_small_stub=True)
+
+                pack_bytes = sum(os.path.getsize(p) for p in files_batch)
+                if not disk_cleaned and (pack_bytes + 2_000_000_000) > shutil.disk_usage(work_dir).free:
+                    disk_cleaned, _ = ensure_space(
+                        pack_bytes, work_dir=work_dir, is_archive=True, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
+                    )
+                client.progress(
+                    "splitting",
+                    f"Packing {len(files_batch)} files into stored split .zip...",
+                    max(15.0, min(88.0, 32.0)),
+                    force=True,
+                )
+                pack_stem = f"{job_title}{wave_suffix}" if wave_suffix else job_title
+                zipped_all = _bundle_files_zip(
+                    files_batch,
+                    bundle_dir,
+                    pack_stem,
+                    raw_root=raw_root,
+                    max_part_bytes=bunkr_max_bytes,
+                )
+                return [(zp, False, True) for zp in zipped_all]
+
             vids = [f for f in files_batch if is_video_file(f)]
             others = [f for f in files_batch if not is_video_file(f)]
             if not vids and len(files_batch) == 1 and source_type not in ("torrent", "magnet"):
@@ -453,7 +576,13 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     # Name bundle cleanly after common subfolder (e.g. "SCR - 2022") or torrent title
                     sub_dirs = {os.path.basename(os.path.dirname(p)) for p in others}
                     b_stem = next(iter(sub_dirs)) if len(sub_dirs) == 1 and next(iter(sub_dirs)) not in ("", "raw") else f"{job_title}_files"
-                    zipped = _bundle_non_video_zip(others, bundle_dir, b_stem, raw_root=raw_root)
+                    zipped = _bundle_files_zip(
+                        others,
+                        bundle_dir,
+                        b_stem,
+                        raw_root=raw_root,
+                        max_part_bytes=bunkr_max_bytes,
+                    )
                     for zp in zipped:
                         queue.append((zp, False, True))
                 else:
@@ -479,6 +608,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             batch_len = max(1, len(work_queue))
             batch_in = sum(os.path.getsize(f) for f, _, _ in work_queue if os.path.isfile(f))
             total_input_bytes += batch_in
+            raw_root_guess = os.path.join(work_dir, "raw")
+            disambig_map = _build_disambiguated_names(
+                [fp for fp, _, is_tmp in work_queue if not is_tmp],
+                raw_root_guess,
+            )
+            last_dest_sync_at = 0.0
 
             if not disk_cleaned and work_queue:
                 largest_in = max(os.path.getsize(f) for f, _, _ in work_queue if os.path.isfile(f))
@@ -516,6 +651,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     )
 
             for local_i, (src_path, should_encode, is_gen_temp) in enumerate(work_queue, start=1):
+                if not os.path.isfile(src_path) or os.path.getsize(src_path) <= 0:
+                    warnings.append(f"Skipped empty file: {os.path.basename(src_path)}")
+                    continue
                 global_item_counter += 1
                 idx = global_item_counter
                 total_items = max(total_planned_items, idx)
@@ -523,9 +661,25 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 mask_value(orig_name)
                 in_size = os.path.getsize(src_path)
                 mapped_name = _lookup_custom_file_name(file_names_map, orig_name)
+                disambig_name = disambig_map.get(os.path.abspath(src_path))
+                if not disambig_name and not is_gen_temp and orig_name.lower() in torrent_dup_basenames:
+                    # Basename collides with another wave (e.g. DISC1/VTS_01_1.VOB vs DISC2/VTS_01_1.VOB)
+                    try:
+                        rel_p = os.path.relpath(src_path, raw_root_guess).replace("\\", "/")
+                    except ValueError:
+                        rel_p = src_path.replace("\\", "/")
+                    segs = [s for s in rel_p.split("/") if s and s != "."][:-1]
+                    if segs and t_meta and segs[0] == str(t_meta.get("name") or ""):
+                        segs = segs[1:]
+                    segs_clean = [s for s in segs if s.upper() != "VIDEO_TS"] or segs
+                    if segs_clean:
+                        disambig_name = sanitize_filename(f"{' - '.join(segs_clean[-2:])} - {orig_name}")
                 if mapped_name:
                     mask_value(mapped_name)
                     item_base = mapped_name
+                elif disambig_name:
+                    mask_value(disambig_name)
+                    item_base = disambig_name
                 elif custom_name and total_items == 1:
                     item_base = custom_name
                 elif custom_name and not is_gen_temp:
@@ -802,9 +956,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 for p_idx, up_path in enumerate(files_to_upload, start=1):
                     up_size = os.path.getsize(up_path)
                     total_output_bytes += up_size
-                    if not effective_should_encode and part_total == 1 and (mapped_name or (custom_name and not is_gen_temp)):
+                    if not effective_should_encode and part_total == 1 and (mapped_name or disambig_name or (custom_name and not is_gen_temp)):
                         orig_ext = os.path.splitext(orig_name)[1]
-                        chosen = mapped_name or (custom_name if total_items == 1 else f"{custom_name}_{idx:02d}")
+                        chosen = mapped_name or disambig_name or (custom_name if total_items == 1 else f"{custom_name}_{idx:02d}")
                         if orig_ext and not chosen.lower().endswith(orig_ext.lower()):
                             chosen = f"{chosen}{orig_ext}"
                         up_name = sanitize_filename(chosen)
@@ -837,7 +991,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         force=True,
                     )
 
-                    if wants_bunkr:
+                    if wants_bunkr and (last_dest_sync_at == 0.0 or (time.monotonic() - last_dest_sync_at) >= 20.0):
+                        last_dest_sync_at = time.monotonic()
                         latest_dest = client.fetch_destination()
                         if latest_dest is not None:
                             new_aid = latest_dest.get("album_id")
@@ -998,7 +1153,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 cancel_check=client.check_cancelled,
             )
             runtime_ctx["torrent_seeding_session"] = wave_sess
-            wave_span = 86.0 / total_waves  # 12% -> 98% across all waves
+            # Weight wave progress by actual byte size (with a small floor so tiny waves still move visibly)
+            total_w_bytes = sum(max(1, int(w.get("bytes") or 0)) for w in planned_waves)
+            raw_weights = [max(0.03, max(1, int(w.get("bytes") or 0)) / max(1, total_w_bytes)) for w in planned_waves]
+            w_sum = sum(raw_weights) or 1.0
+            wave_spans = [86.0 * (rw / w_sum) for rw in raw_weights]
+            cur_w_base = 12.0
 
             for w_idx, wave in enumerate(planned_waves, start=1):
                 if w_idx > 1:
@@ -1012,13 +1172,15 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
                 # Ensure SSD headroom for this wave before downloading
                 w_bytes = int(wave.get("bytes") or 0)
-                need_w = int(w_bytes * (1.4 if no_compress else 2.2)) + 3_000_000_000
+                need_w = int(w_bytes * (2.2 if (not no_compress or pack_all_zip) else 1.4)) + 3_000_000_000
                 if not disk_cleaned and need_w > shutil.disk_usage(work_dir).free:
                     disk_cleaned, _ = ensure_space(
-                        w_bytes, work_dir=work_dir, audio_only=audio_only, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
+                        w_bytes, work_dir=work_dir, is_archive=pack_all_zip, audio_only=audio_only, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
                     )
 
-                w_base = 12.0 + (w_idx - 1) * wave_span
+                wave_span = wave_spans[w_idx - 1]
+                w_base = cur_w_base
+                cur_w_base += wave_span
                 dl_span = wave_span * (0.45 if no_compress else 0.24)
                 proc_base = w_base + dl_span
                 proc_span = wave_span - dl_span
@@ -1046,7 +1208,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     wave_sess.seeding_started_at = time.monotonic()
 
                 w_bundle_dir = os.path.join(work_dir, f"wave_bundle_{w_idx}")
-                wq = _build_work_queue(wave_paths, w_bundle_dir, raw_root=raw_dir)
+                w_suf = f"_wave{w_idx:02d}" if (pack_all_zip and total_waves > 1) else ""
+                wq = _build_work_queue(wave_paths, w_bundle_dir, raw_root=raw_dir, wave_suffix=w_suf)
+                # Keep total_planned accurate when bundling collapses many files into 1..N .zip parts
+                delta = len(wave_paths) - len(wq)
+                if delta != 0:
+                    total_planned = max(global_item_counter + len(wq), total_planned - delta)
                 if wq:
                     _process_work_queue(
                         wq,

@@ -1002,7 +1002,9 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
           ts,
         ),
       );
-      await env.DB.batch(stmts);
+      for (let i = 0; i < stmts.length; i += 30) {
+        await env.DB.batch(stmts.slice(i, i + 30));
+      }
     }
 
     // Always wipe transient encrypted payload (cookies/headers) once finished
@@ -2022,6 +2024,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           torrentSelectedNames?: string[];
           torrentNoCompress?: boolean;
           torrentBundleNonVideo?: boolean;
+          torrentPackZip?: boolean;
         }>;
         presetId?: string;
         presetName?: string;
@@ -2111,6 +2114,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           ...(cleanSelNames?.length ? { torrentSelectedNames: cleanSelNames } : {}),
           ...(typeof item.torrentNoCompress === 'boolean' ? { torrentNoCompress: item.torrentNoCompress } : {}),
           ...(typeof item.torrentBundleNonVideo === 'boolean' ? { torrentBundleNonVideo: item.torrentBundleNonVideo } : {}),
+          ...(typeof item.torrentPackZip === 'boolean' ? { torrentPackZip: item.torrentPackZip } : {}),
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId('j');
