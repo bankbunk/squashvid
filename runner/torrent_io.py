@@ -347,12 +347,14 @@ class QBittorrentSession:
         dht_flag = "false" if self.is_private else "true"
         pex_flag = "false" if self.is_private else "true"
         ratio_enabled = "false" if self.keep_seeding else "true"
+        peer_port = random.randint(49152, 64999)
         conf_text = "\n".join([
             "[LegalNotice]",
             "Accepted=true",
             "",
             "[BitTorrent]",
             "Session\\BTProtocol=Both",
+            "Session\\uTPMixedMode=0",
             f"Session\\DHTEnabled={dht_flag}",
             f"Session\\PeXEnabled={pex_flag}",
             "Session\\LSDEnabled=false",
@@ -361,9 +363,11 @@ class QBittorrentSession:
             "Session\\Encryption=0",
             "Session\\MaxActiveDownloads=4",
             "Session\\MaxActiveTorrents=4",
-            "Session\\MaxConnections=250",
-            "Session\\MaxConnectionsPerTorrent=120",
-            "Session\\Port=0",
+            "Session\\MaxConnections=300",
+            "Session\\MaxConnectionsPerTorrent=150",
+            "Session\\MaxHalfOpenConnections=100",
+            "Session\\ConnectionSpeed=60",
+            f"Session\\Port={peer_port}",
             "Session\\Preallocation=false",
             "Session\\ShareLimitAction=Stop",
             "Session\\GlobalMaxRatio=0",
@@ -372,8 +376,9 @@ class QBittorrentSession:
             f"Session\\MaxSeedingTimeEnabled={ratio_enabled}",
             "",
             "[Preferences]",
+            f"Connection\\PortRangeMin={peer_port}",
             "Connection\\UPnP=false",
-            "General\\UseRandomPort=true",
+            "General\\UseRandomPort=false",
             "WebUI\\Address=127.0.0.1",
             f"WebUI\\Port={self.web_port}",
             "WebUI\\LocalHostAuth=false",
