@@ -173,6 +173,17 @@ class WebhookClient:
         if self.cancelled:
             raise JobCancelledError("Cancelled by user")
 
+    def check_cancelled(self) -> None:
+        """Raise JobCancelledError if cancelled; polls lightweight destination endpoint at most once per 20s."""
+        if self.cancelled:
+            raise JobCancelledError("Cancelled by user")
+        now = time.monotonic()
+        if (now - self._last_sent_at) >= 20.0:
+            self._last_sent_at = now
+            self.fetch_destination()
+            if self.cancelled:
+                raise JobCancelledError("Cancelled by user")
+
     def complete(self, data: dict[str, Any]) -> None:
         """Send final job completion/failure payload with extended retries (~4 min total)."""
         payload = {

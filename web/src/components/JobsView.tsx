@@ -546,6 +546,9 @@ export function JobsView({
                         <span className="badge">cancelled</span>
                       )}
                       <span className="badge">{sourceLabel(job.source_type)}</span>
+                      {job.config?.torrentNoCompress ? (
+                        <span className="badge amber" title="Direct Leech: uploaded raw without FFmpeg compression">Direct Leech</span>
+                      ) : null}
                       {(job.source_type === 'torrent' || job.source_type === 'magnet') &&
                       (job.output_info?.torrentRoute
                         ? job.output_info.torrentRoute !== 'Direct'
@@ -926,7 +929,7 @@ export function JobsView({
                   id="job-album-new-name"
                   type="text"
                   className="input"
-                  placeholder="e.g. ASMR Favorites"
+                  placeholder="e.g. Favorites"
                   value={newAlbumName}
                   autoFocus
                   onChange={(e) => setNewAlbumName(e.target.value)}

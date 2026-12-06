@@ -46,17 +46,30 @@ import { api, type BunkrHealth, type InspectionResponse } from '../lib/api.ts';
 import { compressIndices, fmtBytes, fmtDuration, sourceLabel, summarizeConfig } from '../lib/format.ts';
 import { EncoderTabs } from './EncoderTabs.tsx';
 import { Modal } from './Modal.tsx';
+import { TorrentFileBrowser } from './TorrentFileBrowser.tsx';
+import type { TorrentPackMode } from '@shared/types.ts';
 
 interface LocalTorrentEntry {
   id: string;
   title: string;
   sourceUrl: string;
   totalSizeBytes: number;
+  infoHash?: string | null;
+  alreadyDoneCount?: number;
   isPrivate?: boolean;
   trackerCount?: number;
   isV2Only?: boolean;
   files: InspectedFileItem[];
   selectedIds: Set<string>;
+  noCompress: boolean;
+  bundleNonVideo: boolean;
+  packMode: TorrentPackMode;
+}
+
+interface UrlTorrentOpts {
+  noCompress: boolean;
+  bundleNonVideo: boolean;
+  packMode: TorrentPackMode;
 }
 
 interface ComposerViewProps {
@@ -104,6 +117,7 @@ export function ComposerView({
   const [customFileNames, setCustomFileNames] = useState<Record<string, Record<string, string>>>({});
   const [editingNameKey, setEditingNameKey] = useState<string | null>(null);
   const [remoteInspections, setRemoteInspections] = useState<Record<string, InspectionResponse>>({});
+  const [urlTorrentOpts, setUrlTorrentOpts] = useState<Record<string, UrlTorrentOpts>>({});
   const [localTorrents, setLocalTorrents] = useState<LocalTorrentEntry[]>([]);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
@@ -261,9 +275,11 @@ export function ComposerView({
           setRemoteInspections((prev) => ({ ...prev, [url]: next }));
           if (next.status === 'ready') {
             const vids = next.files.filter((f) => f.isVideo);
-            const defaults = vids.length ? vids : next.files;
-            setSelectedByUrl((prev) => ({ ...prev, [url]: new Set(defaults.map((f) => f.id)) }));
-            notify(`Inspected "${next.title}" · ${next.files.length} file(s)`, 'ok');
+            const pool = vids.length ? vids : next.files;
+            const fresh = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
+            setSelectedByUrl((prev) => ({ ...prev, [url]: new Set(fresh.map((f) => f.id)) }));
+            const doneNote = next.already_done_count ? ` · ${next.already_done_count} already done` : '';
+            notify(`Inspected "${next.title}" · ${next.files.length} file(s)${doneNote}`, 'ok');
           } else if (next.status === 'failed') {
             notify(next.error_message || 'Remote inspect failed', 'err');
           }
@@ -351,7 +367,12 @@ export function ComposerView({
         const res = await api.uploadTorrentFile(file);
         const insp = res.inspection;
         const vids = insp.files.filter((f) => f.isVideo);
-        const initialSel = new Set((vids.length ? vids : insp.files).map((f) => f.id));
+        const pool = vids.length ? vids : insp.files;
+        const freshPool = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
+        const initialSel = new Set(freshPool.map((f) => f.id));
+        const isPriv = Boolean(insp.is_private);
+        const defaultPack: TorrentPackMode = isPriv || vids.length <= 1 ? 'streaming' : 'balanced';
+        const doneCount = insp.already_done_count ?? insp.files.filter((f) => f.history?.status === 'completed').length;
         setLocalTorrents((prev) => [
           ...prev,
           {
@@ -359,14 +380,20 @@ export function ComposerView({
             title: insp.title,
             sourceUrl: insp.source_url,
             totalSizeBytes: insp.total_size_bytes || 0,
-            isPrivate: Boolean(insp.is_private),
+            infoHash: insp.info_hash ?? null,
+            alreadyDoneCount: doneCount,
+            isPrivate: isPriv,
             trackerCount: insp.tracker_count,
             isV2Only: Boolean(insp.is_v2_only),
             files: insp.files,
             selectedIds: initialSel,
+            noCompress: false,
+            bundleNonVideo: false,
+            packMode: defaultPack,
           },
         ]);
-        notify(`Parsed "${insp.title}" (${insp.files.length} files) · 0 Actions min used`, 'ok');
+        const doneSuffix = doneCount > 0 ? ` · ${doneCount} already done (auto-skipped)` : '';
+        notify(`Parsed "${insp.title}" (${insp.files.length} files${doneSuffix}) · 0 Actions min used`, 'ok');
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Could not parse .torrent file', 'err');
       }
@@ -450,50 +477,19 @@ export function ComposerView({
     }
   }
 
-  function toggleUrlFile(url: string, id: string) {
-    setSelectedByUrl((prev) => {
-      const cur = new Set(prev[url] || []);
-      if (cur.has(id)) cur.delete(id);
-      else cur.add(id);
-      return { ...prev, [url]: cur };
-    });
+  function updateLocalTorrent(tid: string, patch: Partial<LocalTorrentEntry>) {
+    setLocalTorrents((prev) => prev.map((t) => (t.id === tid ? { ...t, ...patch } : t)));
   }
 
-  function setUrlFileSelection(url: string, files: InspectedFileItem[], mode: 'all' | 'videos' | 'none') {
-    const next =
-      mode === 'none'
-        ? new Set<string>()
-        : mode === 'videos'
-          ? new Set(files.filter((f) => f.isVideo).map((f) => f.id))
-          : new Set(files.map((f) => f.id));
-    setSelectedByUrl((prev) => ({ ...prev, [url]: next }));
+  function getUrlTorrentOpts(url: string): UrlTorrentOpts {
+    return urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packMode: 'balanced' };
   }
 
-  function setLocalTorrentSelection(tid: string, mode: 'all' | 'videos' | 'none') {
-    setLocalTorrents((prev) =>
-      prev.map((t) => {
-        if (t.id !== tid) return t;
-        const sel =
-          mode === 'none'
-            ? new Set<string>()
-            : mode === 'videos'
-              ? new Set(t.files.filter((f) => f.isVideo).map((f) => f.id))
-              : new Set(t.files.map((f) => f.id));
-        return { ...t, selectedIds: sel };
-      }),
-    );
-  }
-
-  function toggleLocalTorrentFile(tid: string, fid: string) {
-    setLocalTorrents((prev) =>
-      prev.map((t) => {
-        if (t.id !== tid) return t;
-        const sel = new Set(t.selectedIds);
-        if (sel.has(fid)) sel.delete(fid);
-        else sel.add(fid);
-        return { ...t, selectedIds: sel };
-      }),
-    );
+  function updateUrlTorrentOpts(url: string, patch: Partial<UrlTorrentOpts>) {
+    setUrlTorrentOpts((prev) => ({
+      ...prev,
+      [url]: { ...(prev[url] || { noCompress: false, bundleNonVideo: false, packMode: 'balanced' }), ...patch },
+    }));
   }
 
   function setFileCustomName(scopeKey: string, fileId: string, rawVal: string) {
@@ -550,35 +546,56 @@ export function ComposerView({
       knownSizeBytes?: number | null;
       customName?: string;
       fileNames?: Record<string, string>;
+      torrentInfoHash?: string;
+      torrentSelectedNames?: string[];
+      torrentNoCompress?: boolean;
+      torrentBundleNonVideo?: boolean;
     }> = [];
 
     const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
 
     for (const url of parsedUrls) {
       const pf = pfMap.get(url);
+      const rem = remoteInspections[url];
+      const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
+      const isTorUrl = baseType === 'torrent' || baseType === 'magnet';
+      const uOpts = urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packMode: 'balanced' as TorrentPackMode };
       if (pf?.status === 'error' && !overrideErrors[url]) {
-        // Allow torrent whose total > 58GB if user picked a smaller subset!
-        const files = remoteInspections[url]?.files || pf.files;
+        const files = rem?.files || pf.files;
         const sel = selectedByUrl[url];
         if (files?.length && sel?.size) {
-          const { groups: checkGroups } = packFilesIntoRunners(files, sel);
-          if (checkGroups.some((g) => (g.totalBytes || 0) > 58 * 1024 ** 3)) continue;
+          const { maxSingleFileBytes } = packFilesIntoRunners(files, sel, undefined, {
+            mode: isTorUrl ? uOpts.packMode : 'parallel',
+            noCompress: isTorUrl ? uOpts.noCompress : false,
+          });
+          if (maxSingleFileBytes > 55 * 1024 ** 3) continue;
         } else {
           continue;
         }
       }
-      const rem = remoteInspections[url];
       const files = rem?.status === 'ready' ? rem.files : pf?.files;
       const sel = selectedByUrl[url];
       const baseTitle = (rem?.status === 'ready' ? rem.title : pf?.filename) || 'Video';
-      const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
       const inspId = rem?.status === 'ready' ? rem.id : pf?.inspectionId;
       const scopedRenames = customFileNames[url] || {};
+      const infoHash = rem?.info_hash || undefined;
 
       if (files?.length && sel) {
         if (sel.size === 0) continue;
-        const { groups } = packFilesIntoRunners(files, sel);
+        const { groups } = packFilesIntoRunners(files, sel, undefined, {
+          mode: isTorUrl ? uOpts.packMode : 'parallel',
+          noCompress: isTorUrl ? uOpts.noCompress : false,
+        });
         for (const grp of groups) {
+          const selNames = grp.files.map((gf) => gf.name);
+          const torMeta = isTorUrl
+            ? {
+                torrentInfoHash: infoHash,
+                torrentSelectedNames: selNames,
+                torrentNoCompress: uOpts.noCompress,
+                torrentBundleNonVideo: uOpts.bundleNonVideo,
+              }
+            : {};
           if (grp.files.length === 1) {
             const f = grp.files[0];
             const renamed = (scopedRenames[f.id] || '').trim();
@@ -599,6 +616,7 @@ export function ComposerView({
                 inspectionId: inspId,
                 knownSizeBytes: f.sizeBytes ?? null,
                 customName: renamed || undefined,
+                ...torMeta,
               });
             }
           } else {
@@ -612,9 +630,9 @@ export function ComposerView({
             }
             const firstLabel = (scopedRenames[grp.files[0].id] || '').trim() || grp.files[0].name;
             const label =
-              grp.groupedSmallCount === grp.files.length
-                ? `${baseTitle} (${grp.files.length} small files)`
-                : `${firstLabel} (+${grp.files.length - 1} small)`;
+              grp.files.length >= 4
+                ? `${baseTitle} (${grp.files.length} files)`
+                : `${firstLabel} (+${grp.files.length - 1} more)`;
             out.push({
               url,
               title: label,
@@ -623,6 +641,7 @@ export function ComposerView({
               inspectionId: inspId,
               knownSizeBytes: grp.totalBytes,
               fileNames: Object.keys(grpRenames).length > 0 ? grpRenames : undefined,
+              ...torMeta,
             });
           }
         }
@@ -643,8 +662,18 @@ export function ComposerView({
     for (const lt of localTorrents) {
       if (lt.selectedIds.size === 0) continue;
       const ltRenames = customFileNames[lt.id] || {};
-      const { groups } = packFilesIntoRunners(lt.files, lt.selectedIds);
+      const { groups } = packFilesIntoRunners(lt.files, lt.selectedIds, undefined, {
+        mode: lt.packMode,
+        noCompress: lt.noCompress,
+      });
       for (const grp of groups) {
+        const selNames = grp.files.map((gf) => gf.name);
+        const torMeta = {
+          torrentInfoHash: lt.infoHash || undefined,
+          torrentSelectedNames: selNames,
+          torrentNoCompress: lt.noCompress,
+          torrentBundleNonVideo: lt.bundleNonVideo,
+        };
         if (grp.files.length === 1) {
           const f = grp.files[0];
           const renamed = (ltRenames[f.id] || '').trim();
@@ -656,6 +685,7 @@ export function ComposerView({
             inspectionId: lt.id,
             knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
             customName: renamed || undefined,
+            ...torMeta,
           });
         } else {
           const grpRenames: Record<string, string> = {};
@@ -668,9 +698,9 @@ export function ComposerView({
           }
           const firstLabel = (ltRenames[grp.files[0].id] || '').trim() || grp.files[0].name;
           const label =
-            grp.groupedSmallCount === grp.files.length
-              ? `${lt.title} (${grp.files.length} small files)`
-              : `${firstLabel} (+${grp.files.length - 1} small)`;
+            grp.files.length >= 4
+              ? `${lt.title} (${grp.files.length} files)`
+              : `${firstLabel} (+${grp.files.length - 1} more)`;
           out.push({
             url: lt.sourceUrl,
             title: label,
@@ -679,12 +709,13 @@ export function ComposerView({
             inspectionId: lt.id,
             knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
             fileNames: Object.keys(grpRenames).length > 0 ? grpRenames : undefined,
+            ...torMeta,
           });
         }
       }
     }
     return out;
-  }, [parsedUrls, preflights, overrideErrors, remoteInspections, selectedByUrl, localTorrents, customNameByUrl, customFileNames]);
+  }, [parsedUrls, preflights, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames]);
 
   async function handleDispatch() {
     if (!dispatchItems.length) {
@@ -738,6 +769,7 @@ export function ComposerView({
       setPreflights([]);
       setLocalTorrents([]);
       setRemoteInspections({});
+      setUrlTorrentOpts({});
       setSelectedByUrl({});
       setCustomNameByUrl({});
       setCustomFileNames({});
@@ -1007,9 +1039,6 @@ export function ComposerView({
                 const rem = remoteInspections[pf.normalizedUrl];
                 const pickerFiles = rem?.status === 'ready' ? rem.files : pf.files;
                 const selSet = selectedByUrl[pf.normalizedUrl];
-                const selBytes = pickerFiles && selSet
-                  ? pickerFiles.filter((f) => selSet.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0)
-                  : 0;
                 const isInspecting = rem && (rem.status === 'queued' || rem.status === 'running');
 
                 return (
@@ -1190,138 +1219,33 @@ export function ComposerView({
                     ) : null}
 
                     {pickerFiles && pickerFiles.length > 0 ? (() => {
-                      const packed = selSet ? packFilesIntoRunners(pickerFiles, selSet) : { groups: [], smallGroupedTotal: 0 };
-                      const scopeMap = customFileNames[pf.normalizedUrl] || {};
-                      const renamedCount = Object.values(scopeMap).filter((v) => v.trim()).length;
+                      const isTorPf = pf.sourceType === 'torrent' || pf.sourceType === 'magnet' || rem?.source_type === 'torrent' || rem?.source_type === 'magnet';
+                      const uo = getUrlTorrentOpts(pf.normalizedUrl);
                       return (
-                      <div className="file-picker-box">
-                        <div className="file-picker-bar">
-                          <span className="mono" style={{ color: 'var(--text-2)' }}>
-                            {selSet?.size ?? 0} / {pickerFiles.length} selected
-                            {selBytes > 0 ? ` · ${fmtBytes(selBytes)}` : ''}
-                            {packed.groups.length > 0 ? (
-                              <span style={{ color: 'var(--accent-bright)' }}>
-                                {` → ${packed.groups.length} runner${packed.groups.length === 1 ? '' : 's'}`}
-                                {packed.smallGroupedTotal > 0 ? ` (${packed.smallGroupedTotal} <200MB grouped)` : ''}
-                              </span>
-                            ) : null}
-                            {renamedCount > 0 ? (
-                              <span style={{ color: 'var(--cyan)' }}>{` · ${renamedCount} renamed`}</span>
-                            ) : null}
-                          </span>
-                          <div className="row" style={{ gap: 4 }}>
-                            {renamedCount > 0 ? (
-                              <button type="button" className="btn btn-xs btn-ghost" onClick={() => resetScopeFileNames(pf.normalizedUrl)}>
-                                <RotateCcw size={10} /> Reset names
-                              </button>
-                            ) : null}
-                            <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'videos')}>
-                              Videos only
-                            </button>
-                            <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'all')}>
-                              All
-                            </button>
-                            <button type="button" className="btn btn-xs" onClick={() => setUrlFileSelection(pf.normalizedUrl, pickerFiles, 'none')}>
-                              None
-                            </button>
-                          </div>
-                        </div>
-                        <div className="file-picker-list">
-                          {pickerFiles.map((f) => {
-                            const rowKey = `file::${pf.normalizedUrl}::${f.id}`;
-                            const isEd = editingNameKey === rowKey;
-                            const customVal = (scopeMap[f.id] || '').trim();
-                            return (
-                              <div key={f.id} className="file-picker-row">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(selSet?.has(f.id))}
-                                  onChange={() => toggleUrlFile(pf.normalizedUrl, f.id)}
-                                  aria-label={`Select ${f.name}`}
-                                />
-                                {isEd ? (
-                                  <div className="row" style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                                    <input
-                                      type="text"
-                                      className="input mono file-rename-input"
-                                      aria-label={`Rename ${f.name}`}
-                                      placeholder={defaultStemForRename(f.name)}
-                                      value={scopeMap[f.id] ?? ''}
-                                      autoFocus
-                                      onChange={(e) => setFileCustomName(pf.normalizedUrl, f.id, e.target.value)}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter' || e.key === 'Escape') {
-                                          e.preventDefault();
-                                          setEditingNameKey(null);
-                                        }
-                                      }}
-                                      onBlur={() => setEditingNameKey(null)}
-                                    />
-                                    <button
-                                      type="button"
-                                      className="btn btn-ghost btn-xs file-rename-btn"
-                                      title="Done"
-                                      onMouseDown={(e) => e.preventDefault()}
-                                      onClick={() => setEditingNameKey(null)}
-                                    >
-                                      <Check size={11} />
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <span
-                                    className="file-picker-name"
-                                    style={{ color: customVal ? 'var(--accent-bright)' : undefined }}
-                                    title={customVal ? `Output: ${customVal} (original: ${f.path})` : f.path}
-                                    onClick={() => toggleUrlFile(pf.normalizedUrl, f.id)}
-                                  >
-                                    {customVal || f.path}
-                                    {customVal ? (
-                                      <span style={{ color: 'var(--text-3)', marginLeft: 6, fontSize: 10.5 }}>
-                                        (was {f.name})
-                                      </span>
-                                    ) : null}
-                                  </span>
-                                )}
-                                {!isEd ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="btn btn-ghost btn-xs file-rename-btn"
-                                      title="Rename output file"
-                                      aria-label={`Rename ${f.name}`}
-                                      onClick={() => {
-                                        if (!scopeMap[f.id]) {
-                                          setFileCustomName(pf.normalizedUrl, f.id, defaultStemForRename(f.name));
-                                        }
-                                        setEditingNameKey(rowKey);
-                                      }}
-                                    >
-                                      <Pencil size={10} />
-                                    </button>
-                                    {customVal ? (
-                                      <button
-                                        type="button"
-                                        className="btn btn-ghost btn-xs file-rename-btn"
-                                        title="Revert filename"
-                                        aria-label={`Revert ${f.name}`}
-                                        onClick={() => setFileCustomName(pf.normalizedUrl, f.id, '')}
-                                      >
-                                        <X size={10} />
-                                      </button>
-                                    ) : null}
-                                  </>
-                                ) : null}
-                                {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
-                                {f.resolution ? <span className="badge">{f.resolution}</span> : null}
-                                {f.durationSec ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtDuration(f.durationSec)}</span> : null}
-                                <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
-                                  {fmtBytes(f.sizeBytes)}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
+                        <TorrentFileBrowser
+                          scopeKey={pf.normalizedUrl}
+                          rootTitle={rem?.status === 'ready' ? rem.title : pf.filename || 'Files'}
+                          files={pickerFiles}
+                          selectedIds={selSet || new Set()}
+                          onSelectedIdsChange={(next) => setSelectedByUrl((prev) => ({ ...prev, [pf.normalizedUrl]: next }))}
+                          customNames={customFileNames[pf.normalizedUrl] || {}}
+                          onSetCustomName={(fid, val) => setFileCustomName(pf.normalizedUrl, fid, val)}
+                          onResetNames={() => resetScopeFileNames(pf.normalizedUrl)}
+                          editingNameKey={editingNameKey}
+                          onEditingNameKeyChange={setEditingNameKey}
+                          showTorrentControls={isTorPf}
+                          noCompress={uo.noCompress}
+                          onNoCompressChange={(v) =>
+                            updateUrlTorrentOpts(pf.normalizedUrl, {
+                              noCompress: v,
+                              ...(v && uo.packMode === 'parallel' ? { packMode: 'streaming' } : {}),
+                            })
+                          }
+                          bundleNonVideo={uo.bundleNonVideo}
+                          onBundleNonVideoChange={(v) => updateUrlTorrentOpts(pf.normalizedUrl, { bundleNonVideo: v })}
+                          packMode={uo.packMode}
+                          onPackModeChange={(m) => updateUrlTorrentOpts(pf.normalizedUrl, { packMode: m })}
+                        />
                       );
                     })() : null}
                   </div>
@@ -1333,9 +1257,7 @@ export function ComposerView({
           {/* Locally dropped .torrent files */}
           {localTorrents.map((lt) => {
             const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
-            const ltPacked = packFilesIntoRunners(lt.files, lt.selectedIds);
-            const ltScope = customFileNames[lt.id] || {};
-            const ltRenamedCount = Object.values(ltScope).filter((v) => v.trim()).length;
+            const doneCnt = lt.alreadyDoneCount ?? lt.files.filter((f) => f.history?.status === 'completed').length;
             return (
               <div key={lt.id} className="pf-item ready">
                 <div className="row-between">
@@ -1358,6 +1280,11 @@ export function ComposerView({
                         BT v2-only
                       </span>
                     ) : null}
+                    {doneCnt > 0 ? (
+                      <span className="badge green" title="Matched via canonical torrent info_hash against completed jobs">
+                        {doneCnt} already done
+                      </span>
+                    ) : null}
                     <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{lt.title}</span>
                     <span className="badge cyan">{fmtBytes(selBytes)} selected</span>
                   </div>
@@ -1373,125 +1300,31 @@ export function ComposerView({
                     <Trash2 size={12} /> Remove
                   </button>
                 </div>
-                <div className="file-picker-box">
-                  <div className="file-picker-bar">
-                    <span className="mono" style={{ color: 'var(--text-2)' }}>
-                      {lt.selectedIds.size} / {lt.files.length} selected · Total {fmtBytes(lt.totalSizeBytes)}
-                      {ltPacked.groups.length > 0 ? (
-                        <span style={{ color: 'var(--accent-bright)' }}>
-                          {` → ${ltPacked.groups.length} runner${ltPacked.groups.length === 1 ? '' : 's'}`}
-                          {ltPacked.smallGroupedTotal > 0 ? ` (${ltPacked.smallGroupedTotal} <200MB grouped)` : ''}
-                        </span>
-                      ) : null}
-                      {ltRenamedCount > 0 ? (
-                        <span style={{ color: 'var(--cyan)' }}>{` · ${ltRenamedCount} renamed`}</span>
-                      ) : null}
-                    </span>
-                    <div className="row" style={{ gap: 4 }}>
-                      {ltRenamedCount > 0 ? (
-                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => resetScopeFileNames(lt.id)}>
-                          <RotateCcw size={10} /> Reset names
-                        </button>
-                      ) : null}
-                      <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'videos')}>Videos only</button>
-                      <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'all')}>All</button>
-                      <button type="button" className="btn btn-xs" onClick={() => setLocalTorrentSelection(lt.id, 'none')}>None</button>
-                    </div>
-                  </div>
-                  <div className="file-picker-list">
-                    {lt.files.map((f) => {
-                      const rowKey = `file::${lt.id}::${f.id}`;
-                      const isEd = editingNameKey === rowKey;
-                      const customVal = (ltScope[f.id] || '').trim();
-                      return (
-                        <div key={f.id} className="file-picker-row">
-                          <input
-                            type="checkbox"
-                            checked={lt.selectedIds.has(f.id)}
-                            onChange={() => toggleLocalTorrentFile(lt.id, f.id)}
-                            aria-label={`Select ${f.name}`}
-                          />
-                          {isEd ? (
-                            <div className="row" style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                              <input
-                                type="text"
-                                className="input mono file-rename-input"
-                                aria-label={`Rename ${f.name}`}
-                                placeholder={defaultStemForRename(f.name)}
-                                value={ltScope[f.id] ?? ''}
-                                autoFocus
-                                onChange={(e) => setFileCustomName(lt.id, f.id, e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' || e.key === 'Escape') {
-                                    e.preventDefault();
-                                    setEditingNameKey(null);
-                                  }
-                                }}
-                                onBlur={() => setEditingNameKey(null)}
-                              />
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-xs file-rename-btn"
-                                title="Done"
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => setEditingNameKey(null)}
-                              >
-                                <Check size={11} />
-                              </button>
-                            </div>
-                          ) : (
-                            <span
-                              className="file-picker-name"
-                              style={{ color: customVal ? 'var(--accent-bright)' : undefined }}
-                              title={customVal ? `Output: ${customVal} (original: ${f.path})` : f.path}
-                              onClick={() => toggleLocalTorrentFile(lt.id, f.id)}
-                            >
-                              {customVal || f.path}
-                              {customVal ? (
-                                <span style={{ color: 'var(--text-3)', marginLeft: 6, fontSize: 10.5 }}>
-                                  (was {f.name})
-                                </span>
-                              ) : null}
-                            </span>
-                          )}
-                          {!isEd ? (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-xs file-rename-btn"
-                                title="Rename output file"
-                                aria-label={`Rename ${f.name}`}
-                                onClick={() => {
-                                  if (!ltScope[f.id]) {
-                                    setFileCustomName(lt.id, f.id, defaultStemForRename(f.name));
-                                  }
-                                  setEditingNameKey(rowKey);
-                                }}
-                              >
-                                <Pencil size={10} />
-                              </button>
-                              {customVal ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-xs file-rename-btn"
-                                  title="Revert filename"
-                                  aria-label={`Revert ${f.name}`}
-                                  onClick={() => setFileCustomName(lt.id, f.id, '')}
-                                >
-                                  <X size={10} />
-                                </button>
-                              ) : null}
-                            </>
-                          ) : null}
-                          {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 66, textAlign: 'right' }}>
-                            {fmtBytes(f.sizeBytes)}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
+                <TorrentFileBrowser
+                  scopeKey={lt.id}
+                  rootTitle={lt.title}
+                  files={lt.files}
+                  selectedIds={lt.selectedIds}
+                  onSelectedIdsChange={(next) => updateLocalTorrent(lt.id, { selectedIds: next })}
+                  customNames={customFileNames[lt.id] || {}}
+                  onSetCustomName={(fid, val) => setFileCustomName(lt.id, fid, val)}
+                  onResetNames={() => resetScopeFileNames(lt.id)}
+                  editingNameKey={editingNameKey}
+                  onEditingNameKeyChange={setEditingNameKey}
+                  showTorrentControls
+                  isPrivate={Boolean(lt.isPrivate)}
+                  noCompress={lt.noCompress}
+                  onNoCompressChange={(v) =>
+                    updateLocalTorrent(lt.id, {
+                      noCompress: v,
+                      ...(v && lt.packMode === 'parallel' ? { packMode: 'streaming' } : {}),
+                    })
+                  }
+                  bundleNonVideo={lt.bundleNonVideo}
+                  onBundleNonVideoChange={(v) => updateLocalTorrent(lt.id, { bundleNonVideo: v })}
+                  packMode={lt.packMode}
+                  onPackModeChange={(m) => updateLocalTorrent(lt.id, { packMode: m })}
+                />
               </div>
             );
           })}
@@ -1511,13 +1344,13 @@ export function ComposerView({
                         Cloudflare WARP Tunnel
                       </span>
                       <span className={`badge ${torrentWarpOn ? 'green' : ''}`}>
-                        {torrentWarpOn ? 'WARP ON' : 'Direct Azure'}
+                        {torrentWarpOn ? 'STRICT KILL-SWITCH' : 'Direct Azure'}
                       </span>
                     </div>
                     <span className="check-sub">
                       {torrentWarpOn
-                        ? 'Routes torrent traffic via isolated Free Cloudflare WARP (TCP+UDP) inside the runner'
-                        : 'Direct GitHub Actions Azure network (best for fast public swarms without datacenter IP blocks)'}
+                        ? 'Routes torrent traffic via Free Cloudflare WARP — auto-rotates keys on drop and never leaks to Direct Azure'
+                        : 'Direct GitHub Actions Azure network (no WARP tunnel — best only for clean public swarms)'}
                     </span>
                   </div>
                 </div>
@@ -1539,7 +1372,7 @@ export function ComposerView({
         </div>
       </section>
 
-      {/* 2. PRESETS & HANDBRAKE-GRADE SETTINGS */}
+      {/* 2. COMPACT PRESETS & SETTINGS */}
       <section className="panel">
         <div className="panel-head">
           <h2 className="panel-title">
@@ -1570,49 +1403,56 @@ export function ComposerView({
           </div>
         </div>
 
-        <div className="panel-body stack-md">
-          <div className="preset-grid">
+        <div className="panel-body stack-md" style={{ gap: 10 }}>
+          <div className="preset-strip" role="group" aria-label="Encoding presets">
             {allPresets.map((p) => {
               const selected = state.presetId === p.id;
+              const tipId = `preset-tip-${p.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
               return (
-                <div
-                  key={p.id}
-                  role="button"
-                  tabIndex={0}
-                  className={`preset-card ${selected ? 'selected' : ''}`}
-                  title={p.description}
-                  onClick={() => applyPreset(p)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      applyPreset(p);
-                    }
-                  }}
-                >
-                  <div className="preset-name">
-                    <span style={{ paddingRight: p.builtIn ? 0 : 18 }}>{p.name}</span>
-                  </div>
-                  <div className="row-between" style={{ gap: 6 }}>
-                    <span className={`badge ${p.id === 'asmr-smart-crf' ? 'green' : p.id === 'asmr-950k-match' ? 'cyan' : ''}`}>
-                      {p.badge}
-                    </span>
-                    <span className="preset-est">{p.estLabel}</span>
-                  </div>
+                <span key={p.id} className="preset-pill-wrap">
+                  <button
+                    type="button"
+                    className={`preset-pill ${selected ? 'selected' : ''}`}
+                    aria-pressed={selected}
+                    aria-describedby={tipId}
+                    {...({ interestfor: tipId } as Record<string, string>)}
+                    onClick={() => applyPreset(p)}
+                  >
+                    <span className="preset-pill-dot" aria-hidden="true" />
+                    <span>{p.name}</span>
+                    {p.id === 'asmr-av1-essential' ? (
+                      <span className="preset-pill-est">CRF 46</span>
+                    ) : p.id === 'asmr-ultra-av1' ? (
+                      <span className="preset-pill-est">CRF 50</span>
+                    ) : null}
+                  </button>
                   {!p.builtIn ? (
                     <button
                       type="button"
-                      className="preset-del"
+                      className="preset-pill-del"
                       title="Delete custom preset"
                       aria-label={`Delete preset ${p.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onDeletePreset(p.id);
-                      }}
+                      onClick={() => void onDeletePreset(p.id)}
                     >
-                      <Trash2 size={11} />
+                      <X size={11} />
                     </button>
                   ) : null}
-                </div>
+                  <div
+                    id={tipId}
+                    role="tooltip"
+                    className="preset-tooltip"
+                    {...({ popover: 'hint' } as Record<string, string>)}
+                  >
+                    <div className="preset-tip-head">
+                      <span>{p.name}</span>
+                      <span className="badge green">{p.badge}</span>
+                    </div>
+                    <div className="preset-tip-desc">{p.description}</div>
+                    <div className="preset-tip-meta">
+                      {p.estLabel} · {summarizeConfig(p.config)}
+                    </div>
+                  </div>
+                </span>
               );
             })}
           </div>
@@ -1815,9 +1655,13 @@ export function ComposerView({
               {submitting ? <Loader2 size={16} className="spin" /> : <Zap size={16} />}
               {submitting
                 ? 'Dispatching…'
-                : dispatchItems.length > 1
-                  ? `Compress ${dispatchItems.length} Videos`
-                  : 'Start Compression'}
+                : dispatchItems.length > 0 && dispatchItems.every((it) => it.torrentNoCompress)
+                  ? dispatchItems.length > 1
+                    ? `Leech ${dispatchItems.length} Batches`
+                    : 'Start Direct Leech'
+                  : dispatchItems.length > 1
+                    ? `Start ${dispatchItems.length} Runners`
+                    : 'Start Compression'}
               {!submitting && dispatchItems.length > 0 ? <span className="kbd hide-sm">Ctrl↵</span> : null}
             </button>
           </div>

@@ -314,7 +314,7 @@ export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
             id="new-alb-name"
             type="text"
             className="input"
-            placeholder="e.g. ASMR Favorites"
+            placeholder="e.g. Favorites"
             value={albumName}
             onChange={(e) => setAlbumName(e.target.value)}
             maxLength={120}

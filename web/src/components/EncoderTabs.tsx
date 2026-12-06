@@ -260,7 +260,7 @@ export function EncoderTabs({
                     <div className="field">
                       <label htmlFor={`${baseId}-crf`} className="field-label">
                         Constant Quality (CRF)
-                        <span className="field-hint">Lower = sharper · ASMR sweet spot {crfRange.rec}</span>
+                        <span className="field-hint">Lower = sharper · sweet spot {crfRange.rec}</span>
                       </label>
                       <div className="range-wrap">
                         <input
@@ -445,7 +445,7 @@ export function EncoderTabs({
                       />
                       <span>
                         Dark-scene tuning (<code className="mono">aq-mode=3</code>)
-                        <span className="check-sub">Protects dim cozy ASMR shadows from blocking</span>
+                        <span className="check-sub">Protects dim low-light shadows from blocking</span>
                       </span>
                     </label>
                   ) : null}
@@ -512,7 +512,7 @@ export function EncoderTabs({
                 >
                   <option value="source">Same as source</option>
                   <option value="60">60 fps</option>
-                  <option value="30">30 fps (Recommended ASMR)</option>
+                  <option value="30">30 fps (Recommended)</option>
                   <option value="24">24 fps</option>
                 </select>
               </div>
@@ -662,7 +662,7 @@ export function EncoderTabs({
                   <option value={96}>96 kbps</option>
                   <option value={128}>128 kbps</option>
                   <option value={160}>160 kbps (Great for Opus)</option>
-                  <option value={192}>192 kbps (Recommended ASMR AAC)</option>
+                  <option value={192}>192 kbps (Recommended AAC)</option>
                   <option value={256}>256 kbps (Transparent AAC)</option>
                   <option value={320}>320 kbps (Max)</option>
                 </select>
@@ -707,7 +707,7 @@ export function EncoderTabs({
                 />
                 <span>
                   Loudness normalize (<code className="mono">-16 LUFS</code>)
-                  <span className="check-sub">Keep OFF for delicate whisper dynamics in ASMR</span>
+                  <span className="check-sub">Keep OFF to preserve original quiet-to-loud dynamic range</span>
                 </span>
               </label>
             </div>
@@ -752,7 +752,7 @@ export function EncoderTabs({
               />
               <span>
                 Keep chapter markers
-                <span className="check-sub">Preserves trigger timestamps in ASMR videos</span>
+                <span className="check-sub">Preserves chapter timestamps in videos</span>
               </span>
             </label>
             <label className="check-row">

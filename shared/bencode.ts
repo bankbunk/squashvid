@@ -70,6 +70,21 @@ export interface ParsedTorrent {
   isPrivate: boolean;
   trackerCount: number;
   isV2Only: boolean;
+  infoBytes: Uint8Array;
+}
+
+function bytesToHex(buf: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function computeTorrentInfoHash(parsed: ParsedTorrent): Promise<string> {
+  const algo = parsed.isV2Only ? 'SHA-256' : 'SHA-1';
+  const copy = new Uint8Array(parsed.infoBytes.byteLength);
+  copy.set(parsed.infoBytes);
+  const digest = await crypto.subtle.digest(algo, copy.buffer);
+  return bytesToHex(digest);
 }
 
 function getExt(name: string): string {
@@ -95,14 +110,32 @@ function walkV2FileTree(
 }
 
 export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
-  const [root] = parseAt(bytes, 0);
-  if (!root || typeof root !== 'object' || Array.isArray(root) || root instanceof Uint8Array) {
+  if (bytes.length === 0 || bytes[0] !== 100) {
     throw new Error('Torrent root is not a dictionary');
   }
+  // Parse root dict while capturing exact raw byte slice of the `info` dictionary for canonical info_hash
+  const root: { [key: string]: BencodeValue } = {};
+  let infoStart = -1;
+  let infoEnd = -1;
+  let pos = 1;
+  while (pos < bytes.length && bytes[pos] !== 101) {
+    const [keyRaw, afterKey] = parseAt(bytes, pos);
+    if (!(keyRaw instanceof Uint8Array)) throw new Error('Dict key must be bytes');
+    const key = bytesToString(keyRaw);
+    const valStart = afterKey;
+    const [val, afterVal] = parseAt(bytes, afterKey);
+    if (key === 'info') {
+      infoStart = valStart;
+      infoEnd = afterVal;
+    }
+    root[key] = val;
+    pos = afterVal;
+  }
   const info = root.info;
-  if (!info || typeof info !== 'object' || Array.isArray(info) || info instanceof Uint8Array) {
+  if (!info || typeof info !== 'object' || Array.isArray(info) || info instanceof Uint8Array || infoStart < 0 || infoEnd <= infoStart) {
     throw new Error('Missing torrent info dictionary');
   }
+  const infoBytes = bytes.subarray(infoStart, infoEnd);
   const nameRaw = info['name.utf-8'] ?? info.name;
   const rootName = nameRaw instanceof Uint8Array ? bytesToString(nameRaw) : 'Torrent';
   const isPrivate = info.private === 1;
@@ -152,6 +185,7 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
         id: String(idx + 1),
         name,
         path: `${rootName}/${relPath}`,
+        relPath,
         sizeBytes: len,
         isVideo: VIDEO_EXTENSIONS.has(ext),
         ext,
@@ -176,6 +210,7 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
         id: String(idx + 1),
         name,
         path: ent.parts.length > 1 ? `${rootName}/${relPath}` : relPath,
+        relPath,
         sizeBytes: ent.length,
         isVideo: VIDEO_EXTENSIONS.has(ext),
         ext,
@@ -189,6 +224,7 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
       id: '1',
       name: rootName,
       path: rootName,
+      relPath: rootName,
       sizeBytes: len,
       isVideo: VIDEO_EXTENSIONS.has(ext),
       ext,
@@ -202,5 +238,6 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
     isPrivate,
     trackerCount: trackers.size,
     isV2Only,
+    infoBytes,
   };
 }

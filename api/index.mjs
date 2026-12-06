@@ -406,7 +406,7 @@ var BASE_ENCODER_CONFIG = {
 var BUILTIN_PRESETS = [
   {
     id: "asmr-av1-essential",
-    name: "ASMR AV1 Essential",
+    name: "AV1 Essential",
     description: "SVT-AV1-Essential 10-bit CRF 46 \xB7 P6 (tune=0) + untouched audio copy. ~22% smaller, cleaner shadows & ~1.9\xD7 faster than HEVC.",
     badge: "Recommended",
     estLabel: "~250\u2013380 MB/hr",
@@ -430,7 +430,7 @@ var BUILTIN_PRESETS = [
   },
   {
     id: "asmr-ultra-av1",
-    name: "ASMR AV1 Tiny",
+    name: "AV1 Tiny",
     description: "SVT-AV1-Essential 10-bit CRF 50 \xB7 P5 + untouched audio copy. Maximum squeeze for smallest file sizes.",
     badge: "Smallest",
     estLabel: "~190\u2013300 MB/hr",
@@ -454,8 +454,8 @@ var BUILTIN_PRESETS = [
   },
   {
     id: "asmr-smart-crf",
-    name: "ASMR HEVC CRF",
-    description: "10-bit HEVC (libx265) CRF 28 with dark-scene bias (aq-mode=3) + untouched audio. Best for older iPhones (14 & below).",
+    name: "HEVC 10-bit",
+    description: "10-bit HEVC (libx265) CRF 28 with dark-scene bias (aq-mode=3) + untouched audio. Best for older Apple devices (iPhone 14 & below).",
     badge: "Apple / HEVC",
     estLabel: "~350\u2013550 MB/hr",
     builtIn: true,
@@ -476,79 +476,9 @@ var BUILTIN_PRESETS = [
     }
   },
   {
-    id: "asmr-950k-match",
-    name: "ASMR 950k (PC+)",
-    description: "Matches your HandBrake 950 kbps \xB7 30 fps baseline using 2-pass 10-bit software HEVC for much sharper dark scenes.",
-    badge: "PC Match",
-    estLabel: "~490 MB/hr",
-    builtIn: true,
-    config: {
-      ...BASE_ENCODER_CONFIG,
-      videoCodec: "libx265",
-      bitDepth: 10,
-      rateControl: "abr",
-      bitrateKbps: 950,
-      twoPass: true,
-      encoderPreset: "medium",
-      aqDarkBias: true,
-      maxResolution: "1080",
-      maxFps: "30",
-      fpsMode: "peak",
-      audioCodec: "copy",
-      audioBitrateKbps: 192,
-      container: "mp4"
-    }
-  },
-  {
-    id: "universal-h264",
-    name: "Universal H.264",
-    description: "8-bit H.264 MP4 +faststart. Guaranteed native playback in every browser, TV, and Bunkr preview player.",
-    badge: "Compatible",
-    estLabel: "~520\u2013800 MB/hr",
-    builtIn: true,
-    config: {
-      ...BASE_ENCODER_CONFIG,
-      videoCodec: "libx264",
-      bitDepth: 8,
-      rateControl: "crf",
-      crf: 24,
-      encoderPreset: "medium",
-      aqDarkBias: false,
-      maxResolution: "1080",
-      maxFps: "30",
-      fpsMode: "peak",
-      audioCodec: "copy",
-      audioBitrateKbps: 192,
-      container: "mp4"
-    }
-  },
-  {
-    id: "high-fidelity",
-    name: "High Fidelity",
-    description: "Near-transparent 10-bit HEVC CRF 22, original resolution & FPS, high-bitrate stereo audio for favorites.",
-    badge: "Archive",
-    estLabel: "~0.9\u20131.4 GB/hr",
-    builtIn: true,
-    config: {
-      ...BASE_ENCODER_CONFIG,
-      videoCodec: "libx265",
-      bitDepth: 10,
-      rateControl: "crf",
-      crf: 22,
-      encoderPreset: "medium",
-      aqDarkBias: true,
-      maxResolution: "source",
-      maxFps: "source",
-      fpsMode: "peak",
-      audioCodec: "copy",
-      audioBitrateKbps: 256,
-      container: "mp4"
-    }
-  },
-  {
     id: "mobile-720p",
     name: "Mobile 720p",
-    description: "Compact 720p 30 fps HEVC 10-bit with crisp stereo audio \u2014 great for phone storage & fast downloads.",
+    description: "Compact 720p 30 fps HEVC 10-bit with original audio copy \u2014 great for phone storage & fast downloads.",
     badge: "Tiny",
     estLabel: "~200\u2013310 MB/hr",
     builtIn: true,
@@ -571,7 +501,7 @@ var BUILTIN_PRESETS = [
   {
     id: "audio-only",
     name: "Audio Only",
-    description: "Strips video completely for pure ASMR listening. Converts in seconds with minimal Actions minutes.",
+    description: "Strips video completely and extracts clean audio. Converts in seconds with minimal Actions minutes.",
     badge: "Instant",
     estLabel: "~65\u201385 MB/hr",
     builtIn: true,
@@ -877,8 +807,8 @@ function hydrateJobRow(row, files) {
     eta_sec: row.eta_sec !== null && row.eta_sec !== void 0 ? Number(row.eta_sec) : null,
     current_file_index: Number(row.current_file_index || 0),
     total_files_count: Number(row.total_files_count || 1),
-    preset_id: String(row.preset_id || "asmr-smart-crf"),
-    preset_name: String(row.preset_name || "ASMR Smart CRF"),
+    preset_id: String(row.preset_id || "asmr-av1-essential"),
+    preset_name: String(row.preset_name || "AV1 Essential"),
     config: { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) },
     album_id: row.album_id ?? null,
     album_name: row.album_name ?? null,
@@ -1076,6 +1006,16 @@ function parseAt(buf, pos) {
   }
   throw new Error(`Unexpected bencode byte 0x${ch.toString(16)} at offset ${pos}`);
 }
+function bytesToHex(buf) {
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function computeTorrentInfoHash(parsed) {
+  const algo = parsed.isV2Only ? "SHA-256" : "SHA-1";
+  const copy = new Uint8Array(parsed.infoBytes.byteLength);
+  copy.set(parsed.infoBytes);
+  const digest = await crypto.subtle.digest(algo, copy.buffer);
+  return bytesToHex(digest);
+}
 function getExt(name) {
   const dot = name.lastIndexOf(".");
   return dot >= 0 ? name.slice(dot).toLowerCase() : "";
@@ -1093,14 +1033,31 @@ function walkV2FileTree(tree, prefix, out) {
   }
 }
 function parseTorrentBytes(bytes) {
-  const [root] = parseAt(bytes, 0);
-  if (!root || typeof root !== "object" || Array.isArray(root) || root instanceof Uint8Array) {
+  if (bytes.length === 0 || bytes[0] !== 100) {
     throw new Error("Torrent root is not a dictionary");
   }
+  const root = {};
+  let infoStart = -1;
+  let infoEnd = -1;
+  let pos = 1;
+  while (pos < bytes.length && bytes[pos] !== 101) {
+    const [keyRaw, afterKey] = parseAt(bytes, pos);
+    if (!(keyRaw instanceof Uint8Array)) throw new Error("Dict key must be bytes");
+    const key = bytesToString(keyRaw);
+    const valStart = afterKey;
+    const [val, afterVal] = parseAt(bytes, afterKey);
+    if (key === "info") {
+      infoStart = valStart;
+      infoEnd = afterVal;
+    }
+    root[key] = val;
+    pos = afterVal;
+  }
   const info = root.info;
-  if (!info || typeof info !== "object" || Array.isArray(info) || info instanceof Uint8Array) {
+  if (!info || typeof info !== "object" || Array.isArray(info) || info instanceof Uint8Array || infoStart < 0 || infoEnd <= infoStart) {
     throw new Error("Missing torrent info dictionary");
   }
+  const infoBytes = bytes.subarray(infoStart, infoEnd);
   const nameRaw = info["name.utf-8"] ?? info.name;
   const rootName = nameRaw instanceof Uint8Array ? bytesToString(nameRaw) : "Torrent";
   const isPrivate = info.private === 1;
@@ -1139,6 +1096,7 @@ function parseTorrentBytes(bytes) {
         id: String(idx + 1),
         name,
         path: `${rootName}/${relPath}`,
+        relPath,
         sizeBytes: len,
         isVideo: VIDEO_EXTENSIONS.has(ext),
         ext
@@ -1156,6 +1114,7 @@ function parseTorrentBytes(bytes) {
         id: String(idx + 1),
         name,
         path: ent.parts.length > 1 ? `${rootName}/${relPath}` : relPath,
+        relPath,
         sizeBytes: ent.length,
         isVideo: VIDEO_EXTENSIONS.has(ext),
         ext
@@ -1169,6 +1128,7 @@ function parseTorrentBytes(bytes) {
       id: "1",
       name: rootName,
       path: rootName,
+      relPath: rootName,
       sizeBytes: len,
       isVideo: VIDEO_EXTENSIONS.has(ext),
       ext
@@ -1180,7 +1140,8 @@ function parseTorrentBytes(bytes) {
     files,
     isPrivate,
     trackerCount: trackers.size,
-    isV2Only
+    isV2Only,
+    infoBytes
   };
 }
 
@@ -4791,6 +4752,123 @@ async function reassignSingleJobAlbum(env, jobId, album) {
 }
 
 // functions/api/[[route]].ts
+function expandSelectedIndexSet(expr) {
+  if (!expr || expr === "all") return null;
+  const out = /* @__PURE__ */ new Set();
+  for (const part of String(expr).split(",")) {
+    const t = part.trim();
+    if (!t) continue;
+    if (t.includes("-")) {
+      const [a, b] = t.split("-", 2).map((s) => Number(s.trim()));
+      if (Number.isInteger(a) && Number.isInteger(b) && a > 0 && b >= a && b - a <= 5e3) {
+        for (let i = a; i <= b; i++) out.add(String(i));
+      }
+    } else if (/^\d+$/.test(t)) {
+      out.add(t);
+    }
+  }
+  return out;
+}
+function extractMagnetInfoHash(url) {
+  const m = String(url || "").match(/xt=urn:btih:([a-fA-F0-9]{40}|[A-Z2-7]{32})/i);
+  return m ? m[1].toLowerCase() : null;
+}
+async function annotateTorrentFilesWithHistory(env, infoHash, files) {
+  if (!files.length) return { files, alreadyDoneCount: 0 };
+  const normHash = (infoHash || "").trim().toLowerCase();
+  const { results: jobRows } = await env.DB.prepare(
+    `SELECT id, title, source_url, status, selected_files, input_size_bytes, album_url, config_json, completed_at
+     FROM jobs
+     WHERE source_type IN ('torrent', 'magnet') AND status != 'cancelled'
+     ORDER BY created_at DESC LIMIT 300`
+  ).all();
+  if (!jobRows?.length) return { files, alreadyDoneCount: 0 };
+  const completedIds = jobRows.filter((r) => r.status === "completed").map((r) => String(r.id));
+  const filesByJob = /* @__PURE__ */ new Map();
+  for (let i = 0; i < completedIds.length; i += 40) {
+    const slice = completedIds.slice(i, i + 40);
+    const ph = slice.map(() => "?").join(",");
+    const { results: fRows } = await env.DB.prepare(
+      `SELECT job_id, original_name, file_name, url, album_url FROM job_files WHERE job_id IN (${ph})`
+    ).bind(...slice).all();
+    for (const fr of fRows || []) {
+      const list = filesByJob.get(fr.job_id) || [];
+      list.push(fr);
+      filesByJob.set(fr.job_id, list);
+    }
+  }
+  const rankOf = (s) => s === "completed" ? 3 : s === "active" ? 2 : 1;
+  const parsedJobs = jobRows.map((r) => {
+    const cfg = safeJsonParse(r.config_json, {});
+    const jHash = (cfg.torrentInfoHash || extractMagnetInfoHash(String(r.source_url || "")) || "").toLowerCase();
+    const rawStatus = String(r.status || "queued");
+    const normStatus = rawStatus === "completed" ? "completed" : rawStatus === "failed" ? "failed" : "active";
+    const selSet = expandSelectedIndexSet(r.selected_files);
+    const selNames = new Set((cfg.torrentSelectedNames || []).map((n) => String(n).toLowerCase()));
+    const outFiles = filesByJob.get(String(r.id)) || [];
+    const outByOrig = /* @__PURE__ */ new Map();
+    for (const ofr of outFiles) {
+      if (ofr.original_name) outByOrig.set(ofr.original_name.toLowerCase(), { url: ofr.url, album_url: ofr.album_url });
+      if (ofr.file_name) outByOrig.set(ofr.file_name.toLowerCase(), { url: ofr.url, album_url: ofr.album_url });
+    }
+    return {
+      id: String(r.id),
+      titleLower: String(r.title || "").toLowerCase(),
+      inputBytes: typeof r.input_size_bytes === "number" ? r.input_size_bytes : null,
+      albumUrl: r.album_url ?? null,
+      completedAt: r.completed_at ?? null,
+      status: normStatus,
+      hash: jHash,
+      selSet,
+      selNames,
+      outFiles,
+      outByOrig
+    };
+  });
+  let alreadyDoneCount = 0;
+  const annotated = files.map((f) => {
+    const nameLower = f.name.toLowerCase();
+    const stemLower = nameLower.replace(/\.[^.]+$/, "");
+    let best = null;
+    for (const j of parsedJobs) {
+      let matched = false;
+      let fileUrl = null;
+      let albUrl = j.albumUrl;
+      const byOrig = j.outByOrig.get(nameLower);
+      if (byOrig) {
+        fileUrl = byOrig.url;
+        if (byOrig.album_url) albUrl = byOrig.album_url;
+      }
+      if (normHash && j.hash && j.hash === normHash) {
+        if (byOrig || j.selNames.has(nameLower) || j.selSet === null || j.selSet.has(f.id)) {
+          matched = true;
+        }
+      } else {
+        if (byOrig) {
+          matched = true;
+        } else if ((j.titleLower === nameLower || stemLower.length >= 10 && j.titleLower === stemLower) && (!j.inputBytes || !f.sizeBytes || Math.abs(j.inputBytes - f.sizeBytes) <= Math.max(2e6, f.sizeBytes * 0.02))) {
+          matched = true;
+        }
+      }
+      if (matched) {
+        const cand = {
+          status: j.status,
+          jobId: j.id,
+          url: fileUrl || (j.outFiles.length === 1 ? j.outFiles[0].url : null),
+          albumUrl: albUrl,
+          completedAt: j.completedAt
+        };
+        if (!best || rankOf(cand.status) > rankOf(best.status)) {
+          best = cand;
+          if (best.status === "completed" && best.url) break;
+        }
+      }
+    }
+    if (best?.status === "completed") alreadyDoneCount++;
+    return best ? { ...f, history: best } : f;
+  });
+  return { files: annotated, alreadyDoneCount };
+}
 function withCookie(resp, cookieHeader) {
   if (!cookieHeader) return resp;
   const headers = new Headers(resp.headers);
@@ -5988,6 +6066,8 @@ var onRequest = async (ctx) => {
       }
       if (bytes.byteLength > 4e6) return errorJson(".torrent file must be under 4 MB");
       const parsed = parseTorrentBytes(bytes);
+      const infoHash = await computeTorrentInfoHash(parsed);
+      const { files: annotatedFiles, alreadyDoneCount } = await annotateTorrentFilesWithHistory(env, infoHash, parsed.files);
       const id = randomId("insp");
       const safeTorrentUri = `torrent://${id}/${encodeURIComponent(fileName)}`;
       const ts = nowIso();
@@ -6005,10 +6085,12 @@ var onRequest = async (ctx) => {
             title: parsed.name,
             status: "ready",
             total_size_bytes: parsed.totalSizeBytes,
+            info_hash: infoHash,
+            already_done_count: alreadyDoneCount,
             is_private: parsed.isPrivate,
             tracker_count: parsed.trackerCount,
             is_v2_only: parsed.isV2Only,
-            files: parsed.files
+            files: annotatedFiles
           }
         }),
         slidingCookie
@@ -6059,6 +6141,10 @@ var onRequest = async (ctx) => {
           row.error_message = "Inspection timed out after 11 minutes.";
         }
       }
+      const rawFiles = safeJsonParse(row.files_json, []);
+      const isTorInsp = row.source_type === "torrent" || row.source_type === "magnet";
+      const inspHash = isTorInsp ? extractMagnetInfoHash(String(row.source_url || "")) : null;
+      const histRes = isTorInsp && row.status === "ready" && rawFiles.length > 0 ? await annotateTorrentFilesWithHistory(env, inspHash, rawFiles) : { files: rawFiles, alreadyDoneCount: 0 };
       return withCookie(
         json({
           ok: true,
@@ -6069,8 +6155,10 @@ var onRequest = async (ctx) => {
             title: row.title,
             status: row.status,
             total_size_bytes: row.total_size_bytes,
+            info_hash: inspHash,
+            already_done_count: histRes.alreadyDoneCount,
             error_message: row.error_message,
-            files: safeJsonParse(row.files_json, []),
+            files: histRes.files,
             created_at: row.created_at
           }
         }),
@@ -6181,10 +6269,16 @@ var onRequest = async (ctx) => {
           }
         }
         const hasFileNames = Object.keys(cleanFileNames).length > 0;
+        const cleanInfoHash = typeof item.torrentInfoHash === "string" && /^[a-fA-F0-9]{32,64}$/.test(item.torrentInfoHash.trim()) ? item.torrentInfoHash.trim().toLowerCase() : void 0;
+        const cleanSelNames = Array.isArray(item.torrentSelectedNames) ? item.torrentSelectedNames.map((n) => String(n || "").trim().slice(0, 240)).filter(Boolean).slice(0, 200) : void 0;
         const itemConfig = {
           ...config,
           ...itemCustomName ? { customName: itemCustomName } : {},
-          ...hasFileNames ? { fileNames: cleanFileNames } : {}
+          ...hasFileNames ? { fileNames: cleanFileNames } : {},
+          ...cleanInfoHash ? { torrentInfoHash: cleanInfoHash } : {},
+          ...cleanSelNames?.length ? { torrentSelectedNames: cleanSelNames } : {},
+          ...typeof item.torrentNoCompress === "boolean" ? { torrentNoCompress: item.torrentNoCompress } : {},
+          ...typeof item.torrentBundleNonVideo === "boolean" ? { torrentBundleNonVideo: item.torrentBundleNonVideo } : {}
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId("j");

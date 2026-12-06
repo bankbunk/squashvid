@@ -870,6 +870,7 @@ def enforce_size_limit(
     bunkr_max_bytes: int = BUNKR_SAFE_MAX_BYTES,
     already_capped: bool = False,
     progress_cb: EncodeProgressFn | None = None,
+    delete_source: bool = True,
 ) -> list[str]:
     """Ensure every output file fits under Bunkr's safe max size limit."""
     size = os.path.getsize(output_path)
@@ -901,7 +902,8 @@ def enforce_size_limit(
         os.makedirs(split_dir, exist_ok=True)
         zip_target = os.path.join(split_dir, f"{stem}.zip")
         subprocess.run(["zip", "-0", "-j", "-s", "1850m", zip_target, output_path], check=True)
-        os.remove(output_path)
+        if delete_source:
+            os.remove(output_path)
         parts = sorted(os.path.join(split_dir, f) for f in os.listdir(split_dir) if os.path.isfile(os.path.join(split_dir, f)))
         return parts
 
@@ -928,7 +930,8 @@ def enforce_size_limit(
         subprocess.run(cmd, check=True)
         parts = sorted(os.path.join(part_dir, f) for f in os.listdir(part_dir) if os.path.isfile(os.path.join(part_dir, f)))
         if parts and all(os.path.getsize(p) <= bunkr_max_bytes for p in parts):
-            os.remove(output_path)
+            if delete_source:
+                os.remove(output_path)
             return parts
         shutil.rmtree(part_dir, ignore_errors=True)
         num_parts += 1
@@ -938,5 +941,6 @@ def enforce_size_limit(
     os.makedirs(split_dir, exist_ok=True)
     zip_target = os.path.join(split_dir, f"{stem}.zip")
     subprocess.run(["zip", "-0", "-j", "-s", "1850m", zip_target, output_path], check=True)
-    os.remove(output_path)
+    if delete_source:
+        os.remove(output_path)
     return sorted(os.path.join(split_dir, f) for f in os.listdir(split_dir) if os.path.isfile(os.path.join(split_dir, f)))

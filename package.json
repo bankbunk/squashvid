@@ -10,7 +10,9 @@
     "typecheck": "tsc -b --noEmit"
   },
   "dependencies": {
+    "@oddbird/popover-polyfill": "^0.7.3",
     "input-switch-polyfill": "^1.12.0",
+    "interestfor": "^1.0.14",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

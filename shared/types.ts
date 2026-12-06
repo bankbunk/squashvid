@@ -94,6 +94,15 @@ export type AudioCodec = 'aac' | 'libopus' | 'flac' | 'copy' | 'none';
 export type OverLimitPolicy = 'reencode_1900' | 'split_video' | 'split_zip';
 export type NonVideoPolicy = 'skip' | 'upload_as_is';
 export type AlbumMode = 'none' | 'existing' | 'create_new' | 'auto_per_batch';
+export type TorrentPackMode = 'streaming' | 'balanced' | 'parallel';
+
+export interface TorrentFileHistoryItem {
+  status: 'completed' | 'active' | 'failed';
+  jobId: string;
+  url?: string | null;
+  albumUrl?: string | null;
+  completedAt?: string | null;
+}
 
 export interface EncoderConfig {
   // Video tab
@@ -151,6 +160,10 @@ export interface EncoderConfig {
   userAgent: string;
   sourceOverride: SourceType;
   torrentWarp?: boolean; // Route BitTorrent/magnet traffic through isolated Free Cloudflare WARP inside runner
+  torrentNoCompress?: boolean; // Direct Leech: upload torrent files raw without FFmpeg encoding (lossless split if >1950 MB)
+  torrentBundleNonVideo?: boolean; // Bundle selected non-video torrent files into one .zip archive
+  torrentInfoHash?: string; // Canonical BitTorrent info_hash for automatic per-file duplicate tagging
+  torrentSelectedNames?: string[]; // Exact original filenames included in this job for duplicate tagging
   delivery?: DeliveryMode;
   tgMeta?: TelegramSourceMeta;
 }
@@ -301,12 +314,14 @@ export interface InspectedFileItem {
   id: string;
   name: string;
   path: string;
+  relPath?: string;
   sizeBytes?: number | null;
   durationSec?: number | null;
   resolution?: string | null;
   isVideo: boolean;
   ext: string;
   directUrl?: string;
+  history?: TorrentFileHistoryItem | null;
 }
 
 export interface PreflightItemResult {

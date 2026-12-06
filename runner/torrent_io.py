@@ -577,6 +577,310 @@ class QBittorrentSession:
                 pass
         return dict(self._last_stats)
 
+    def add_torrent(self, target: str, paused: bool = False) -> str:
+        """Add a .torrent file or magnet URI to the running qBittorrent instance and return its hash."""
+        add_data: dict[str, str] = {
+            "savepath": self.download_dir,
+            "autoTMM": "false",
+            "contentLayout": "Original",
+        }
+        if paused:
+            add_data["paused"] = "true"
+            add_data["stopped"] = "true"
+
+        if os.path.isfile(target):
+            with open(target, "rb") as fh:
+                resp = self._http.post(
+                    f"{self.base_url}/api/v2/torrents/add",
+                    data=add_data,
+                    files={"torrents": ("target.torrent", fh.read(), "application/x-bittorrent")},
+                    timeout=30.0,
+                )
+        else:
+            add_data["urls"] = target
+            resp = self._http.post(
+                f"{self.base_url}/api/v2/torrents/add",
+                data=add_data,
+                timeout=30.0,
+            )
+        if resp.status_code != 200 or "fails" in resp.text.lower():
+            raise RuntimeError(f"qBittorrent rejected torrent (HTTP {resp.status_code}: {resp.text[:160]})")
+
+        t_hash: str | None = None
+        for _ in range(30):
+            info_r = self._http.get(f"{self.base_url}/api/v2/torrents/info", timeout=10.0)
+            if info_r.status_code == 200 and info_r.json():
+                t_hash = str(info_r.json()[0]["hash"])
+                break
+            time.sleep(0.5)
+        if not t_hash:
+            raise RuntimeError("qBittorrent added torrent but hash did not appear.")
+        self.torrent_hash = t_hash
+
+        if not self.is_private:
+            try:
+                self._http.post(
+                    f"{self.base_url}/api/v2/torrents/addTrackers",
+                    data={"hash": t_hash, "urls": "\n".join(PUBLIC_TRACKERS)},
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+        return t_hash
+
+    def download_selection(
+        self,
+        wanted_1based: set[int] | None = None,
+        progress_cb: ProgressFn | None = None,
+        cancel_check: Callable[[], None] | None = None,
+        label_prefix: str = "",
+    ) -> list[str]:
+        """Download selected 1-based file indices (or all if None) with strict WARP mid-download watchdog."""
+        if not self.torrent_hash:
+            raise RuntimeError("No active torrent hash in qBittorrent session.")
+        t_hash = self.torrent_hash
+        needs_file_filter = bool(wanted_1based)
+        applied_selection = False
+        started_at = time.monotonic()
+        last_progress_at = started_at
+        last_bytes = -1
+        last_warp_check_at = started_at
+        consec_warp_fail = 0
+        first_fatal_tracker_err_at: float | None = None
+        reannounce_marks = [45.0, 120.0]
+        reannounce_idx = 0
+        stall_limit_sec = 420.0
+        tracker_err_limit_sec = 150.0
+        prefix_s = f"{label_prefix} " if label_prefix else ""
+
+        while True:
+            if cancel_check:
+                cancel_check()
+            if self.proc is None or self.proc.poll() is not None:
+                raise RuntimeError("qbittorrent-nox terminated unexpectedly during download.")
+
+            route_suffix = f" · {self.warp_tunnel.label}" if (self.warp_tunnel and self.warp_tunnel.active) else ""
+
+            ir = self._http.get(f"{self.base_url}/api/v2/torrents/info", params={"hashes": t_hash}, timeout=10.0)
+            ir.raise_for_status()
+            arr = ir.json()
+            if not arr:
+                raise RuntimeError("Torrent disappeared from qBittorrent.")
+            t = arr[0]
+
+            state = str(t.get("state") or "")
+            if state in ("error", "missingFiles"):
+                raise RuntimeError(f"qBittorrent local error (state={state}).")
+
+            # Apply selective file priority once metadata is ready
+            if not applied_selection and state != "metaDL":
+                fr = self._http.get(f"{self.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=10.0)
+                if fr.status_code == 200 and fr.json():
+                    q_files = fr.json()
+                    if needs_file_filter and len(q_files) > 1:
+                        assert wanted_1based is not None
+                        unwanted = [str(f["index"]) for f in q_files if (int(f["index"]) + 1) not in wanted_1based]
+                        wanted_ids = [str(f["index"]) for f in q_files if (int(f["index"]) + 1) in wanted_1based]
+                        if unwanted:
+                            self._http.post(
+                                f"{self.base_url}/api/v2/torrents/filePrio",
+                                data={"hash": t_hash, "id": "|".join(unwanted), "priority": "0"},
+                                timeout=10.0,
+                            )
+                        if wanted_ids:
+                            self._http.post(
+                                f"{self.base_url}/api/v2/torrents/filePrio",
+                                data={"hash": t_hash, "id": "|".join(wanted_ids), "priority": "1"},
+                                timeout=10.0,
+                            )
+                    self._start_or_resume(t_hash)
+                    applied_selection = True
+                    time.sleep(0.8)
+                    continue
+
+            # Query tracker details
+            tr_list: list[dict[str, Any]] = []
+            try:
+                tr_r = self._http.get(f"{self.base_url}/api/v2/torrents/trackers", params={"hash": t_hash}, timeout=6.0)
+                if tr_r.status_code == 200:
+                    tr_list = tr_r.json() or []
+            except Exception:
+                pass
+            max_seeds, max_leech, tracker_err, tracker_ok = _summarize_qbt_trackers(tr_list, self.known_secrets)
+
+            # Query file-level progress for accurate multi-wave completion & progress
+            q_files_cur: list[dict[str, Any]] = []
+            try:
+                fr_cur = self._http.get(f"{self.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=6.0)
+                if fr_cur.status_code == 200:
+                    q_files_cur = fr_cur.json() or []
+            except Exception:
+                pass
+
+            dl_ever = int(t.get("downloaded") or 0)
+            rate_dl = float(t.get("dlspeed") or 0.0)
+            rate_up = float(t.get("upspeed") or 0.0)
+            amount_left = int(t.get("amount_left") or 0)
+            size_sel = int(t.get("size") or 0)
+            peers_conn = int(t.get("num_seeds") or 0) + int(t.get("num_leechs") or 0)
+            seeds_conn = int(t.get("num_seeds") or 0)
+            eta_raw = int(t.get("eta") or -1)
+            eta = eta_raw if (0 < eta_raw < 8_640_000) else None
+
+            if wanted_1based and q_files_cur:
+                w_entries = [f for f in q_files_cur if (int(f.get("index", -1)) + 1) in wanted_1based]
+                w_total = sum(int(f.get("size") or 0) for f in w_entries)
+                w_done = sum(int(f.get("size") or 0) * float(f.get("progress") or 0.0) for f in w_entries)
+                pct = (w_done / max(1, w_total)) * 100.0 if w_total > 0 else float(t.get("progress") or 0.0) * 100.0
+                wave_files_done = bool(w_entries) and all(float(f.get("progress") or 0.0) >= 0.9999 for f in w_entries)
+                wave_bytes_key = int(w_done)
+            else:
+                pct = float(t.get("progress") or 0.0) * 100.0
+                wave_files_done = False
+                wave_bytes_key = dl_ever
+
+            now = time.monotonic()
+            if wave_bytes_key > last_bytes or rate_dl > 0:
+                last_bytes = wave_bytes_key
+                last_progress_at = now
+                first_fatal_tracker_err_at = None
+
+            # Strict mid-download WARP health watchdog: pause -> rotate keys -> resume without losing progress!
+            if self.warp_tunnel is not None and self.warp_tunnel.active:
+                need_probe = (now - last_warp_check_at >= 35.0) or (rate_dl <= 0 and (now - last_progress_at) >= 25.0 and (now - last_warp_check_at) >= 12.0)
+                if need_probe:
+                    last_warp_check_at = now
+                    if self.warp_tunnel.check_health():
+                        consec_warp_fail = 0
+                    else:
+                        consec_warp_fail += 1
+                        print(f"[warp] mid-download health check failed ({consec_warp_fail}/2)", flush=True)
+                        if consec_warp_fail >= 2:
+                            self._stop_or_pause(t_hash)
+                            self.warp_tunnel.rotate_and_reconnect(
+                                progress_cb=progress_cb,
+                                cancel_check=cancel_check,
+                            )
+                            consec_warp_fail = 0
+                            last_warp_check_at = time.monotonic()
+                            last_progress_at = last_warp_check_at
+                            self._start_or_resume(t_hash)
+                            self.reannounce()
+                            time.sleep(1.0)
+                            continue
+
+            # Tracker-safe early reannounce on small/slow swarms (libtorrent enforces min_interval automatically)
+            elapsed = now - started_at
+            if reannounce_idx < len(reannounce_marks) and elapsed >= reannounce_marks[reannounce_idx]:
+                reannounce_idx += 1
+                if applied_selection and state != "metaDL" and peers_conn <= 1 and rate_dl < 150_000 and max_seeds > peers_conn:
+                    self.reannounce()
+
+            # Completion check!
+            is_complete = (
+                applied_selection
+                and state != "metaDL"
+                and (
+                    wave_files_done
+                    or (
+                        size_sel > 0
+                        and (amount_left == 0 or pct >= 99.99 or state in ("uploading", "stalledUP", "pausedUP", "stoppedUP", "queuedUP", "forcedUP"))
+                    )
+                )
+            )
+            if is_complete:
+                if progress_cb:
+                    progress_cb(100.0, _fmt_speed(rate_dl) if rate_dl > 0 else None, 0, f"{prefix_s}Torrent download complete")
+                break
+
+            if progress_cb:
+                if state == "metaDL":
+                    progress_cb(0.0, f"{peers_conn} peers{route_suffix}", None, f"Fetching magnet metadata ({peers_conn} peers)...")
+                elif state in ("checkingDL", "checkingUP", "checkingResumeData"):
+                    progress_cb(pct, None, None, f"{prefix_s}Verifying torrent files ({pct:.0f}%)")
+                elif rate_dl <= 0:
+                    seed_txt = f"{max_seeds} seeds" if max_seeds >= 0 else "tracker pending"
+                    if tracker_err and (now - started_at) > 15:
+                        lbl = f"{prefix_s}Waiting for tracker ({tracker_err[:60]})"
+                    else:
+                        lbl = f"{prefix_s}Connecting to peers ({peers_conn} peers · {seed_txt}{route_suffix})"
+                    progress_cb(pct, f"0 B/s · {peers_conn} peers{route_suffix}", None, lbl)
+                else:
+                    peer_info = f"{seeds_conn}/{peers_conn} peers"
+                    if max_seeds >= 0:
+                        peer_info += f" · {max_seeds} seeds"
+                    if self.is_private and rate_up >= 50_000:
+                        peer_info += f" · ↑{_fmt_speed(rate_up)}"
+                    progress_cb(pct, f"{_fmt_speed(rate_dl)} · {peer_info}{route_suffix}", eta, f"{prefix_s}Downloading ({pct:.0f}%)")
+
+            if tracker_err and not tracker_ok and dl_ever == 0 and peers_conn == 0:
+                if first_fatal_tracker_err_at is None:
+                    first_fatal_tracker_err_at = now
+                elif (now - first_fatal_tracker_err_at) >= tracker_err_limit_sec:
+                    raise RuntimeError(f"Tracker error: {tracker_err}")
+
+            stalled_for = now - last_progress_at
+            if state == "metaDL" and stalled_for >= 180.0:
+                raise RuntimeError("Magnet metadata timed out after 3m (no active peers reached).")
+            if stalled_for >= stall_limit_sec:
+                detail = f"Tracker: {tracker_err}" if tracker_err else (
+                    f"tracker reported {max_seeds} seeds, {max_leech} leechers" if max_seeds >= 0 else "no seeders reachable"
+                )
+                raise RuntimeError(f"Torrent stalled at {pct:.1f}% for 7m ({detail}{route_suffix}).")
+
+            time.sleep(2.0)
+
+        # Collect ONLY wanted files from this selection/wave so boundary-piece stubs are never processed
+        fr_final = self._http.get(f"{self.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=10.0)
+        q_files = fr_final.json() if fr_final.status_code == 200 else []
+        selected_paths: list[str] = []
+        for f in q_files:
+            idx1 = int(f.get("index", -1)) + 1
+            if wanted_1based is not None:
+                if idx1 not in wanted_1based:
+                    continue
+            elif int(f.get("priority") or 0) <= 0:
+                continue
+            rel = str(f.get("name") or "")
+            if not rel:
+                continue
+            full = os.path.abspath(os.path.join(self.download_dir, rel))
+            if os.path.isfile(full) and os.path.getsize(full) > 0:
+                selected_paths.append(full)
+
+        if not selected_paths and not wanted_1based:
+            ir_end = self._http.get(f"{self.base_url}/api/v2/torrents/info", params={"hashes": t_hash}, timeout=10.0)
+            if ir_end.status_code == 200 and ir_end.json():
+                cp = str(ir_end.json()[0].get("content_path") or "")
+                if cp and os.path.isfile(cp) and os.path.getsize(cp) > 0:
+                    selected_paths.append(os.path.abspath(cp))
+
+        if not selected_paths:
+            raise RuntimeError("Torrent wave finished but no selected files were found on disk.")
+        return selected_paths
+
+    def release_wave_files(self, wanted_1based: set[int], file_paths: list[str]) -> None:
+        """Pause briefly, deprioritize completed wave files, and delete raw data to reclaim SSD before next wave."""
+        if self.torrent_hash and self.proc is not None and self.proc.poll() is None:
+            self._stop_or_pause(self.torrent_hash)
+            time.sleep(0.5)
+            ids0 = [str(i - 1) for i in sorted(wanted_1based) if i >= 1]
+            if ids0:
+                try:
+                    self._http.post(
+                        f"{self.base_url}/api/v2/torrents/filePrio",
+                        data={"hash": self.torrent_hash, "id": "|".join(ids0), "priority": "0"},
+                        timeout=10.0,
+                    )
+                except Exception:
+                    pass
+        for p in file_paths:
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
     def close(self, delete_data: bool = False) -> dict[str, Any]:
         """Stop torrent cleanly (sends event=stopped to tracker!) and shut down qbittorrent-nox."""
         final_stats = self.get_stats()
@@ -678,6 +982,7 @@ def _download_via_qbittorrent(
     keep_private_seeding: bool,
     warp_tunnel: Any = None,
     stats_out: dict[str, Any] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[list[str], QBittorrentSession | None]:
     session = QBittorrentSession(
         work_dir=work_dir,
@@ -687,222 +992,16 @@ def _download_via_qbittorrent(
         known_secrets=known_secrets,
         warp_tunnel=warp_tunnel,
     )
-    route_suffix = f" · {warp_tunnel.label}" if (warp_tunnel and warp_tunnel.active) else ""
     keep_alive = False
     try:
         session.start()
-        needs_file_filter = bool(selected_files and selected_files != "all")
-        add_data: dict[str, str] = {
-            "savepath": os.path.abspath(out_dir),
-            "autoTMM": "false",
-            "contentLayout": "Original",
-        }
-        if needs_file_filter and meta is not None and int(meta.get("all_files_raw_count") or 1) > 1:
-            add_data["paused"] = "true"
-            add_data["stopped"] = "true"
-
-        if os.path.isfile(target):
-            with open(target, "rb") as fh:
-                resp = session._http.post(
-                    f"{session.base_url}/api/v2/torrents/add",
-                    data=add_data,
-                    files={"torrents": ("target.torrent", fh.read(), "application/x-bittorrent")},
-                    timeout=30.0,
-                )
-        else:
-            add_data["urls"] = target
-            resp = session._http.post(
-                f"{session.base_url}/api/v2/torrents/add",
-                data=add_data,
-                timeout=30.0,
-            )
-        if resp.status_code != 200 or "fails" in resp.text.lower():
-            raise RuntimeError(f"qBittorrent rejected torrent (HTTP {resp.status_code}: {resp.text[:160]})")
-
-        # Wait up to 15s for the added torrent hash to appear in /torrents/info
-        t_hash: str | None = None
-        for _ in range(30):
-            info_r = session._http.get(f"{session.base_url}/api/v2/torrents/info", timeout=10.0)
-            if info_r.status_code == 200 and info_r.json():
-                t_hash = str(info_r.json()[0]["hash"])
-                break
-            time.sleep(0.5)
-        if not t_hash:
-            raise RuntimeError("qBittorrent added torrent but hash did not appear.")
-        session.torrent_hash = t_hash
-
-        # Append public trackers ONLY on non-private torrents/magnets
-        if not is_private:
-            try:
-                session._http.post(
-                    f"{session.base_url}/api/v2/torrents/addTrackers",
-                    data={"hash": t_hash, "urls": "\n".join(PUBLIC_TRACKERS)},
-                    timeout=10.0,
-                )
-            except Exception:
-                pass
-
-        applied_selection = not needs_file_filter
-        started_at = time.monotonic()
-        last_progress_at = started_at
-        last_bytes = -1
-        first_fatal_tracker_err_at: float | None = None
-        reannounce_marks = [45.0, 120.0]
-        reannounce_idx = 0
-        stall_limit_sec = 420.0
-        tracker_err_limit_sec = 150.0
-        wanted_1based = expand_index_set(selected_files) if needs_file_filter and selected_files else set()
-
-        while True:
-            if session.proc is None or session.proc.poll() is not None:
-                raise RuntimeError("qbittorrent-nox terminated unexpectedly during download.")
-
-            ir = session._http.get(f"{session.base_url}/api/v2/torrents/info", params={"hashes": t_hash}, timeout=10.0)
-            ir.raise_for_status()
-            arr = ir.json()
-            if not arr:
-                raise RuntimeError("Torrent disappeared from qBittorrent.")
-            t = arr[0]
-
-            state = str(t.get("state") or "")
-            if state in ("error", "missingFiles"):
-                raise RuntimeError(f"qBittorrent local error (state={state}).")
-
-            # Apply selective file priority once metadata is ready
-            if not applied_selection and state != "metaDL":
-                fr = session._http.get(f"{session.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=10.0)
-                if fr.status_code == 200 and fr.json():
-                    q_files = fr.json()
-                    if len(q_files) > 1 and wanted_1based:
-                        unwanted = [str(f["index"]) for f in q_files if (int(f["index"]) + 1) not in wanted_1based]
-                        wanted_ids = [str(f["index"]) for f in q_files if (int(f["index"]) + 1) in wanted_1based]
-                        if unwanted:
-                            session._http.post(
-                                f"{session.base_url}/api/v2/torrents/filePrio",
-                                data={"hash": t_hash, "id": "|".join(unwanted), "priority": "0"},
-                                timeout=10.0,
-                            )
-                        if wanted_ids:
-                            session._http.post(
-                                f"{session.base_url}/api/v2/torrents/filePrio",
-                                data={"hash": t_hash, "id": "|".join(wanted_ids), "priority": "1"},
-                                timeout=10.0,
-                            )
-                    session._start_or_resume(t_hash)
-                    applied_selection = True
-                    time.sleep(1.0)
-                    continue
-
-            # Query tracker details
-            tr_list: list[dict[str, Any]] = []
-            try:
-                tr_r = session._http.get(f"{session.base_url}/api/v2/torrents/trackers", params={"hash": t_hash}, timeout=6.0)
-                if tr_r.status_code == 200:
-                    tr_list = tr_r.json() or []
-            except Exception:
-                pass
-            max_seeds, max_leech, tracker_err, tracker_ok = _summarize_qbt_trackers(tr_list, known_secrets)
-
-            dl_ever = int(t.get("downloaded") or 0)
-            rate_dl = float(t.get("dlspeed") or 0.0)
-            rate_up = float(t.get("upspeed") or 0.0)
-            amount_left = int(t.get("amount_left") or 0)
-            size_sel = int(t.get("size") or 0)
-            pct = float(t.get("progress") or 0.0) * 100.0
-            peers_conn = int(t.get("num_seeds") or 0) + int(t.get("num_leechs") or 0)
-            seeds_conn = int(t.get("num_seeds") or 0)
-            eta_raw = int(t.get("eta") or -1)
-            eta = eta_raw if (0 < eta_raw < 8_640_000) else None
-
-            now = time.monotonic()
-            if dl_ever > last_bytes or rate_dl > 0:
-                last_bytes = dl_ever
-                last_progress_at = now
-                first_fatal_tracker_err_at = None
-
-            # Tracker-safe early reannounce on small/slow swarms (libtorrent enforces min_interval automatically)
-            elapsed = now - started_at
-            if (
-                reannounce_idx < len(reannounce_marks)
-                and elapsed >= reannounce_marks[reannounce_idx]
-            ):
-                reannounce_idx += 1
-                if applied_selection and state != "metaDL" and peers_conn <= 1 and rate_dl < 150_000 and max_seeds > peers_conn:
-                    session.reannounce()
-
-            # Completion check!
-            is_complete = (
-                applied_selection
-                and state != "metaDL"
-                and size_sel > 0
-                and (amount_left == 0 or pct >= 99.99 or state in ("uploading", "stalledUP", "pausedUP", "stoppedUP", "queuedUP", "forcedUP"))
-            )
-            if is_complete:
-                if progress_cb:
-                    progress_cb(100.0, _fmt_speed(rate_dl) if rate_dl > 0 else None, 0, "Torrent download complete")
-                break
-
-            if progress_cb:
-                if state == "metaDL":
-                    progress_cb(0.0, f"{peers_conn} peers{route_suffix}", None, f"Fetching magnet metadata ({peers_conn} peers)...")
-                elif state in ("checkingDL", "checkingUP", "checkingResumeData"):
-                    progress_cb(pct, None, None, f"Verifying torrent files ({pct:.0f}%)")
-                elif rate_dl <= 0:
-                    seed_txt = f"{max_seeds} seeds" if max_seeds >= 0 else "tracker pending"
-                    if tracker_err and (now - started_at) > 15:
-                        lbl = f"Waiting for tracker ({tracker_err[:60]})"
-                    else:
-                        lbl = f"Connecting to peers ({peers_conn} peers · {seed_txt}{route_suffix})"
-                    progress_cb(pct, f"0 B/s · {peers_conn} peers{route_suffix}", None, lbl)
-                else:
-                    peer_info = f"{seeds_conn}/{peers_conn} peers"
-                    if max_seeds >= 0:
-                        peer_info += f" · {max_seeds} seeds"
-                    if is_private and rate_up >= 50_000:
-                        peer_info += f" · ↑{_fmt_speed(rate_up)}"
-                    progress_cb(pct, f"{_fmt_speed(rate_dl)} · {peer_info}{route_suffix}", eta, f"Downloading ({pct:.0f}%)")
-
-            if tracker_err and not tracker_ok and dl_ever == 0 and peers_conn == 0:
-                if first_fatal_tracker_err_at is None:
-                    first_fatal_tracker_err_at = now
-                elif (now - first_fatal_tracker_err_at) >= tracker_err_limit_sec:
-                    raise RuntimeError(f"Tracker error: {tracker_err}")
-
-            stalled_for = now - last_progress_at
-            if state == "metaDL" and stalled_for >= 180.0:
-                raise RuntimeError("Magnet metadata timed out after 3m (no active peers reached).")
-            if stalled_for >= stall_limit_sec:
-                detail = f"Tracker: {tracker_err}" if tracker_err else (
-                    f"tracker reported {max_seeds} seeds, {max_leech} leechers" if max_seeds >= 0 else "no seeders reachable"
-                )
-                raise RuntimeError(f"Torrent stalled at {pct:.1f}% for 7m ({detail}{route_suffix}).")
-
-            time.sleep(2.0)
-
-        # Collect ONLY wanted files (priority > 0) so boundary-piece stubs are never encoded!
-        fr_final = session._http.get(f"{session.base_url}/api/v2/torrents/files", params={"hash": t_hash}, timeout=10.0)
-        q_files = fr_final.json() if fr_final.status_code == 200 else []
-        selected_paths: list[str] = []
-        for f in q_files:
-            if int(f.get("priority") or 0) <= 0:
-                continue
-            rel = str(f.get("name") or "")
-            if not rel:
-                continue
-            full = os.path.abspath(os.path.join(out_dir, rel))
-            if os.path.isfile(full) and os.path.getsize(full) > 0:
-                selected_paths.append(full)
-
-        if not selected_paths:
-            # Fallback to content_path if single-file layout
-            ir_end = session._http.get(f"{session.base_url}/api/v2/torrents/info", params={"hashes": t_hash}, timeout=10.0)
-            if ir_end.status_code == 200 and ir_end.json():
-                cp = str(ir_end.json()[0].get("content_path") or "")
-                if cp and os.path.isfile(cp) and os.path.getsize(cp) > 0:
-                    selected_paths.append(os.path.abspath(cp))
-
-        if not selected_paths:
-            raise RuntimeError("Torrent finished but no selected files were found on disk.")
+        session.add_torrent(target, paused=bool(selected_files and selected_files != "all" and meta is not None and int(meta.get("all_files_raw_count") or 1) > 1))
+        wanted_1based = expand_index_set(selected_files) if (selected_files and selected_files != "all") else None
+        selected_paths = session.download_selection(
+            wanted_1based=wanted_1based,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
 
         snap = session.get_stats()
         if stats_out is not None:
@@ -930,6 +1029,103 @@ def _download_via_qbittorrent(
             session.close(delete_data=False)
 
 
+def plan_torrent_waves(
+    meta_files: list[dict[str, Any]],
+    selected_files: str | None = None,
+    small_threshold_bytes: int = 200_000_000,
+    small_wave_max_bytes: int = 2_000_000_000,
+    small_wave_max_files: int = 80,
+) -> list[dict[str, Any]]:
+    """Partition selected torrent files into storage-safe sequential waves for 1 Streaming Runner.
+
+    - Small files (<200 MB, e.g. screenshots/subtitles/docs) are grouped into compact wave(s).
+    - Large files (>=200 MB, e.g. 5-10 GB TV episodes or movies) get 1 file per wave so peak SSD
+      usage stays bounded by a single file + its encode/split output at a time.
+    """
+    wanted = expand_index_set(selected_files) if (selected_files and selected_files != "all") else None
+    chosen = [f for f in meta_files if wanted is None or int(f["id"]) in wanted]
+    if not chosen:
+        return []
+
+    small = [f for f in chosen if int(f.get("sizeBytes") or 0) < small_threshold_bytes]
+    big = [f for f in chosen if int(f.get("sizeBytes") or 0) >= small_threshold_bytes]
+
+    waves: list[dict[str, Any]] = []
+    # Small files first so quick galleries/extras finish & upload in seconds
+    if small:
+        cur: list[dict[str, Any]] = []
+        cur_bytes = 0
+        for sf in small:
+            sz = int(sf.get("sizeBytes") or 0)
+            if cur and (cur_bytes + sz > small_wave_max_bytes or len(cur) >= small_wave_max_files):
+                waves.append({
+                    "ids": {int(x["id"]) for x in cur},
+                    "files": cur,
+                    "bytes": cur_bytes,
+                })
+                cur = []
+                cur_bytes = 0
+            cur.append(sf)
+            cur_bytes += sz
+        if cur:
+            waves.append({
+                "ids": {int(x["id"]) for x in cur},
+                "files": cur,
+                "bytes": cur_bytes,
+            })
+
+    for bf in big:
+        waves.append({
+            "ids": {int(bf["id"])},
+            "files": [bf],
+            "bytes": int(bf.get("sizeBytes") or 0),
+        })
+    return waves
+
+
+def open_torrent_wave_session(
+    target: str,
+    out_dir: str,
+    work_dir: str,
+    is_private: bool,
+    known_secrets: list[str],
+    keep_private_seeding: bool = True,
+    use_warp: bool = True,
+    progress_cb: ProgressFn | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> QBittorrentSession:
+    """Start a single warm qBittorrent + strict-WARP session ready for multi-wave streaming downloads."""
+    if not _ensure_qbittorrent_nox():
+        raise RuntimeError("qbittorrent-nox is required for streaming wave mode.")
+    warp_tunnel = None
+    if use_warp:
+        from warp_net import WarpTunnel
+
+        tunnel = WarpTunnel()
+        try:
+            tunnel.start_strict(progress_cb=progress_cb, cancel_check=cancel_check)
+        except Exception:
+            tunnel.close()
+            raise
+        warp_tunnel = tunnel
+
+    session = QBittorrentSession(
+        work_dir=work_dir,
+        download_dir=out_dir,
+        is_private=is_private,
+        keep_seeding=(is_private and keep_private_seeding),
+        known_secrets=known_secrets,
+        warp_tunnel=warp_tunnel,
+    )
+    try:
+        session.start()
+        session.add_torrent(target, paused=True)
+        return session
+    except Exception:
+        session.close(delete_data=False)
+        raise
+
+
 def download_torrent_smart(
     target: str,
     out_dir: str,
@@ -939,8 +1135,9 @@ def download_torrent_smart(
     keep_private_seeding: bool = True,
     use_warp: bool = True,
     stats_out: dict[str, Any] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[list[str], Any]:
-    """Download a .torrent file or magnet URI via qBittorrent-nox (libtorrent 2.0) with optional isolated WARP."""
+    """Download a .torrent file or magnet URI via qBittorrent-nox with strict WARP kill-switch."""
     is_local_torrent = os.path.isfile(target)
     meta: dict[str, Any] | None = None
     known_secrets: list[str] = []
@@ -961,13 +1158,13 @@ def download_torrent_smart(
         if use_warp:
             from warp_net import WarpTunnel
 
-            if progress_cb:
-                progress_cb(0.0, None, None, "Connecting Cloudflare WARP tunnel...")
             tunnel = WarpTunnel()
-            if tunnel.start():
-                warp_tunnel = tunnel
-            else:
+            try:
+                tunnel.start_strict(progress_cb=progress_cb, cancel_check=cancel_check)
+            except Exception:
                 tunnel.close()
+                raise
+            warp_tunnel = tunnel
         return _download_via_qbittorrent(
             target=target,
             out_dir=out_dir,
@@ -980,6 +1177,12 @@ def download_torrent_smart(
             keep_private_seeding=keep_private_seeding,
             warp_tunnel=warp_tunnel,
             stats_out=stats_out,
+            cancel_check=cancel_check,
+        )
+
+    if use_warp:
+        raise RuntimeError(
+            "Strict WARP kill-switch blocked un-proxied aria2c fallback (qbittorrent-nox unavailable)."
         )
 
     files = _download_via_aria2_fallback(
@@ -999,19 +1202,24 @@ def resolve_magnet_via_transmission(
     out_dir: str,
     timeout_sec: int = 180,
     use_warp: bool = True,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve a magnet URI's file list cleanly via qbittorrent-nox (supports uTP + DHT + PEX + BT v2 + WARP)."""
+    """Resolve a magnet URI's file list cleanly via qbittorrent-nox (supports uTP + DHT + PEX + BT v2 + strict WARP)."""
     if not _ensure_qbittorrent_nox():
+        if use_warp:
+            raise RuntimeError("Strict WARP kill-switch blocked un-proxied magnet fallback.")
         return None
     warp_tunnel = None
     if use_warp:
         from warp_net import WarpTunnel
 
         tunnel = WarpTunnel()
-        if tunnel.start():
-            warp_tunnel = tunnel
-        else:
+        try:
+            tunnel.start_strict(cancel_check=cancel_check, max_wait_sec=300.0)
+        except Exception:
             tunnel.close()
+            raise
+        warp_tunnel = tunnel
     session = QBittorrentSession(
         work_dir=out_dir,
         download_dir=out_dir,

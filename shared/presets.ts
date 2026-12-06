@@ -1,4 +1,4 @@
-import type { AppSettings, ComposerSavedState, EncoderConfig, InspectedFileItem, PresetDefinition } from './types.ts';
+import type { AppSettings, ComposerSavedState, EncoderConfig, InspectedFileItem, PresetDefinition, TorrentPackMode } from './types.ts';
 
 export const BASE_ENCODER_CONFIG: EncoderConfig = {
   videoCodec: 'libsvtav1',
@@ -57,7 +57,7 @@ export const BASE_ENCODER_CONFIG: EncoderConfig = {
 export const BUILTIN_PRESETS: PresetDefinition[] = [
   {
     id: 'asmr-av1-essential',
-    name: 'ASMR AV1 Essential',
+    name: 'AV1 Essential',
     description: 'SVT-AV1-Essential 10-bit CRF 46 · P6 (tune=0) + untouched audio copy. ~22% smaller, cleaner shadows & ~1.9× faster than HEVC.',
     badge: 'Recommended',
     estLabel: '~250–380 MB/hr',
@@ -81,7 +81,7 @@ export const BUILTIN_PRESETS: PresetDefinition[] = [
   },
   {
     id: 'asmr-ultra-av1',
-    name: 'ASMR AV1 Tiny',
+    name: 'AV1 Tiny',
     description: 'SVT-AV1-Essential 10-bit CRF 50 · P5 + untouched audio copy. Maximum squeeze for smallest file sizes.',
     badge: 'Smallest',
     estLabel: '~190–300 MB/hr',
@@ -105,8 +105,8 @@ export const BUILTIN_PRESETS: PresetDefinition[] = [
   },
   {
     id: 'asmr-smart-crf',
-    name: 'ASMR HEVC CRF',
-    description: '10-bit HEVC (libx265) CRF 28 with dark-scene bias (aq-mode=3) + untouched audio. Best for older iPhones (14 & below).',
+    name: 'HEVC 10-bit',
+    description: '10-bit HEVC (libx265) CRF 28 with dark-scene bias (aq-mode=3) + untouched audio. Best for older Apple devices (iPhone 14 & below).',
     badge: 'Apple / HEVC',
     estLabel: '~350–550 MB/hr',
     builtIn: true,
@@ -127,79 +127,9 @@ export const BUILTIN_PRESETS: PresetDefinition[] = [
     },
   },
   {
-    id: 'asmr-950k-match',
-    name: 'ASMR 950k (PC+)',
-    description: 'Matches your HandBrake 950 kbps · 30 fps baseline using 2-pass 10-bit software HEVC for much sharper dark scenes.',
-    badge: 'PC Match',
-    estLabel: '~490 MB/hr',
-    builtIn: true,
-    config: {
-      ...BASE_ENCODER_CONFIG,
-      videoCodec: 'libx265',
-      bitDepth: 10,
-      rateControl: 'abr',
-      bitrateKbps: 950,
-      twoPass: true,
-      encoderPreset: 'medium',
-      aqDarkBias: true,
-      maxResolution: '1080',
-      maxFps: '30',
-      fpsMode: 'peak',
-      audioCodec: 'copy',
-      audioBitrateKbps: 192,
-      container: 'mp4',
-    },
-  },
-  {
-    id: 'universal-h264',
-    name: 'Universal H.264',
-    description: '8-bit H.264 MP4 +faststart. Guaranteed native playback in every browser, TV, and Bunkr preview player.',
-    badge: 'Compatible',
-    estLabel: '~520–800 MB/hr',
-    builtIn: true,
-    config: {
-      ...BASE_ENCODER_CONFIG,
-      videoCodec: 'libx264',
-      bitDepth: 8,
-      rateControl: 'crf',
-      crf: 24,
-      encoderPreset: 'medium',
-      aqDarkBias: false,
-      maxResolution: '1080',
-      maxFps: '30',
-      fpsMode: 'peak',
-      audioCodec: 'copy',
-      audioBitrateKbps: 192,
-      container: 'mp4',
-    },
-  },
-  {
-    id: 'high-fidelity',
-    name: 'High Fidelity',
-    description: 'Near-transparent 10-bit HEVC CRF 22, original resolution & FPS, high-bitrate stereo audio for favorites.',
-    badge: 'Archive',
-    estLabel: '~0.9–1.4 GB/hr',
-    builtIn: true,
-    config: {
-      ...BASE_ENCODER_CONFIG,
-      videoCodec: 'libx265',
-      bitDepth: 10,
-      rateControl: 'crf',
-      crf: 22,
-      encoderPreset: 'medium',
-      aqDarkBias: true,
-      maxResolution: 'source',
-      maxFps: 'source',
-      fpsMode: 'peak',
-      audioCodec: 'copy',
-      audioBitrateKbps: 256,
-      container: 'mp4',
-    },
-  },
-  {
     id: 'mobile-720p',
     name: 'Mobile 720p',
-    description: 'Compact 720p 30 fps HEVC 10-bit with crisp stereo audio — great for phone storage & fast downloads.',
+    description: 'Compact 720p 30 fps HEVC 10-bit with original audio copy — great for phone storage & fast downloads.',
     badge: 'Tiny',
     estLabel: '~200–310 MB/hr',
     builtIn: true,
@@ -222,7 +152,7 @@ export const BUILTIN_PRESETS: PresetDefinition[] = [
   {
     id: 'audio-only',
     name: 'Audio Only',
-    description: 'Strips video completely for pure ASMR listening. Converts in seconds with minimal Actions minutes.',
+    description: 'Strips video completely and extracts clean audio. Converts in seconds with minimal Actions minutes.',
     badge: 'Instant',
     estLabel: '~65–85 MB/hr',
     builtIn: true,
@@ -365,17 +295,78 @@ export function packFilesIntoRunners(
   allFiles: InspectedFileItem[],
   selectedIds: Set<string>,
   smallThresholdBytes = SMALL_FILE_THRESHOLD_BYTES,
-): { groups: PackedRunnerGroup[]; smallGroupedTotal: number } {
+  opts?: { mode?: TorrentPackMode; noCompress?: boolean },
+): { groups: PackedRunnerGroup[]; smallGroupedTotal: number; maxSingleFileBytes: number; streamingWarning?: string } {
   const selected = allFiles.filter((f) => selectedIds.has(f.id));
-  if (selected.length === 0) return { groups: [], smallGroupedTotal: 0 };
+  if (selected.length === 0) return { groups: [], smallGroupedTotal: 0, maxSingleFileBytes: 0 };
+  const maxSingleFileBytes = selected.reduce((m, f) => Math.max(m, f.sizeBytes || 0), 0);
+  const totalSelBytes = selected.reduce((a, f) => a + (f.sizeBytes || 0), 0);
+  const mode: TorrentPackMode = opts?.mode || 'parallel';
+  const noCompress = Boolean(opts?.noCompress);
+
   if (selected.length === 1) {
     const f = selected[0];
     return {
       groups: [{ files: [f], totalBytes: f.sizeBytes ?? null, groupedSmallCount: 0 }],
       smallGroupedTotal: 0,
+      maxSingleFileBytes,
     };
   }
 
+  // 1. Streaming Runner (1 runner processes files wave-by-wave, deleting each completed wave from SSD)
+  if (mode === 'streaming') {
+    const bigVidCount = selected.filter((f) => f.isVideo && (f.sizeBytes || 0) >= smallThresholdBytes).length;
+    let streamingWarning: string | undefined;
+    if (maxSingleFileBytes > 48 * 1024 ** 3) {
+      streamingWarning = 'A single file exceeds ~48 GB runner SSD headroom.';
+    } else if (!noCompress && (bigVidCount >= 5 || totalSelBytes > 20 * 1024 ** 3)) {
+      streamingWarning = `${bigVidCount} large videos in 1 runner may exceed the 5.5h encode timeout — consider Balanced Batches.`;
+    } else if (noCompress && totalSelBytes > 90 * 1024 ** 3) {
+      streamingWarning = 'Over 90 GB in 1 runner may exceed the 5.5h transfer window — consider Balanced Batches.';
+    }
+    return {
+      groups: [{ files: selected, totalBytes: totalSelBytes || null, groupedSmallCount: 0 }],
+      smallGroupedTotal: 0,
+      maxSingleFileBytes,
+      streamingWarning,
+    };
+  }
+
+  // 2. Balanced Batches (smart time + size chunking; inside each runner files still stream wave-by-wave!)
+  if (mode === 'balanced') {
+    const maxBatchBytes = noCompress ? 24 * 1024 ** 3 : 12 * 1024 ** 3;
+    const maxBigVideos = noCompress ? 12 : 3;
+    const maxFilesPerRunner = noCompress ? 80 : 30;
+    const groups: PackedRunnerGroup[] = [];
+    let cur: InspectedFileItem[] = [];
+    let curBytes = 0;
+    let curBigVids = 0;
+
+    for (const f of selected) {
+      const sz = f.sizeBytes || 0;
+      const isBigVid = f.isVideo && sz >= smallThresholdBytes;
+      if (
+        cur.length > 0 &&
+        (curBytes + sz > maxBatchBytes ||
+          (isBigVid && curBigVids >= maxBigVideos) ||
+          cur.length >= maxFilesPerRunner)
+      ) {
+        groups.push({ files: cur, totalBytes: curBytes || null, groupedSmallCount: 0 });
+        cur = [];
+        curBytes = 0;
+        curBigVids = 0;
+      }
+      cur.push(f);
+      curBytes += sz;
+      if (isBigVid) curBigVids += 1;
+    }
+    if (cur.length > 0) {
+      groups.push({ files: cur, totalBytes: curBytes || null, groupedSmallCount: 0 });
+    }
+    return { groups, smallGroupedTotal: 0, maxSingleFileBytes };
+  }
+
+  // 3. Max Parallel (1 dedicated runner per large file; small <200 MB files grouped together)
   const big: InspectedFileItem[] = [];
   const small: InspectedFileItem[] = [];
   for (const f of selected) {
@@ -395,7 +386,6 @@ export function packFilesIntoRunners(
   let smallGroupedTotal = 0;
 
   if (small.length === 1 && groups.length > 0) {
-    // Piggyback a single tiny file onto the smallest big runner (staying well under 6 GB/IP cap)
     let bestIdx = -1;
     let bestSize = Infinity;
     for (let i = 0; i < groups.length; i++) {
@@ -414,7 +404,6 @@ export function packFilesIntoRunners(
       groups.push({ files: [small[0]], totalBytes: small[0].sizeBytes ?? null, groupedSmallCount: 0 });
     }
   } else if (small.length > 0) {
-    // Greedy pack small files (<200 MB) in original order
     let curFiles: InspectedFileItem[] = [];
     let curBytes = 0;
     for (const sf of small) {
@@ -445,5 +434,5 @@ export function packFilesIntoRunners(
     }
   }
 
-  return { groups, smallGroupedTotal };
+  return { groups, smallGroupedTotal, maxSingleFileBytes };
 }

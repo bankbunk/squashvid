@@ -70,15 +70,158 @@ import {
   DEFAULT_COMPOSER_STATE,
   MAX_PARALLEL_RUNNERS,
 } from '../../shared/presets.ts';
-import { parseTorrentBytes } from '../../shared/bencode.ts';
+import { computeTorrentInfoHash, parseTorrentBytes } from '../../shared/bencode.ts';
 import type {
   AppSettings,
   ComposerSavedState,
   EncoderConfig,
+  InspectedFileItem,
   JobFileRecord,
   PresetDefinition,
   SourceType,
+  TorrentFileHistoryItem,
 } from '../../shared/types.ts';
+
+function expandSelectedIndexSet(expr?: string | null): Set<string> | null {
+  if (!expr || expr === 'all') return null;
+  const out = new Set<string>();
+  for (const part of String(expr).split(',')) {
+    const t = part.trim();
+    if (!t) continue;
+    if (t.includes('-')) {
+      const [a, b] = t.split('-', 2).map((s) => Number(s.trim()));
+      if (Number.isInteger(a) && Number.isInteger(b) && a > 0 && b >= a && b - a <= 5000) {
+        for (let i = a; i <= b; i++) out.add(String(i));
+      }
+    } else if (/^\d+$/.test(t)) {
+      out.add(t);
+    }
+  }
+  return out;
+}
+
+function extractMagnetInfoHash(url: string): string | null {
+  const m = String(url || '').match(/xt=urn:btih:([a-fA-F0-9]{40}|[A-Z2-7]{32})/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+async function annotateTorrentFilesWithHistory(
+  env: Env,
+  infoHash: string | null,
+  files: InspectedFileItem[],
+): Promise<{ files: InspectedFileItem[]; alreadyDoneCount: number }> {
+  if (!files.length) return { files, alreadyDoneCount: 0 };
+  const normHash = (infoHash || '').trim().toLowerCase();
+
+  const { results: jobRows } = await env.DB.prepare(
+    `SELECT id, title, source_url, status, selected_files, input_size_bytes, album_url, config_json, completed_at
+     FROM jobs
+     WHERE source_type IN ('torrent', 'magnet') AND status != 'cancelled'
+     ORDER BY created_at DESC LIMIT 300`,
+  ).all<Record<string, unknown>>();
+  if (!jobRows?.length) return { files, alreadyDoneCount: 0 };
+
+  const completedIds = jobRows.filter((r) => r.status === 'completed').map((r) => String(r.id));
+  const filesByJob = new Map<string, Array<{ original_name: string | null; file_name: string; url: string; album_url: string | null }>>();
+  for (let i = 0; i < completedIds.length; i += 40) {
+    const slice = completedIds.slice(i, i + 40);
+    const ph = slice.map(() => '?').join(',');
+    const { results: fRows } = await env.DB.prepare(
+      `SELECT job_id, original_name, file_name, url, album_url FROM job_files WHERE job_id IN (${ph})`,
+    )
+      .bind(...slice)
+      .all<{ job_id: string; original_name: string | null; file_name: string; url: string; album_url: string | null }>();
+    for (const fr of fRows || []) {
+      const list = filesByJob.get(fr.job_id) || [];
+      list.push(fr);
+      filesByJob.set(fr.job_id, list);
+    }
+  }
+
+  const rankOf = (s: TorrentFileHistoryItem['status']) => (s === 'completed' ? 3 : s === 'active' ? 2 : 1);
+  const parsedJobs = jobRows.map((r) => {
+    const cfg = safeJsonParse<Partial<EncoderConfig>>(r.config_json as string, {});
+    const jHash = (cfg.torrentInfoHash || extractMagnetInfoHash(String(r.source_url || '')) || '').toLowerCase();
+    const rawStatus = String(r.status || 'queued');
+    const normStatus: TorrentFileHistoryItem['status'] =
+      rawStatus === 'completed' ? 'completed' : rawStatus === 'failed' ? 'failed' : 'active';
+    const selSet = expandSelectedIndexSet(r.selected_files as string | null);
+    const selNames = new Set((cfg.torrentSelectedNames || []).map((n) => String(n).toLowerCase()));
+    const outFiles = filesByJob.get(String(r.id)) || [];
+    const outByOrig = new Map<string, { url: string; album_url: string | null }>();
+    for (const ofr of outFiles) {
+      if (ofr.original_name) outByOrig.set(ofr.original_name.toLowerCase(), { url: ofr.url, album_url: ofr.album_url });
+      if (ofr.file_name) outByOrig.set(ofr.file_name.toLowerCase(), { url: ofr.url, album_url: ofr.album_url });
+    }
+    return {
+      id: String(r.id),
+      titleLower: String(r.title || '').toLowerCase(),
+      inputBytes: typeof r.input_size_bytes === 'number' ? r.input_size_bytes : null,
+      albumUrl: (r.album_url as string | null) ?? null,
+      completedAt: (r.completed_at as string | null) ?? null,
+      status: normStatus,
+      hash: jHash,
+      selSet,
+      selNames,
+      outFiles,
+      outByOrig,
+    };
+  });
+
+  let alreadyDoneCount = 0;
+  const annotated = files.map((f) => {
+    const nameLower = f.name.toLowerCase();
+    const stemLower = nameLower.replace(/\.[^.]+$/, '');
+    let best: TorrentFileHistoryItem | null = null;
+
+    for (const j of parsedJobs) {
+      let matched = false;
+      let fileUrl: string | null = null;
+      let albUrl: string | null = j.albumUrl;
+
+      const byOrig = j.outByOrig.get(nameLower);
+      if (byOrig) {
+        fileUrl = byOrig.url;
+        if (byOrig.album_url) albUrl = byOrig.album_url;
+      }
+
+      if (normHash && j.hash && j.hash === normHash) {
+        if (byOrig || j.selNames.has(nameLower) || j.selSet === null || j.selSet.has(f.id)) {
+          matched = true;
+        }
+      } else {
+        // Legacy match for jobs completed before info_hash tracking existed
+        if (byOrig) {
+          matched = true;
+        } else if (
+          (j.titleLower === nameLower || (stemLower.length >= 10 && j.titleLower === stemLower)) &&
+          (!j.inputBytes || !f.sizeBytes || Math.abs(j.inputBytes - f.sizeBytes) <= Math.max(2_000_000, f.sizeBytes * 0.02))
+        ) {
+          matched = true;
+        }
+      }
+
+      if (matched) {
+        const cand: TorrentFileHistoryItem = {
+          status: j.status,
+          jobId: j.id,
+          url: fileUrl || (j.outFiles.length === 1 ? j.outFiles[0].url : null),
+          albumUrl: albUrl,
+          completedAt: j.completedAt,
+        };
+        if (!best || rankOf(cand.status) > rankOf(best.status)) {
+          best = cand;
+          if (best.status === 'completed' && best.url) break;
+        }
+      }
+    }
+
+    if (best?.status === 'completed') alreadyDoneCount++;
+    return best ? { ...f, history: best } : f;
+  });
+
+  return { files: annotated, alreadyDoneCount };
+}
 
 function withCookie(resp: Response, cookieHeader: string | null): Response {
   if (!cookieHeader) return resp;
@@ -1578,6 +1721,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       }
       if (bytes.byteLength > 4_000_000) return errorJson('.torrent file must be under 4 MB');
       const parsed = parseTorrentBytes(bytes);
+      const infoHash = await computeTorrentInfoHash(parsed);
+      const { files: annotatedFiles, alreadyDoneCount } = await annotateTorrentFilesWithHistory(env, infoHash, parsed.files);
       const id = randomId('insp');
       const safeTorrentUri = `torrent://${id}/${encodeURIComponent(fileName)}`;
       const ts = nowIso();
@@ -1597,10 +1742,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             title: parsed.name,
             status: 'ready',
             total_size_bytes: parsed.totalSizeBytes,
+            info_hash: infoHash,
+            already_done_count: alreadyDoneCount,
             is_private: parsed.isPrivate,
             tracker_count: parsed.trackerCount,
             is_v2_only: parsed.isV2Only,
-            files: parsed.files,
+            files: annotatedFiles,
           },
         }),
         slidingCookie,
@@ -1672,6 +1819,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           row.error_message = 'Inspection timed out after 11 minutes.';
         }
       }
+      const rawFiles = safeJsonParse<InspectedFileItem[]>(row.files_json as string, []);
+      const isTorInsp = row.source_type === 'torrent' || row.source_type === 'magnet';
+      const inspHash = isTorInsp ? extractMagnetInfoHash(String(row.source_url || '')) : null;
+      const histRes =
+        isTorInsp && row.status === 'ready' && rawFiles.length > 0
+          ? await annotateTorrentFilesWithHistory(env, inspHash, rawFiles)
+          : { files: rawFiles, alreadyDoneCount: 0 };
       return withCookie(
         json({
           ok: true,
@@ -1682,8 +1836,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             title: row.title,
             status: row.status,
             total_size_bytes: row.total_size_bytes,
+            info_hash: inspHash,
+            already_done_count: histRes.alreadyDoneCount,
             error_message: row.error_message,
-            files: safeJsonParse(row.files_json as string, []),
+            files: histRes.files,
             created_at: row.created_at,
           },
         }),
@@ -1761,6 +1917,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           knownSizeBytes?: number | null;
           customName?: string;
           fileNames?: Record<string, string>;
+          torrentInfoHash?: string;
+          torrentSelectedNames?: string[];
+          torrentNoCompress?: boolean;
+          torrentBundleNonVideo?: boolean;
         }>;
         presetId?: string;
         presetName?: string;
@@ -1835,10 +1995,21 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           }
         }
         const hasFileNames = Object.keys(cleanFileNames).length > 0;
+        const cleanInfoHash =
+          typeof item.torrentInfoHash === 'string' && /^[a-fA-F0-9]{32,64}$/.test(item.torrentInfoHash.trim())
+            ? item.torrentInfoHash.trim().toLowerCase()
+            : undefined;
+        const cleanSelNames = Array.isArray(item.torrentSelectedNames)
+          ? item.torrentSelectedNames.map((n) => String(n || '').trim().slice(0, 240)).filter(Boolean).slice(0, 200)
+          : undefined;
         const itemConfig: EncoderConfig & { fileNames?: Record<string, string> } = {
           ...config,
           ...(itemCustomName ? { customName: itemCustomName } : {}),
           ...(hasFileNames ? { fileNames: cleanFileNames } : {}),
+          ...(cleanInfoHash ? { torrentInfoHash: cleanInfoHash } : {}),
+          ...(cleanSelNames?.length ? { torrentSelectedNames: cleanSelNames } : {}),
+          ...(typeof item.torrentNoCompress === 'boolean' ? { torrentNoCompress: item.torrentNoCompress } : {}),
+          ...(typeof item.torrentBundleNonVideo === 'boolean' ? { torrentBundleNonVideo: item.torrentBundleNonVideo } : {}),
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId('j');

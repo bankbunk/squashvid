@@ -29,6 +29,20 @@ import { SettingsView } from './components/SettingsView.tsx';
 
 type NavPage = 'compress' | 'jobs' | 'vault' | 'settings';
 
+const VALID_PAGES = new Set<NavPage>(['compress', 'jobs', 'vault', 'settings']);
+const TAB_STORAGE_KEY = 'squash_active_tab';
+
+function readInitialPage(): NavPage {
+  if (typeof window === 'undefined') return 'compress';
+  const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase() as NavPage;
+  if (VALID_PAGES.has(hash)) return hash;
+  try {
+    const saved = window.sessionStorage.getItem(TAB_STORAGE_KEY) as NavPage | null;
+    if (saved && VALID_PAGES.has(saved)) return saved;
+  } catch { /* ignore */ }
+  return 'compress';
+}
+
 interface ToastItem {
   id: number;
   msg: string;
@@ -51,7 +65,26 @@ const EMPTY_STATS: DashboardStats = {
 export function App() {
   const [authState, setAuthState] = useState<'checking' | 'anon' | 'authed'>('checking');
   const [appName, setAppName] = useState('Squash');
-  const [page, setPage] = useState<NavPage>('compress');
+  const [page, setPage] = useState<NavPage>(readInitialPage);
+
+  useEffect(() => {
+    const targetHash = `#${page}`;
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash);
+    }
+    try {
+      window.sessionStorage.setItem(TAB_STORAGE_KEY, page);
+    } catch { /* ignore */ }
+  }, [page]);
+
+  useEffect(() => {
+    const onHash = () => {
+      const h = window.location.hash.replace(/^#\/?/, '').toLowerCase() as NavPage;
+      if (VALID_PAGES.has(h)) setPage(h);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [composerState, setComposerState] = useState<ComposerSavedState>(DEFAULT_COMPOSER_STATE);

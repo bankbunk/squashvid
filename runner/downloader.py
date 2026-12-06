@@ -642,7 +642,13 @@ def _run_ytdlp(
     return files
 
 
-def resolve_torrent_metadata(url: str, out_dir: str, timeout_sec: int = 180, use_warp: bool = True) -> str:
+def resolve_torrent_metadata(
+    url: str,
+    out_dir: str,
+    timeout_sec: int = 180,
+    use_warp: bool = True,
+    cancel_check: Callable[[], None] | None = None,
+) -> str:
     """Resolve a magnet URI or HTTP .torrent URL into a local .torrent file path."""
     os.makedirs(out_dir, exist_ok=True)
     low = url.strip().lower()
@@ -651,12 +657,16 @@ def resolve_torrent_metadata(url: str, out_dir: str, timeout_sec: int = 180, use
     if low.startswith("magnet:"):
         from torrent_io import resolve_magnet_via_transmission
 
-        tx_res = resolve_magnet_via_transmission(url, out_dir, timeout_sec=timeout_sec, use_warp=use_warp)
+        tx_res = resolve_magnet_via_transmission(
+            url, out_dir, timeout_sec=timeout_sec, use_warp=use_warp, cancel_check=cancel_check
+        )
         if tx_res and tx_res.get("torrent_b64"):
             dest = os.path.join(out_dir, "magnet_resolved.torrent")
             with open(dest, "wb") as fh:
                 fh.write(base64.b64decode(tx_res["torrent_b64"]))
             return dest
+        if use_warp:
+            raise RuntimeError("Magnet metadata resolution timed out under strict WARP kill-switch (no direct fallback).")
         # Fallback to aria2c metadata fetch
         _ensure_apt_tool("aria2c", "aria2")
         cmd = [
@@ -857,6 +867,7 @@ def download_source(
             raise RuntimeError("Cached .torrent file was not found; please re-upload the .torrent file.")
         use_warp = bool(config.get("torrentWarp", True)) if isinstance(config, dict) else True
         t_stats: dict[str, Any] = {}
+        cancel_fn = (lambda: webhook_client.check_cancelled()) if (webhook_client is not None and hasattr(webhook_client, "check_cancelled")) else None
         downloaded, seed_sess = download_torrent_smart(
             target=target,
             out_dir=raw_dir,
@@ -866,6 +877,7 @@ def download_source(
             keep_private_seeding=True,
             use_warp=use_warp,
             stats_out=t_stats,
+            cancel_check=cancel_fn,
         )
         if runtime_ctx is not None:
             if t_stats:

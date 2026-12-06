@@ -107,6 +107,8 @@ export interface InspectionResponse {
   title: string;
   status: 'queued' | 'running' | 'ready' | 'failed';
   total_size_bytes?: number | null;
+  info_hash?: string | null;
+  already_done_count?: number;
   is_private?: boolean;
   tracker_count?: number;
   is_v2_only?: boolean;
@@ -205,6 +207,10 @@ export const api = {
       knownSizeBytes?: number | null;
       customName?: string;
       fileNames?: Record<string, string>;
+      torrentInfoHash?: string;
+      torrentSelectedNames?: string[];
+      torrentNoCompress?: boolean;
+      torrentBundleNonVideo?: boolean;
     }>;
     presetId: string;
     presetName: string;

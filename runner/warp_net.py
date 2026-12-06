@@ -1,16 +1,20 @@
-"""Isolated Free Cloudflare WARP tunnel for BitTorrent traffic only.
+"""Isolated Free Cloudflare WARP tunnel with strict zero-leak kill-switch & self-healing key rotation.
 
 Primary mode ("netns"):
   - Registers an ephemeral Free Cloudflare WARP WireGuard profile via the official client API.
   - Creates an isolated Linux network namespace (`ip netns`) with a kernel WireGuard interface
     (`wg`) whose encrypted UDP socket stays in the host namespace while all traffic inside the
-    namespace routes 100% through Cloudflare WARP (both TCP and UDP/uTP!).
+    namespace routes 100% through Cloudflare WARP (both TCP and UDP/uTP).
   - Bridges only a point-to-point /30 veth link for local qBittorrent WebUI API calls.
-  - Leaves the GitHub Actions runner, FFmpeg, webhooks, Bunkr, and Telegram completely untouched.
+  - Kernel-level kill-switch: the namespace's ONLY default route is the WireGuard interface,
+    so traffic can never leak to the host network if WARP drops.
+  - Supports live in-place key rotation (`rotate_and_reconnect`) without restarting qBittorrent.
 
 Automatic fallback mode ("socks5"):
   - Installs official `cloudflare-warp` (`warp-cli`) and runs it in `mode proxy` (local SOCKS5
     on 127.0.0.1:41119), scoped strictly to qBittorrent's proxy settings.
+  - Supports full identity/key rotation (`registration delete` + `registration new` + `connect`)
+    on the exact same SOCKS5 port without losing downloaded torrent progress.
 """
 
 from __future__ import annotations
@@ -18,7 +22,6 @@ from __future__ import annotations
 import base64
 import datetime
 import getpass
-import json
 import os
 import random
 import re
@@ -27,7 +30,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 import requests
 from cryptography.hazmat.primitives import serialization
@@ -41,20 +44,26 @@ WARP_API_HEADERS = {
     "CF-Client-Version": "a-6.11-2223",
     "Content-Type": "application/json; charset=UTF-8",
 }
-WARP_FALLBACK_ENDPOINT = "162.159.192.1:2408"
+WARP_FALLBACK_IPS = ("162.159.192.1", "162.159.193.1", "162.159.195.1")
+WARP_CANDIDATE_PORTS = (2408, 4500, 500, 1701)
 WARP_PROXY_PORT = 41119
 
 
 def _run_cmd(cmd: list[str], timeout: float = 30.0, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    res = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         errors="replace",
         timeout=timeout,
-        check=check,
+        check=False,
     )
+    if check and res.returncode != 0:
+        err_txt = (res.stderr or res.stdout or "").strip().replace("\n", " | ")[:220]
+        short_cmd = " ".join(cmd[:6])
+        raise RuntimeError(f"`{short_cmd}` exited {res.returncode}" + (f": {err_txt}" if err_txt else ""))
+    return res
 
 
 def _parse_cf_trace(text: str) -> dict[str, str]:
@@ -66,35 +75,59 @@ def _parse_cf_trace(text: str) -> dict[str, str]:
     return out
 
 
-def _resolve_warp_endpoint(peer_cfg: dict[str, Any]) -> str:
+def _resolve_warp_endpoints(peer_cfg: dict[str, Any]) -> list[str]:
+    """Return ordered list of IPv4:port candidate endpoints for Cloudflare WARP WireGuard."""
     ep = peer_cfg.get("endpoint") or {}
-    ports = [int(p) for p in (ep.get("ports") or []) if isinstance(p, (int, float)) and int(p) > 0]
-    port = ports[0] if ports else 2408
+    ports: list[int] = [int(p) for p in (ep.get("ports") or []) if isinstance(p, (int, float)) and int(p) > 0]
+    for p in WARP_CANDIDATE_PORTS:
+        if p not in ports:
+            ports.append(p)
 
+    ips: list[str] = []
     raw_v4 = str(ep.get("v4") or "").strip()
     if raw_v4:
         host_part = raw_v4.rsplit(":", 1)[0] if ":" in raw_v4 else raw_v4
-        port_part = raw_v4.rsplit(":", 1)[1] if ":" in raw_v4 else "0"
-        eff_port = int(port_part) if (port_part.isdigit() and int(port_part) > 0) else port
         if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host_part):
-            return f"{host_part}:{eff_port}"
+            ips.append(host_part)
 
     raw_host = str(ep.get("host") or "").strip()
     if raw_host:
         h = raw_host.rsplit(":", 1)[0] if ":" in raw_host else raw_host
-        p_s = raw_host.rsplit(":", 1)[1] if ":" in raw_host else str(port)
-        eff_port = int(p_s) if (p_s.isdigit() and int(p_s) > 0) else port
         try:
             resolved = socket.gethostbyname(h)
-            if resolved:
-                return f"{resolved}:{eff_port}"
+            if resolved and resolved not in ips:
+                ips.append(resolved)
         except Exception:
             pass
 
-    return WARP_FALLBACK_ENDPOINT
+    for fb in WARP_FALLBACK_IPS:
+        if fb not in ips:
+            ips.append(fb)
+
+    out: list[str] = []
+    # Try primary IP across candidate ports first, then fallback IPs on primary port
+    primary_ip = ips[0]
+    for port in ports[:3]:
+        out.append(f"{primary_ip}:{port}")
+    for ip in ips[1:]:
+        cand = f"{ip}:{ports[0]}"
+        if cand not in out:
+            out.append(cand)
+    return out
 
 
-def register_free_warp() -> dict[str, str]:
+def _resolve_warp_endpoint(peer_cfg: dict[str, Any]) -> str:
+    """Backwards-compatible primary endpoint helper."""
+    ep = peer_cfg.get("endpoint") or {}
+    raw_v4 = str(ep.get("v4") or "").strip()
+    if raw_v4 and ":" in raw_v4:
+        host_part, port_part = raw_v4.rsplit(":", 1)
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host_part) and port_part.isdigit() and int(port_part) > 0:
+            return f"{host_part}:{int(port_part)}"
+    return _resolve_warp_endpoints(peer_cfg)[0]
+
+
+def register_free_warp() -> dict[str, Any]:
     """Register a fresh Free Cloudflare WARP WireGuard credential set in pure Python."""
     priv = X25519PrivateKey.generate()
     priv_b64 = base64.b64encode(
@@ -154,12 +187,14 @@ def register_free_warp() -> dict[str, str]:
                 continue
 
             peer0 = peers[0]
+            endpoints = _resolve_warp_endpoints(peer0)
             return {
                 "private_key": priv_b64,
                 "peer_public_key": str(peer0["public_key"]),
                 "v4": str(addrs["v4"]).split("/")[0],
                 "v6": str(addrs.get("v6") or "").split("/")[0],
-                "endpoint": _resolve_warp_endpoint(peer0),
+                "endpoint": endpoints[0],
+                "endpoints": endpoints,
             }
         except Exception as exc:
             last_err = f"{ver}: {exc}"
@@ -189,7 +224,7 @@ def _ensure_cloudflare_warp_cli() -> bool:
         return True
     if os.name != "posix":
         return False
-    print("[warp] installing official cloudflare-warp CLI fallback...", flush=True)
+    print("[warp] installing official cloudflare-warp CLI...", flush=True)
     install_script = (
         "set -e; "
         "curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg "
@@ -206,14 +241,14 @@ def _ensure_cloudflare_warp_cli() -> bool:
         stderr=subprocess.PIPE,
         text=True,
         errors="replace",
-        timeout=120,
+        timeout=150,
         check=False,
     )
     return res.returncode == 0 and bool(shutil.which("warp-cli"))
 
 
 class WarpTunnel:
-    """Manages an isolated Free Cloudflare WARP tunnel (WireGuard netns primary, warp-cli proxy fallback)."""
+    """Manages an isolated Free Cloudflare WARP tunnel with strict kill-switch & live key rotation."""
 
     def __init__(self) -> None:
         self.mode: str = "direct"  # "netns" | "socks5" | "direct"
@@ -228,6 +263,7 @@ class WarpTunnel:
         self.colo: str = ""
         self.loc: str = ""
         self.ipv6_ok: bool = False
+        self._netns_blocked: bool = False
         self._warp_svc_proc: subprocess.Popen[Any] | None = None
 
     @property
@@ -257,28 +293,26 @@ class WarpTunnel:
         wrapped.extend(cmd)
         return wrapped
 
-    def start(self) -> bool:
-        """Start Free Cloudflare WARP (tries isolated WireGuard netns first, then warp-cli SOCKS5 proxy)."""
-        if os.name != "posix":
-            print("[warp] non-Linux host detected; skipping WARP tunnel.", flush=True)
-            return False
+    def _try_connect_once(self, force_fresh_cli_reg: bool = False) -> bool:
+        """Attempt one full connection cycle (netns primary if viable, then warp-cli SOCKS5)."""
+        if not self._netns_blocked:
+            try:
+                self._start_wireguard_netns()
+                print(
+                    f"[warp] isolated WireGuard tunnel ready (mode=netns, warp=on, colo={self.colo or '?'}, "
+                    f"loc={self.loc or '?'}, ipv6={'on' if self.ipv6_ok else 'off'})",
+                    flush=True,
+                )
+                return True
+            except Exception as exc:
+                msg = str(exc)
+                if "kernel wireguard unsupported" in msg.lower() or "unavailable" in msg.lower():
+                    self._netns_blocked = True
+                print(f"[warp] isolated WireGuard netns failed ({msg}); trying warp-cli proxy...", flush=True)
+                self._cleanup_netns()
 
-        # 1. Primary: isolated kernel WireGuard in dedicated Linux network namespace (full TCP + UDP/uTP!)
         try:
-            self._start_wireguard_netns()
-            print(
-                f"[warp] isolated WireGuard tunnel ready (mode=netns, warp=on, colo={self.colo or '?'}, "
-                f"loc={self.loc or '?'}, ipv6={'on' if self.ipv6_ok else 'off'})",
-                flush=True,
-            )
-            return True
-        except Exception as exc:
-            print(f"[warp] isolated WireGuard netns setup failed ({exc}); trying warp-cli proxy fallback...", flush=True)
-            self._cleanup_netns()
-
-        # 2. Automatic Fallback: official cloudflare-warp CLI in local SOCKS5 proxy mode
-        try:
-            self._start_warp_cli_proxy()
+            self._start_warp_cli_proxy(force_fresh_reg=force_fresh_cli_reg)
             print(
                 f"[warp] warp-cli SOCKS5 proxy ready on 127.0.0.1:{self.proxy_port} "
                 f"(mode=socks5, warp=on, colo={self.colo or '?'}, loc={self.loc or '?'})",
@@ -286,10 +320,197 @@ class WarpTunnel:
             )
             return True
         except Exception as exc:
-            print(f"[warp] warp-cli proxy fallback failed ({exc}); continuing with direct runner network.", flush=True)
+            print(f"[warp] warp-cli proxy attempt failed ({exc})", flush=True)
             self._cleanup_warp_cli()
             self.mode = "direct"
             return False
+
+    def start(self) -> bool:
+        """Single-shot start (used only when non-strict)."""
+        if os.name != "posix":
+            print("[warp] non-Linux host detected; skipping WARP tunnel.", flush=True)
+            return False
+        return self._try_connect_once(force_fresh_cli_reg=False)
+
+    def start_strict(
+        self,
+        progress_cb: Callable[[float, str | None, int | None, str | None], None] | None = None,
+        cancel_check: Callable[[], None] | None = None,
+        max_wait_sec: float = 1500.0,
+    ) -> None:
+        """Strict zero-leak kill-switch startup: rotates keys & retries until WARP is verified ON.
+
+        NEVER falls back to Direct Azure. Raises RuntimeError only if max_wait_sec elapses.
+        """
+        if os.name != "posix":
+            raise RuntimeError("Strict WARP kill-switch requires Linux runner (blocked direct fallback).")
+
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            if cancel_check:
+                cancel_check()
+            attempt += 1
+            if progress_cb:
+                lbl = (
+                    "Connecting Cloudflare WARP tunnel..."
+                    if attempt == 1
+                    else f"WARP unavailable — rotating keys & retrying (attempt {attempt})..."
+                )
+                progress_cb(0.0, None, None, lbl)
+
+            if self._try_connect_once(force_fresh_cli_reg=(attempt > 1)):
+                return
+
+            elapsed = time.monotonic() - started
+            if elapsed >= max_wait_sec:
+                raise RuntimeError(
+                    f"Strict WARP kill-switch blocked torrent: Cloudflare WARP failed to connect "
+                    f"after {attempt} key-rotation attempts ({int(elapsed // 60)}m). Direct Azure fallback is disabled."
+                )
+
+            wait_s = min(60, 10 * min(attempt, 6))
+            print(f"[warp] strict kill-switch active: waiting {wait_s}s before rotating keys (attempt {attempt + 1})...", flush=True)
+            if progress_cb:
+                progress_cb(0.0, None, None, f"WARP waiting {wait_s}s before rotating keys (attempt {attempt + 1})...")
+            slept = 0.0
+            while slept < wait_s:
+                if cancel_check:
+                    cancel_check()
+                step = min(3.0, wait_s - slept)
+                time.sleep(step)
+                slept += step
+
+    def check_health(self) -> bool:
+        """Verify live WARP tunnel still exits via Cloudflare WARP (`warp=on` / `warp=plus`)."""
+        if self.mode == "netns" and self.ns_name:
+            res = _run_cmd(
+                [
+                    "sudo", "-n", "ip", "netns", "exec", self.ns_name,
+                    "curl", "-4", "-fsS", "--max-time", "6", "https://www.cloudflare.com/cdn-cgi/trace",
+                ],
+                timeout=9,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                kv = _parse_cf_trace(res.stdout)
+                if kv.get("warp") in ("on", "plus"):
+                    self.colo = kv.get("colo", self.colo)
+                    self.loc = kv.get("loc", self.loc)
+                    return True
+            return False
+
+        if self.mode == "socks5" and self.proxy_port:
+            res = _run_cmd(
+                [
+                    "curl", "-fsS", "--max-time", "6",
+                    "--socks5-hostname", f"127.0.0.1:{self.proxy_port}",
+                    "https://www.cloudflare.com/cdn-cgi/trace",
+                ],
+                timeout=9,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                kv = _parse_cf_trace(res.stdout)
+                if kv.get("warp") in ("on", "plus"):
+                    self.colo = kv.get("colo", self.colo)
+                    self.loc = kv.get("loc", self.loc)
+                    return True
+            return False
+
+        return False
+
+    def rotate_and_reconnect(
+        self,
+        progress_cb: Callable[[float, str | None, int | None, str | None], None] | None = None,
+        cancel_check: Callable[[], None] | None = None,
+        max_wait_sec: float = 1200.0,
+    ) -> None:
+        """In-place key rotation & reconnect when WARP drops mid-download (keeps qBittorrent alive!)."""
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            if cancel_check:
+                cancel_check()
+            attempt += 1
+            if progress_cb:
+                progress_cb(0.0, None, None, f"WARP dropped — rotating keys & reconnecting (attempt {attempt})...")
+            try:
+                if self.mode == "netns" and self.ns_name and self.wg_if:
+                    self._rotate_wireguard_netns_inplace()
+                    print(f"[warp] in-place WireGuard key rotation succeeded (colo={self.colo or '?'})", flush=True)
+                    return
+                if self.mode == "socks5":
+                    self._start_warp_cli_proxy(force_fresh_reg=True)
+                    print(f"[warp] warp-cli key rotation succeeded (colo={self.colo or '?'})", flush=True)
+                    return
+            except Exception as exc:
+                print(f"[warp] key-rotation attempt {attempt} failed ({exc})", flush=True)
+
+            elapsed = time.monotonic() - started
+            if elapsed >= max_wait_sec:
+                raise RuntimeError(
+                    f"Strict WARP kill-switch: could not restore Cloudflare WARP after {attempt} key rotations "
+                    f"({int(elapsed // 60)}m). Torrent stayed paused with zero direct Azure leak."
+                )
+            wait_s = min(60, 10 * min(attempt, 6))
+            slept = 0.0
+            while slept < wait_s:
+                if cancel_check:
+                    cancel_check()
+                step = min(3.0, wait_s - slept)
+                time.sleep(step)
+                slept += step
+
+    def _apply_wg_setconf(self, priv_key: str, peer_pub: str, endpoint: str, include_v6: bool) -> None:
+        assert self.ns_name and self.wg_if
+        allowed = "0.0.0.0/0, ::/0" if include_v6 else "0.0.0.0/0"
+        wg_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {priv_key}\n\n"
+            "[Peer]\n"
+            f"PublicKey = {peer_pub}\n"
+            f"AllowedIPs = {allowed}\n"
+            f"Endpoint = {endpoint}\n"
+            "PersistentKeepalive = 25\n"
+        )
+        fd, wg_tmp = tempfile.mkstemp(prefix="sqwg_", suffix=".conf")
+        try:
+            os.chmod(wg_tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(wg_conf)
+            _run_cmd(["sudo", "-n", "ip", "netns", "exec", self.ns_name, "wg", "setconf", self.wg_if, wg_tmp], timeout=10)
+        finally:
+            try:
+                os.remove(wg_tmp)
+            except OSError:
+                pass
+
+    def _rotate_wireguard_netns_inplace(self) -> None:
+        assert self.ns_name and self.wg_if
+        creds = register_free_warp()
+        v6_chk = _run_cmd(
+            ["sudo", "-n", "ip", "netns", "exec", self.ns_name, "cat", "/proc/sys/net/ipv6/conf/all/disable_ipv6"],
+            timeout=6, check=False,
+        )
+        v6_enabled = (v6_chk.stdout or "").strip() == "0" and bool(creds.get("v6"))
+        _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "addr", "flush", "dev", self.wg_if], timeout=8, check=False)
+        _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "addr", "add", f"{creds['v4']}/32", "dev", self.wg_if], timeout=8)
+        if v6_enabled:
+            _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "addr", "add", f"{creds['v6']}/128", "dev", self.wg_if], timeout=8, check=False)
+        _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "route", "replace", "default", "dev", self.wg_if], timeout=8)
+
+        last_err = ""
+        for ep in (creds.get("endpoints") or [creds["endpoint"]])[:3]:
+            try:
+                self._apply_wg_setconf(creds["private_key"], creds["peer_public_key"], ep, include_v6=v6_enabled)
+            except Exception:
+                self._apply_wg_setconf(creds["private_key"], creds["peer_public_key"], ep, include_v6=False)
+                v6_enabled = False
+            if self.check_health():
+                return
+            last_err = f"trace failed on {ep}"
+        raise RuntimeError(f"in-place WARP WireGuard rotation failed ({last_err})")
 
     def _start_wireguard_netns(self) -> None:
         if not shutil.which("ip"):
@@ -330,34 +551,18 @@ class WarpTunnel:
         _run_cmd(["sudo", "-n", "ip", "link", "add", self.wg_if, "type", "wireguard"], timeout=10)
         _run_cmd(["sudo", "-n", "ip", "link", "set", self.wg_if, "netns", self.ns_name], timeout=10)
 
-        wg_conf = (
-            "[Interface]\n"
-            f"PrivateKey = {creds['private_key']}\n\n"
-            "[Peer]\n"
-            f"PublicKey = {creds['peer_public_key']}\n"
-            "AllowedIPs = 0.0.0.0/0, ::/0\n"
-            f"Endpoint = {creds['endpoint']}\n"
-            "PersistentKeepalive = 25\n"
+        v6_chk = _run_cmd(
+            ["sudo", "-n", "ip", "netns", "exec", self.ns_name, "cat", "/proc/sys/net/ipv6/conf/all/disable_ipv6"],
+            timeout=6, check=False,
         )
-        fd, wg_tmp = tempfile.mkstemp(prefix="sqwg_", suffix=".conf")
-        try:
-            os.chmod(wg_tmp, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(wg_conf)
-            _run_cmd(["sudo", "-n", "ip", "netns", "exec", self.ns_name, "wg", "setconf", self.wg_if, wg_tmp], timeout=10)
-        finally:
-            try:
-                os.remove(wg_tmp)
-            except OSError:
-                pass
+        has_v6 = (v6_chk.stdout or "").strip() == "0" and bool(creds.get("v6"))
 
-        # Bring up lo, wg interface, and routes inside netns
+        # Bring up lo, wg interface, addresses, and default route inside netns
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "link", "set", "lo", "up"], timeout=10)
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "addr", "add", f"{creds['v4']}/32", "dev", self.wg_if], timeout=10)
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "link", "set", self.wg_if, "mtu", "1280", "up"], timeout=10)
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "route", "add", "default", "dev", self.wg_if], timeout=10)
 
-        has_v6 = bool(creds.get("v6"))
         if has_v6:
             _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "addr", "add", f"{creds['v6']}/128", "dev", self.wg_if], timeout=10, check=False)
             _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "-6", "route", "add", "default", "dev", self.wg_if], timeout=10, check=False)
@@ -370,41 +575,54 @@ class WarpTunnel:
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "addr", "add", f"{self.ns_ip}/30", "dev", self.veth_n], timeout=10)
         _run_cmd(["sudo", "-n", "ip", "-n", self.ns_name, "link", "set", self.veth_n, "up"], timeout=10)
 
-        # Verify real IPv4 connectivity through Cloudflare WARP inside the namespace (fast 2x5s check)
+        # Apply wg setconf and verify handshake across up to 2 candidate endpoints/ports
         trace_ok = False
         last_trace_err = ""
-        for _ in range(2):
-            res = _run_cmd(
-                [
-                    "sudo", "-n", "ip", "netns", "exec", self.ns_name,
-                    "curl", "-4", "-fsS", "--max-time", "5", "https://www.cloudflare.com/cdn-cgi/trace",
-                ],
-                timeout=8,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout:
-                kv = _parse_cf_trace(res.stdout)
-                if kv.get("warp") in ("on", "plus"):
-                    self.colo = kv.get("colo", "")
-                    self.loc = kv.get("loc", "")
-                    trace_ok = True
-                    break
-                last_trace_err = f"warp={kv.get('warp', 'off')}"
-            else:
-                last_trace_err = (res.stderr or f"curl rc={res.returncode}").strip()[:140]
-            time.sleep(0.8)
+        for ep in (creds.get("endpoints") or [creds["endpoint"]])[:2]:
+            try:
+                self._apply_wg_setconf(creds["private_key"], creds["peer_public_key"], ep, include_v6=has_v6)
+            except Exception as wg_exc:
+                if has_v6:
+                    # Retry IPv4-only AllowedIPs if kernel/netns rejected ::/0
+                    has_v6 = False
+                    self._apply_wg_setconf(creds["private_key"], creds["peer_public_key"], ep, include_v6=False)
+                else:
+                    raise wg_exc
+
+            for _ in range(2):
+                res = _run_cmd(
+                    [
+                        "sudo", "-n", "ip", "netns", "exec", self.ns_name,
+                        "curl", "-4", "-fsS", "--max-time", "5", "https://www.cloudflare.com/cdn-cgi/trace",
+                    ],
+                    timeout=8,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout:
+                    kv = _parse_cf_trace(res.stdout)
+                    if kv.get("warp") in ("on", "plus"):
+                        self.colo = kv.get("colo", "")
+                        self.loc = kv.get("loc", "")
+                        trace_ok = True
+                        break
+                    last_trace_err = f"warp={kv.get('warp', 'off')} on {ep}"
+                else:
+                    last_trace_err = f"{ep}: {(res.stderr or f'curl rc={res.returncode}').strip()[:120]}"
+                time.sleep(0.6)
+            if trace_ok:
+                break
 
         if not trace_ok:
-            raise RuntimeError(f"WARP WireGuard handshake/trace verification failed ({last_trace_err})")
+            raise RuntimeError(f"WARP WireGuard handshake/trace failed ({last_trace_err})")
 
         # Keep IPv6 default route only if WARP IPv6 responds cleanly (prevents dead-AAAA delays)
         if has_v6:
             v6_res = _run_cmd(
                 [
                     "sudo", "-n", "ip", "netns", "exec", self.ns_name,
-                    "curl", "-6", "-fsS", "--max-time", "5", "https://www.cloudflare.com/cdn-cgi/trace",
+                    "curl", "-6", "-fsS", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace",
                 ],
-                timeout=8,
+                timeout=7,
                 check=False,
             )
             if v6_res.returncode == 0 and "warp=on" in (v6_res.stdout or "").lower():
@@ -415,7 +633,7 @@ class WarpTunnel:
 
         self.mode = "netns"
 
-    def _start_warp_cli_proxy(self) -> None:
+    def _start_warp_cli_proxy(self, force_fresh_reg: bool = False) -> None:
         if not _ensure_cloudflare_warp_cli():
             raise RuntimeError("cloudflare-warp package installation failed")
 
@@ -434,6 +652,9 @@ class WarpTunnel:
                 time.sleep(2.5)
 
         port = WARP_PROXY_PORT
+        if force_fresh_reg:
+            _run_cmd(["warp-cli", "--accept-tos", "disconnect"], timeout=10, check=False)
+            _run_cmd(["warp-cli", "--accept-tos", "registration", "delete"], timeout=15, check=False)
         _run_cmd(["warp-cli", "--accept-tos", "registration", "new"], timeout=20, check=False)
         _run_cmd(["warp-cli", "--accept-tos", "mode", "proxy"], timeout=15, check=False)
         _run_cmd(["warp-cli", "--accept-tos", "proxy", "port", str(port)], timeout=15, check=False)
@@ -442,7 +663,8 @@ class WarpTunnel:
         connected = False
         for _ in range(10):
             s = _run_cmd(["warp-cli", "--accept-tos", "status"], timeout=10, check=False)
-            if "connected" in (s.stdout or "").lower() and "disconnected" not in (s.stdout or "").lower():
+            low = (s.stdout or "").lower()
+            if "connected" in low and "disconnected" not in low:
                 connected = True
                 break
             time.sleep(1.5)
@@ -451,11 +673,11 @@ class WarpTunnel:
 
         trace = _run_cmd(
             [
-                "curl", "-fsS", "--max-time", "12",
+                "curl", "-fsS", "--max-time", "10",
                 "--socks5-hostname", f"127.0.0.1:{port}",
                 "https://www.cloudflare.com/cdn-cgi/trace",
             ],
-            timeout=15,
+            timeout=13,
             check=False,
         )
         kv = _parse_cf_trace(trace.stdout if trace.returncode == 0 else "")
@@ -470,7 +692,6 @@ class WarpTunnel:
 
     def _cleanup_netns(self) -> None:
         if self.ns_name:
-            # Terminate any lingering process inside the namespace before deleting it
             pids_res = _run_cmd(["sudo", "-n", "ip", "netns", "pids", self.ns_name], timeout=6, check=False)
             for p in (pids_res.stdout or "").split():
                 if p.isdigit():
