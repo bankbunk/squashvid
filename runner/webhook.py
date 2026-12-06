@@ -17,6 +17,13 @@ class JobCancelledError(Exception):
     pass
 
 
+class SkipEncodeRequestedError(Exception):
+    """Raised when the user requests skipping compression mid-job to upload the raw file directly."""
+    def __init__(self, delivery_override: str | None = None) -> None:
+        super().__init__("Skip encode requested by user")
+        self.delivery_override = delivery_override
+
+
 class WebhookClient:
     def __init__(
         self,
@@ -38,6 +45,9 @@ class WebhookClient:
         self._last_sent_at = 0.0
         self._last_status = ""
         self.cancelled = False
+        self.skip_encode_requested = False
+        self.skip_encode_consumed = False
+        self.skip_encode_delivery: str | None = None
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "squash-runner/1.0"})
 
@@ -164,14 +174,53 @@ class WebhookClient:
             if resp.status_code == 200:
                 try:
                     j = resp.json()
-                    if isinstance(j, dict) and j.get("cancelled"):
-                        self.cancelled = True
+                    if isinstance(j, dict):
+                        if j.get("cancelled"):
+                            self.cancelled = True
+                        if j.get("skip_encode") and not self.skip_encode_consumed:
+                            self.skip_encode_requested = True
+                            dlv = j.get("skip_encode_delivery")
+                            if dlv in ("bunkr", "telegram", "both"):
+                                self.skip_encode_delivery = str(dlv)
                 except Exception:
                     pass
         except Exception:
             pass  # Heartbeats are best-effort and must never abort an encode
         if self.cancelled:
             raise JobCancelledError("Cancelled by user")
+        if status in ("probing", "encoding") and self.skip_encode_requested and not self.skip_encode_consumed:
+            raise SkipEncodeRequestedError(self.skip_encode_delivery)
+
+    def raise_if_skip_encode(self) -> None:
+        """Raise SkipEncodeRequestedError immediately if user already clicked Send Raw during download/queue."""
+        if self.skip_encode_requested and not self.skip_encode_consumed:
+            raise SkipEncodeRequestedError(self.skip_encode_delivery)
+
+    def upload_preview(self, preview: dict[str, Any]) -> bool:
+        """Upload 2-tier frame collage to Cloudflare D1 (best-effort; never aborts a job)."""
+        if not preview or not preview.get("thumb_b64") or not preview.get("full_b64"):
+            return False
+        payload = {
+            "job_id": self.job_id,
+            "mime_type": preview.get("mime_type") or "image/webp",
+            "thumb_b64": preview["thumb_b64"],
+            "full_b64": preview["full_b64"],
+            "width": preview.get("width"),
+            "height": preview.get("height"),
+        }
+        path = "/api/webhook/preview"
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        for attempt in range(1, 3):
+            try:
+                headers = self._signed_headers("POST", path, body)
+                resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=25)
+                if 200 <= resp.status_code < 300:
+                    return True
+                print(f"[preview] webhook upload HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+            except Exception as exc:
+                print(f"[preview] webhook upload attempt {attempt} failed: {exc}", flush=True)
+            time.sleep(2 * attempt)
+        return False
 
     def check_cancelled(self) -> None:
         """Raise JobCancelledError if cancelled; polls lightweight destination endpoint at most once per 20s."""

@@ -28,8 +28,9 @@ from downloader import (
     resolve_torrent_metadata,
 )
 from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
+from preview import generate_video_collage
 from telegram_io import check_telegram_upload_ready, get_telegram_env, upload_telegram_output
-from webhook import JobCancelledError, WebhookClient
+from webhook import JobCancelledError, SkipEncodeRequestedError, WebhookClient
 
 MAX_JOB_BUDGET_SEC = 280 * 60  # Leave ~65m cushion inside 345m timeout for upload & variance
 
@@ -348,6 +349,75 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         release_tag: str | None = None
         custom_name = (config.get("customName") or "").strip()
         global_item_counter = 0
+        preview_uploaded = False
+        skip_encode_active = bool(config.get("skipEncodeRequested", False))
+        skip_warning_added = False
+        if skip_encode_active:
+            client.skip_encode_requested = True
+            client.skip_encode_consumed = True
+            warnings.append("Compression skipped by user — uploaded original raw file.")
+            skip_warning_added = True
+
+        def _maybe_upload_preview(video_path: str, duration_sec: float) -> None:
+            nonlocal preview_uploaded
+            if preview_uploaded or not is_video_file(video_path):
+                return
+            preview_uploaded = True
+            try:
+                collage = generate_video_collage(video_path, duration_sec=duration_sec, work_dir=work_dir)
+                if collage:
+                    ok = client.upload_preview(collage)
+                    if ok:
+                        print("[preview] collage uploaded to dashboard", flush=True)
+            except Exception as p_exc:
+                print(f"[preview] ignored preview error: {p_exc}", flush=True)
+
+        def _apply_skip_encode_delivery(delivery_override: str | None) -> None:
+            nonlocal delivery, used_destination, wants_bunkr, wants_telegram
+            nonlocal bunkr_online, bunkr_max_bytes, skip_encode_active, skip_warning_added
+            client.skip_encode_consumed = True
+            skip_encode_active = True
+            if not skip_warning_added:
+                warnings.append("Compression skipped by user — uploaded original raw file.")
+                skip_warning_added = True
+            if delivery_override in ("bunkr", "telegram", "both") and delivery_override != delivery:
+                new_bunkr = delivery_override in ("bunkr", "both")
+                new_tg = delivery_override in ("telegram", "both")
+                if new_tg and not wants_telegram:
+                    try:
+                        check_telegram_upload_ready(tg_meta)
+                    except Exception as tg_exc:
+                        if new_bunkr:
+                            warnings.append(f"Telegram delivery unavailable ({tg_exc}); sending raw to Bunkr instead.")
+                            new_tg = False
+                        else:
+                            raise
+                if new_bunkr and not wants_bunkr:
+                    if bunkr:
+                        try:
+                            bunkr.check_health()
+                            bunkr.get_upload_node()
+                            bunkr_max_bytes = bunkr.max_size_bytes
+                            bunkr_online = True
+                        except Exception as bk_exc:
+                            if fallback_allowed:
+                                bunkr_online = False
+                                warnings.append(f"Bunkr check failed ({bk_exc}); using private GitHub Release fallback.")
+                            elif new_tg:
+                                warnings.append(f"Bunkr unavailable ({bk_exc}); sending raw to Telegram instead.")
+                                new_bunkr = False
+                            else:
+                                raise RuntimeError(f"Bunkr check failed: {bk_exc}") from bk_exc
+                    elif fallback_allowed:
+                        bunkr_online = False
+                    elif new_tg:
+                        new_bunkr = False
+                    else:
+                        raise RuntimeError("BUNKR_TOKEN secret is not configured in GitHub Actions.")
+                wants_bunkr = new_bunkr
+                wants_telegram = new_tg
+                delivery = "both" if (wants_bunkr and wants_telegram) else ("telegram" if wants_telegram else "bunkr")
+                used_destination = delivery
 
         def _build_work_queue(files_batch: list[str], bundle_dir: str, raw_root: str | None) -> list[tuple[str, bool, bool]]:
             """Returns list of (path, should_encode, is_generated_temp)."""
@@ -436,21 +506,18 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 item_dur = 0.0
                 item_out_w = 0
                 item_out_h = 0
+                effective_should_encode = should_encode and not skip_encode_active
+                is_vid_item = is_video_file(src_path)
+                info: dict[str, Any] = {}
 
-                if should_encode:
-                    client.progress(
-                        "probing",
-                        f"Probing & estimating ({idx}/{total_items})...",
-                        item_start_pct,
-                        current_file_index=idx,
-                        total_files_count=total_items,
-                        extra={"input_size_bytes": total_input_bytes, "disk_cleaned": disk_cleaned},
-                        force=True,
-                    )
-                    info = probe_media(src_path)
+                if effective_should_encode or (is_vid_item and (not preview_uploaded or wants_telegram)):
+                    try:
+                        info = probe_media(src_path)
+                    except Exception:
+                        info = {}
                     item_dur = float(info.get("durationSec") or 0.0)
                     total_duration_sec += item_dur
-                    if first_input_info is None:
+                    if first_input_info is None and info:
                         first_input_info = {
                             "codec": info.get("codec"),
                             "width": info.get("width"),
@@ -463,158 +530,220 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             "audioBitrateKbps": info.get("audioBitrateKbps"),
                             "audioSampleRate": info.get("audioSampleRate"),
                         }
+                    if is_vid_item and not preview_uploaded:
+                        _maybe_upload_preview(src_path, item_dur)
 
-                    elapsed_total = time.monotonic() - started_at
-                    remaining_for_item = max(300.0, (MAX_JOB_BUDGET_SEC - elapsed_total) / max(1, total_items - idx + 1))
-                    probe_est = estimate_via_sample(
-                        src_path, info, config, item_out_dir,
-                        remaining_budget_sec=remaining_for_item,
-                        bunkr_max_bytes=bunkr_max_bytes,
-                    )
-                    if first_probe_est is None and probe_est.get("estTimeSec", 0) > 0:
-                        first_probe_est = {
-                            "estTimeSec": probe_est["estTimeSec"],
-                            "estSizeBytes": probe_est["estSizeBytes"],
-                            "sampleFps": probe_est["sampleFps"],
-                            "sampleSpeed": probe_est["sampleSpeed"],
-                            "adjustedPreset": probe_est.get("adjustedPreset"),
-                            "reason": probe_est.get("reason"),
-                        }
-                    if probe_est.get("reason"):
-                        warnings.append(probe_est["reason"])
-
-                    _last_seed_poll = [0.0]
-                    _last_seed_tag = [""]
-
-                    def _enc_progress(pct: float, spd: str, eta: int | None) -> None:
-                        overall = item_start_pct + (pct / 100.0) * (item_span * 0.78)
-                        eff_spd = spd or ""
-                        seed_s = runtime_ctx.get("torrent_seeding_session")
-                        if seed_s is not None:
-                            now_m = time.monotonic()
-                            if now_m - _last_seed_poll[0] >= 25.0:
-                                _last_seed_poll[0] = now_m
-                                try:
-                                    st = seed_s.get_stats()
-                                    runtime_ctx["torrent_stats"] = st
-                                    up_b = int(st.get("uploadedBytes") or 0)
-                                    if up_b >= 1_048_576:
-                                        up_txt = f"{up_b / 1_073_741_824:.2f} GB" if up_b >= 1_073_741_824 else f"{up_b / 1_048_576:.0f} MB"
-                                        _last_seed_tag[0] = f"↑{up_txt} seeded"
-                                    else:
-                                        _last_seed_tag[0] = ""
-                                except Exception:
-                                    pass
-                            if _last_seed_tag[0]:
-                                eff_spd = f"{eff_spd} · {_last_seed_tag[0]}" if eff_spd else _last_seed_tag[0]
+                if effective_should_encode:
+                    try:
+                        client.raise_if_skip_encode()
                         client.progress(
-                            "encoding",
-                            f"Encoding {idx}/{total_items} ({pct:.0f}%)",
-                            overall,
-                            speed_text=eff_spd or None,
-                            eta_sec=eta,
+                            "probing",
+                            f"Probing & estimating ({idx}/{total_items})...",
+                            item_start_pct,
                             current_file_index=idx,
                             total_files_count=total_items,
-                        )
-
-                    client.progress(
-                        "encoding",
-                        f"Encoding video {idx}/{total_items}...",
-                        item_start_pct + 0.5,
-                        current_file_index=idx,
-                        total_files_count=total_items,
-                        extra={
-                            "duration_sec": round(total_duration_sec, 2),
-                            "input_info": first_input_info,
-                            "probe_est": first_probe_est,
-                        },
-                        force=True,
-                    )
-
-                    out_path, out_info, skipped_reencode = encode_video(
-                        input_path=src_path,
-                        out_dir=item_out_dir,
-                        base_name=item_base,
-                        info=info,
-                        config=config,
-                        probe_est=probe_est,
-                        bunkr_max_bytes=bunkr_max_bytes,
-                        progress_cb=_enc_progress,
-                    )
-                    item_out_w = int(out_info.get("width") or info.get("width") or 0)
-                    item_out_h = int(out_info.get("height") or info.get("height") or 0)
-                    if first_output_info is None:
-                        first_output_info = {
-                            "codec": out_info.get("codec"),
-                            "width": out_info.get("width"),
-                            "height": out_info.get("height"),
-                            "fps": out_info.get("fps"),
-                            "bitrateKbps": out_info.get("bitrateKbps"),
-                            "pixFmt": out_info.get("pixFmt"),
-                            "audioCodec": out_info.get("audioCodec"),
-                            "audioChannels": out_info.get("audioChannels"),
-                            "audioBitrateKbps": out_info.get("audioBitrateKbps"),
-                            "encoderPresetUsed": out_info.get("encoderPresetUsed"),
-                            "autoAdjustedReason": out_info.get("autoAdjustedReason"),
-                            "uploadedOriginal": out_info.get("uploadedOriginal"),
-                        }
-
-                    if os.path.getsize(out_path) > bunkr_max_bytes:
-                        client.progress(
-                            "splitting",
-                            f"Fitting file {idx}/{total_items} under Bunkr limit...",
-                            item_start_pct + item_span * 0.79,
+                            extra={
+                                "input_size_bytes": total_input_bytes,
+                                "disk_cleaned": disk_cleaned,
+                                "duration_sec": round(total_duration_sec, 2) if total_duration_sec > 0 else None,
+                                "input_info": first_input_info,
+                            },
                             force=True,
                         )
-                        files_to_upload = enforce_size_limit(
-                            out_path, src_path, info, config, item_out_dir, item_base,
+                        if not info:
+                            info = probe_media(src_path)
+                            item_dur = float(info.get("durationSec") or 0.0)
+                            total_duration_sec += item_dur
+
+                        elapsed_total = time.monotonic() - started_at
+                        remaining_for_item = max(300.0, (MAX_JOB_BUDGET_SEC - elapsed_total) / max(1, total_items - idx + 1))
+                        probe_est = estimate_via_sample(
+                            src_path, info, config, item_out_dir,
+                            remaining_budget_sec=remaining_for_item,
                             bunkr_max_bytes=bunkr_max_bytes,
-                            already_capped=bool(probe_est.get("forceTargetMaxBytes")),
+                        )
+                        if first_probe_est is None and probe_est.get("estTimeSec", 0) > 0:
+                            first_probe_est = {
+                                "estTimeSec": probe_est["estTimeSec"],
+                                "estSizeBytes": probe_est["estSizeBytes"],
+                                "sampleFps": probe_est["sampleFps"],
+                                "sampleSpeed": probe_est["sampleSpeed"],
+                                "adjustedPreset": probe_est.get("adjustedPreset"),
+                                "reason": probe_est.get("reason"),
+                            }
+                        if probe_est.get("reason"):
+                            warnings.append(probe_est["reason"])
+
+                        _last_seed_poll = [0.0]
+                        _last_seed_tag = [""]
+
+                        def _enc_progress(pct: float, spd: str, eta: int | None) -> None:
+                            overall = item_start_pct + (pct / 100.0) * (item_span * 0.78)
+                            eff_spd = spd or ""
+                            seed_s = runtime_ctx.get("torrent_seeding_session")
+                            if seed_s is not None:
+                                now_m = time.monotonic()
+                                if now_m - _last_seed_poll[0] >= 25.0:
+                                    _last_seed_poll[0] = now_m
+                                    try:
+                                        st = seed_s.get_stats()
+                                        runtime_ctx["torrent_stats"] = st
+                                        up_b = int(st.get("uploadedBytes") or 0)
+                                        if up_b >= 1_048_576:
+                                            up_txt = f"{up_b / 1_073_741_824:.2f} GB" if up_b >= 1_073_741_824 else f"{up_b / 1_048_576:.0f} MB"
+                                            _last_seed_tag[0] = f"↑{up_txt} seeded"
+                                        else:
+                                            _last_seed_tag[0] = ""
+                                    except Exception:
+                                        pass
+                                if _last_seed_tag[0]:
+                                    eff_spd = f"{eff_spd} · {_last_seed_tag[0]}" if eff_spd else _last_seed_tag[0]
+                            client.progress(
+                                "encoding",
+                                f"Encoding {idx}/{total_items} ({pct:.0f}%)",
+                                overall,
+                                speed_text=eff_spd or None,
+                                eta_sec=eta,
+                                current_file_index=idx,
+                                total_files_count=total_items,
+                            )
+
+                        client.progress(
+                            "encoding",
+                            f"Encoding video {idx}/{total_items}...",
+                            item_start_pct + 0.5,
+                            current_file_index=idx,
+                            total_files_count=total_items,
+                            extra={
+                                "duration_sec": round(total_duration_sec, 2),
+                                "input_info": first_input_info,
+                                "probe_est": first_probe_est,
+                            },
+                            force=True,
+                        )
+
+                        out_path, out_info, skipped_reencode = encode_video(
+                            input_path=src_path,
+                            out_dir=item_out_dir,
+                            base_name=item_base,
+                            info=info,
+                            config=config,
+                            probe_est=probe_est,
+                            bunkr_max_bytes=bunkr_max_bytes,
                             progress_cb=_enc_progress,
                         )
-                    else:
-                        files_to_upload = [out_path]
+                        item_out_w = int(out_info.get("width") or info.get("width") or 0)
+                        item_out_h = int(out_info.get("height") or info.get("height") or 0)
+                        if first_output_info is None:
+                            first_output_info = {
+                                "codec": out_info.get("codec"),
+                                "width": out_info.get("width"),
+                                "height": out_info.get("height"),
+                                "fps": out_info.get("fps"),
+                                "bitrateKbps": out_info.get("bitrateKbps"),
+                                "pixFmt": out_info.get("pixFmt"),
+                                "audioCodec": out_info.get("audioCodec"),
+                                "audioChannels": out_info.get("audioChannels"),
+                                "audioBitrateKbps": out_info.get("audioBitrateKbps"),
+                                "encoderPresetUsed": out_info.get("encoderPresetUsed"),
+                                "autoAdjustedReason": out_info.get("autoAdjustedReason"),
+                                "uploadedOriginal": out_info.get("uploadedOriginal"),
+                            }
 
-                    # Free raw input right away unless keeping final wave alive for private seeding
-                    seed_sess = runtime_ctx.get("torrent_seeding_session")
-                    keep_for_seeding = (
-                        allow_keep_seeding
-                        and seed_sess is not None
-                        and shutil.disk_usage(work_dir).free >= 5_000_000_000
-                    )
-                    if not keep_for_seeding and allow_keep_seeding and seed_sess is not None:
-                        try:
-                            runtime_ctx["torrent_stats"] = seed_sess.close(delete_data=False)
-                        except Exception:
-                            pass
-                        runtime_ctx.pop("torrent_seeding_session", None)
-                    if not keep_for_seeding and not defer_raw_delete:
-                        try:
-                            os.remove(src_path)
-                        except OSError:
-                            pass
-                else:
-                    # Direct Leech (No Compression) or Non-Video passthrough upload
+                        if os.path.getsize(out_path) > bunkr_max_bytes:
+                            client.progress(
+                                "splitting",
+                                f"Fitting file {idx}/{total_items} under Bunkr limit...",
+                                item_start_pct + item_span * 0.79,
+                                force=True,
+                            )
+                            files_to_upload = enforce_size_limit(
+                                out_path, src_path, info, config, item_out_dir, item_base,
+                                bunkr_max_bytes=bunkr_max_bytes,
+                                already_capped=bool(probe_est.get("forceTargetMaxBytes")),
+                                progress_cb=_enc_progress,
+                            )
+                        else:
+                            files_to_upload = [out_path]
+
+                        # Free raw input right away unless keeping final wave alive for private seeding
+                        seed_sess = runtime_ctx.get("torrent_seeding_session")
+                        keep_for_seeding = (
+                            allow_keep_seeding
+                            and seed_sess is not None
+                            and shutil.disk_usage(work_dir).free >= 5_000_000_000
+                        )
+                        if not keep_for_seeding and allow_keep_seeding and seed_sess is not None:
+                            try:
+                                runtime_ctx["torrent_stats"] = seed_sess.close(delete_data=False)
+                            except Exception:
+                                pass
+                            runtime_ctx.pop("torrent_seeding_session", None)
+                        if not keep_for_seeding and not defer_raw_delete:
+                            try:
+                                os.remove(src_path)
+                            except OSError:
+                                pass
+                    except SkipEncodeRequestedError as skip_req:
+                        print(
+                            f"[encode] skip-encode requested mid-job (delivery={skip_req.delivery_override or delivery}); "
+                            "stopping FFmpeg and uploading original raw file",
+                            flush=True,
+                        )
+                        shutil.rmtree(item_out_dir, ignore_errors=True)
+                        os.makedirs(item_out_dir, exist_ok=True)
+                        _apply_skip_encode_delivery(skip_req.delivery_override)
+                        effective_should_encode = False
+                        files_to_upload = []
+
+                if not effective_should_encode:
+                    # Direct Leech (No Compression), Mid-Encode Send Raw, or Non-Video passthrough upload
                     skipped_reencode = True
                     is_vid_raw = is_video_file(src_path)
+                    if info:
+                        item_out_w = int(info.get("width") or 0)
+                        item_out_h = int(info.get("height") or 0)
+                        if first_output_info is None and is_vid_raw:
+                            first_output_info = {
+                                "codec": info.get("codec"),
+                                "width": info.get("width"),
+                                "height": info.get("height"),
+                                "fps": info.get("fps"),
+                                "bitrateKbps": info.get("bitrateKbps"),
+                                "pixFmt": info.get("pixFmt"),
+                                "audioCodec": info.get("audioCodec"),
+                                "audioChannels": info.get("audioChannels"),
+                                "audioBitrateKbps": info.get("audioBitrateKbps"),
+                                "uploadedOriginal": True,
+                            }
                     if in_size > bunkr_max_bytes:
+                        if not disk_cleaned and (in_size + 2_000_000_000) > shutil.disk_usage(work_dir).free:
+                            disk_cleaned, _ = ensure_space(
+                                in_size, work_dir=work_dir, audio_only=True, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
+                            )
+                        # Prefer split .zip so extraction produces one single untouched video file
+                        split_policy = (
+                            "split_video"
+                            if (is_vid_raw and config.get("overLimitPolicy") == "split_video")
+                            else "split_zip"
+                        )
+                        split_lbl = (
+                            f"Packing split .zip {idx}/{total_items} under upload limit..."
+                            if split_policy == "split_zip"
+                            else f"Splitting raw file {idx}/{total_items} under upload limit..."
+                        )
                         client.progress(
                             "splitting",
-                            f"Splitting raw file {idx}/{total_items} under Bunkr limit...",
+                            split_lbl,
                             item_start_pct + item_span * 0.25,
                             current_file_index=idx,
                             total_files_count=total_items,
                             force=True,
                         )
-                        split_policy = (
-                            "split_zip"
-                            if (not is_vid_raw or config.get("overLimitPolicy") == "split_zip")
-                            else "split_video"
-                        )
                         files_to_upload = enforce_size_limit(
                             src_path,
                             None,
-                            {},
+                            info or {},
                             {**config, "overLimitPolicy": split_policy},
                             item_out_dir,
                             item_base,
@@ -630,7 +759,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 for p_idx, up_path in enumerate(files_to_upload, start=1):
                     up_size = os.path.getsize(up_path)
                     total_output_bytes += up_size
-                    if not should_encode and part_total == 1 and (mapped_name or (custom_name and not is_gen_temp)):
+                    if not effective_should_encode and part_total == 1 and (mapped_name or (custom_name and not is_gen_temp)):
                         orig_ext = os.path.splitext(orig_name)[1]
                         chosen = mapped_name or (custom_name if total_items == 1 else f"{custom_name}_{idx:02d}")
                         if orig_ext and not chosen.lower().endswith(orig_ext.lower()):

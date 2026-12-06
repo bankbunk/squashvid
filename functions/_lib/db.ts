@@ -41,7 +41,11 @@ export async function saveSettingKey(env: Env, key: string, value: unknown): Pro
     .run();
 }
 
-export function hydrateJobRow(row: Record<string, unknown>, files: JobFileRecord[]): JobRecord {
+export function hydrateJobRow(
+  row: Record<string, unknown>,
+  files: JobFileRecord[],
+  hasPreview = false,
+): JobRecord {
   return {
     id: String(row.id),
     batch_id: (row.batch_id as string | null) ?? null,
@@ -85,6 +89,7 @@ export function hydrateJobRow(row: Record<string, unknown>, files: JobFileRecord
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: (row.completed_at as string | null) ?? null,
+    has_preview: hasPreview,
     files,
   };
 }

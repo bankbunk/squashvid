@@ -793,7 +793,7 @@ async function saveSettingKey(env, key, value) {
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
   ).bind(key, JSON.stringify(value)).run();
 }
-function hydrateJobRow(row, files) {
+function hydrateJobRow(row, files, hasPreview = false) {
   return {
     id: String(row.id),
     batch_id: row.batch_id ?? null,
@@ -834,6 +834,7 @@ function hydrateJobRow(row, files) {
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: row.completed_at ?? null,
+    has_preview: hasPreview,
     files
   };
 }
@@ -5098,6 +5099,8 @@ async function retryJobsBatch(env, opts = {}) {
       ...BASE_ENCODER_CONFIG,
       ...safeJsonParse(orig.config_json, {})
     };
+    delete nextCfg.skipEncodeRequested;
+    delete nextCfg.skipEncodeDelivery;
     const delivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
     const newId = randomId("j");
     await env.DB.prepare(
@@ -5162,9 +5165,14 @@ async function retryJobsBatch(env, opts = {}) {
     return { ok: false, jobIds: [], batchId: null, skipped, error: msg };
   }
   const replaceableOldIds = toRetry.filter((r) => (r.status === "failed" || r.status === "cancelled") && !r.release_tag).map((r) => String(r.id));
+  if (replaceableOldIds.length > 0) {
+    await ensurePreviewTable(env).catch(() => {
+    });
+  }
   for (const oldId of replaceableOldIds) {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(oldId),
+      env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(oldId),
       env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(oldId),
       env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(oldId)
     ]);
@@ -5175,6 +5183,38 @@ var RUN_RETENTION_HOURS = 48;
 var RUN_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1e3;
 var RUN_SWEEP_MEM_COOLDOWN_MS = 10 * 60 * 1e3;
 var lastRunSweepMemMs = 0;
+var PREVIEW_RETENTION_DAYS = 30;
+var PREVIEW_PURGE_INTERVAL_MS = 6 * 60 * 60 * 1e3;
+var previewTableReady = false;
+var lastPreviewPurgeMs = 0;
+function previewCutoffIso() {
+  return new Date(Date.now() - PREVIEW_RETENTION_DAYS * 864e5).toISOString();
+}
+async function ensurePreviewTable(env) {
+  if (previewTableReady) return;
+  await env.DB.batch([
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS job_previews (
+        job_id TEXT PRIMARY KEY,
+        mime_type TEXT NOT NULL,
+        thumb_b64 TEXT NOT NULL,
+        full_b64 TEXT NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        created_at TEXT NOT NULL
+      )`
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_job_previews_created ON job_previews(created_at)")
+  ]);
+  previewTableReady = true;
+}
+async function maybePurgeOldPreviews(env, force = false) {
+  const now = Date.now();
+  if (!force && now - lastPreviewPurgeMs < PREVIEW_PURGE_INTERVAL_MS) return;
+  lastPreviewPurgeMs = now;
+  await ensurePreviewTable(env);
+  await env.DB.prepare("DELETE FROM job_previews WHERE created_at < ?").bind(previewCutoffIso()).run();
+}
 async function purgeCompletedWorkflowRuns(env, opts) {
   const runs = await listRecentRuns(env, 100, "completed");
   const maxAgeMs = Math.max(0, opts.maxAgeHours) * 36e5;
@@ -5278,6 +5318,36 @@ async function handleWebhook(ctx, path) {
       headers: { "Content-Type": "application/x-bittorrent", "Cache-Control": "no-store" }
     });
   }
+  if (request.method === "POST" && path === "/api/webhook/preview") {
+    const d = JSON.parse(td2.decode(bodyBytes) || "{}");
+    const jobId = String(d.job_id || "").trim();
+    if (!jobId || !/^[A-Za-z0-9_-]{4,64}$/.test(jobId)) return errorJson("Invalid job_id");
+    const mimeRaw = String(d.mime_type || "image/webp").toLowerCase().trim();
+    const mimeType = mimeRaw === "image/jpeg" || mimeRaw === "image/jpg" ? "image/jpeg" : "image/webp";
+    const thumbB64 = String(d.thumb_b64 || "").trim();
+    const fullB64 = String(d.full_b64 || "").trim();
+    if (!thumbB64 || !fullB64) return errorJson("Missing preview payload");
+    if (thumbB64.length > 14e4 || fullB64.length > 78e4) {
+      return errorJson("Preview exceeds D1 row size budget", 413);
+    }
+    const width = typeof d.width === "number" && Number.isFinite(d.width) ? Math.round(d.width) : null;
+    const height = typeof d.height === "number" && Number.isFinite(d.height) ? Math.round(d.height) : null;
+    await ensurePreviewTable(env);
+    await env.DB.prepare(
+      `INSERT INTO job_previews (job_id, mime_type, thumb_b64, full_b64, width, height, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(job_id) DO UPDATE SET
+         mime_type = excluded.mime_type,
+         thumb_b64 = excluded.thumb_b64,
+         full_b64 = excluded.full_b64,
+         width = excluded.width,
+         height = excluded.height,
+         created_at = excluded.created_at`
+    ).bind(jobId, mimeType, thumbB64, fullB64, width, height, nowIso()).run();
+    ctx.waitUntil(maybePurgeOldPreviews(env).catch(() => {
+    }));
+    return json({ ok: true });
+  }
   if (request.method === "POST" && path === "/api/webhook/progress") {
     const d = JSON.parse(td2.decode(bodyBytes) || "{}");
     const jobId = String(d.job_id || "");
@@ -5306,16 +5376,23 @@ async function handleWebhook(ctx, path) {
     if (d.input_info) add("input_info_json", JSON.stringify(d.input_info));
     if (d.probe_est) add("probe_est_json", JSON.stringify(d.probe_est));
     vals.push(jobId);
-    const upd = await env.DB.prepare(
-      `UPDATE jobs SET ${sets.join(", ")} WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`
-    ).bind(...vals).run();
-    if (Number(upd.meta?.changes || 0) === 0) {
-      const cur = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(jobId).first();
-      if (cur?.status === "cancelled") {
-        return json({ ok: true, cancelled: true });
-      }
+    const batchRes = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE jobs SET ${sets.join(", ")} WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`
+      ).bind(...vals),
+      env.DB.prepare("SELECT status, config_json FROM jobs WHERE id = ?").bind(jobId)
+    ]);
+    const cur = batchRes[1]?.results?.[0] || null;
+    if (cur?.status === "cancelled") {
+      return json({ ok: true, cancelled: true, skip_encode: false });
     }
-    return json({ ok: true, cancelled: false });
+    const curCfg = safeJsonParse(cur?.config_json, {});
+    return json({
+      ok: true,
+      cancelled: false,
+      skip_encode: Boolean(curCfg.skipEncodeRequested),
+      skip_encode_delivery: curCfg.skipEncodeDelivery === "bunkr" || curCfg.skipEncodeDelivery === "telegram" || curCfg.skipEncodeDelivery === "both" ? curCfg.skipEncodeDelivery : null
+    });
   }
   if (request.method === "POST" && path === "/api/webhook/job") {
     const d = JSON.parse(td2.decode(bodyBytes) || "{}");
@@ -6198,21 +6275,40 @@ var onRequest = async (ctx) => {
       const { results: jobRows } = await env.DB.prepare(sql).bind(...binds).all();
       const ids = (jobRows || []).map((r) => String(r.id));
       const filesByJob = /* @__PURE__ */ new Map();
+      const previewJobIds = /* @__PURE__ */ new Set();
+      await ensurePreviewTable(env).catch(() => {
+      });
+      ctx.waitUntil(maybePurgeOldPreviews(env).catch(() => {
+      }));
+      const cutoffIso = previewCutoffIso();
       if (ids.length > 0) {
         for (let i = 0; i < ids.length; i += 40) {
           const slice = ids.slice(i, i + 40);
           const placeholders = slice.map(() => "?").join(",");
-          const { results: fRows } = await env.DB.prepare(
-            `SELECT * FROM job_files WHERE job_id IN (${placeholders}) ORDER BY part_index ASC, created_at ASC`
-          ).bind(...slice).all();
-          for (const fr of fRows || []) {
+          const bRes = await env.DB.batch([
+            env.DB.prepare(
+              `SELECT * FROM job_files WHERE job_id IN (${placeholders}) ORDER BY part_index ASC, created_at ASC`
+            ).bind(...slice),
+            env.DB.prepare(
+              `SELECT job_id FROM job_previews WHERE job_id IN (${placeholders}) AND created_at >= ?`
+            ).bind(...slice, cutoffIso)
+          ]);
+          const fRows = bRes[0]?.results || [];
+          for (const fr of fRows) {
             const list = filesByJob.get(fr.job_id) || [];
             list.push(fr);
             filesByJob.set(fr.job_id, list);
           }
+          const pRows = bRes[1]?.results || [];
+          for (const pr of pRows) {
+            if (pr?.job_id) previewJobIds.add(String(pr.job_id));
+          }
         }
       }
-      const jobs = (jobRows || []).map((r) => hydrateJobRow(r, filesByJob.get(String(r.id)) || []));
+      const jobs = (jobRows || []).map((r) => {
+        const jid = String(r.id);
+        return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid));
+      });
       const appSettings = await getAppSettings(env);
       const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
       return withCookie(json({ ok: true, jobs, stats }), slidingCookie);
@@ -6438,9 +6534,14 @@ var onRequest = async (ctx) => {
         "SELECT id FROM jobs WHERE status IN ('failed','cancelled') AND (release_tag IS NULL OR release_tag = '') LIMIT 200"
       ).all();
       const deadIds = (deadRows || []).map((r) => r.id);
+      if (deadIds.length > 0) {
+        await ensurePreviewTable(env).catch(() => {
+        });
+      }
       for (const id of deadIds) {
         await env.DB.batch([
           env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(id),
+          env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(id),
           env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(id),
           env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(id)
         ]);
@@ -6455,6 +6556,75 @@ var onRequest = async (ctx) => {
       });
       if (!res.ok) return errorJson(res.error || "Could not retry failed jobs", 400);
       return withCookie(json(res), slidingCookie);
+    }
+    const mPrev = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/preview$/);
+    if (mPrev && request.method === "GET") {
+      const size = (url.searchParams.get("size") || "thumb").toLowerCase() === "full" ? "full" : "thumb";
+      const col = size === "full" ? "full_b64" : "thumb_b64";
+      await ensurePreviewTable(env);
+      const row = await env.DB.prepare(
+        `SELECT mime_type, ${col} AS b64, created_at FROM job_previews WHERE job_id = ?`
+      ).bind(mPrev[1]).first();
+      if (!row?.b64 || row.created_at < previewCutoffIso()) {
+        return errorJson("Preview not found or expired", 404);
+      }
+      const bytes = fromBase64(row.b64);
+      return withCookie(
+        new Response(bytes, {
+          status: 200,
+          headers: {
+            "Content-Type": row.mime_type === "image/jpeg" ? "image/jpeg" : "image/webp",
+            "Cache-Control": "private, max-age=86400, immutable",
+            "X-Content-Type-Options": "nosniff"
+          }
+        }),
+        slidingCookie
+      );
+    }
+    const mSkipEnc = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/skip-encode$/);
+    if (mSkipEnc && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      const row = await env.DB.prepare("SELECT id, status, config_json, destination FROM jobs WHERE id = ?").bind(mSkipEnc[1]).first();
+      if (!row) return errorJson("Job not found", 404);
+      const allowedStatuses = /* @__PURE__ */ new Set(["queued", "preflight", "cleanup", "downloading", "probing", "encoding"]);
+      if (!allowedStatuses.has(row.status)) {
+        return errorJson(`Cannot skip compression while job is ${row.status}`, 409);
+      }
+      const deliveryOverride = body.delivery === "bunkr" || body.delivery === "telegram" || body.delivery === "both" ? body.delivery : void 0;
+      const curCfg = {
+        ...BASE_ENCODER_CONFIG,
+        ...safeJsonParse(row.config_json, {})
+      };
+      curCfg.skipEncodeRequested = true;
+      if (deliveryOverride) {
+        curCfg.skipEncodeDelivery = deliveryOverride;
+        curCfg.delivery = deliveryOverride;
+      }
+      const nextDest = deliveryOverride || (row.destination === "telegram" || row.destination === "both" ? row.destination : "bunkr");
+      const nextStage = row.status === "probing" || row.status === "encoding" ? "Stopping encode \u2192 sending raw..." : "Will skip encode \u2192 send raw after download";
+      const ts = nowIso();
+      await env.DB.prepare(
+        `UPDATE jobs SET config_json = ?, destination = ?, stage_label = ?, updated_at = ?
+         WHERE id = ? AND status NOT IN ('completed','failed','cancelled','uploading','splitting')`
+      ).bind(JSON.stringify(curCfg), nextDest, nextStage, ts, row.id).run();
+      const pRow = await env.DB.prepare("SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = ?").bind(row.id, "job").first();
+      if (pRow?.payload_enc) {
+        try {
+          const dec = await decryptPayloadAesGcm(pRow.payload_enc, env.PAYLOAD_SECRET);
+          const pCfg = dec.config && typeof dec.config === "object" ? dec.config : {};
+          pCfg.skipEncodeRequested = true;
+          if (deliveryOverride) {
+            pCfg.skipEncodeDelivery = deliveryOverride;
+            pCfg.delivery = deliveryOverride;
+            dec.delivery = deliveryOverride;
+          }
+          dec.config = pCfg;
+          const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+          await env.DB.prepare("UPDATE job_payloads SET payload_enc = ? WHERE id = ?").bind(reEnc, row.id).run();
+        } catch {
+        }
+      }
+      return withCookie(json({ ok: true, delivery: nextDest, status: row.status }), slidingCookie);
     }
     const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
     if (mCancel && request.method === "POST") {
@@ -6488,6 +6658,8 @@ var onRequest = async (ctx) => {
       const body = await request.json().catch(() => ({}));
       const origCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(orig.config_json, {}) };
       const nextCfg = { ...origCfg, ...body.config || {} };
+      delete nextCfg.skipEncodeRequested;
+      delete nextCfg.skipEncodeDelivery;
       const appSettings = await getAppSettings(env);
       const newId = randomId("j");
       const ts = nowIso();
@@ -6540,8 +6712,11 @@ var onRequest = async (ctx) => {
       await env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(newId, "job", enc, ts).run();
       await dispatchCompressWorkflow(env, [newId], 1);
       if ((orig.status === "failed" || orig.status === "cancelled") && !orig.release_tag) {
+        await ensurePreviewTable(env).catch(() => {
+        });
         await env.DB.batch([
           env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(mRetry[1]),
+          env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(mRetry[1]),
           env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(mRetry[1]),
           env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(mRetry[1])
         ]);
@@ -6566,8 +6741,11 @@ var onRequest = async (ctx) => {
           });
         }
       }
+      await ensurePreviewTable(env).catch(() => {
+      });
       await env.DB.batch([
         env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(mJob[1]),
+        env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(mJob[1])
       ]);

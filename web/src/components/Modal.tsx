@@ -27,28 +27,44 @@ export function Modal({ open, title, onClose, children, footer }: ModalProps) {
     const dialog = ref.current;
     if (!dialog) return;
 
-    const handleClose = () => onClose();
+    const handleClose = () => {
+      dialog.returnValue = '';
+      onClose();
+    };
     dialog.addEventListener('close', handleClose);
 
-    // Fallback for browsers without native <dialog closedby="any"> support (e.g., Safari)
+    // Light-dismiss fallback for browsers without native <dialog closedby="any"> support (e.g., Safari)
     const supportsClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
-    const handleClick = (event: MouseEvent) => {
-      if (event.target !== dialog) return;
+    let pressedOutside = false;
+    const isOutside = (event: PointerEvent) => {
       const rect = dialog.getBoundingClientRect();
-      const inside =
-        rect.top <= event.clientY &&
-        event.clientY <= rect.top + rect.height &&
-        rect.left <= event.clientX &&
-        event.clientX <= rect.left + rect.width;
-      if (!inside) dialog.close();
+      return (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      );
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      pressedOutside = isOutside(event);
+    };
+    const handlePointerUp = (event: PointerEvent) => {
+      if (pressedOutside && isOutside(event)) {
+        pressedOutside = false;
+        dialog.close();
+      }
     };
     if (!supportsClosedBy) {
-      dialog.addEventListener('click', handleClick);
+      dialog.addEventListener('pointerdown', handlePointerDown);
+      dialog.addEventListener('pointerup', handlePointerUp);
     }
 
     return () => {
       dialog.removeEventListener('close', handleClose);
-      if (!supportsClosedBy) dialog.removeEventListener('click', handleClick);
+      if (!supportsClosedBy) {
+        dialog.removeEventListener('pointerdown', handlePointerDown);
+        dialog.removeEventListener('pointerup', handlePointerUp);
+      }
     };
   }, [onClose]);
 
@@ -60,7 +76,7 @@ export function Modal({ open, title, onClose, children, footer }: ModalProps) {
       {...({ closedby: 'any' } as Record<string, string>)}
     >
       <div className="modal-head">
-        <h3 id={titleId}>{title}</h3>
+        <h1 id={titleId} className="modal-title">{title}</h1>
         <button
           type="button"
           className="btn btn-ghost btn-icon"

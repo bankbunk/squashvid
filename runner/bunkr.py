@@ -72,7 +72,7 @@ def guess_mime_type(file_path: str) -> str:
     ext = os.path.splitext(file_path)[1].lower()
     if ext in MIME_FALLBACK:
         return MIME_FALLBACK[ext]
-    if re.fullmatch(r"\.z\d{2,}", ext):
+    if re.fullmatch(r"\.(z\d{2,}|\d{3})", ext):
         return "application/octet-stream"
     guessed, _ = mimetypes.guess_type(file_path)
     return guessed or "application/octet-stream"

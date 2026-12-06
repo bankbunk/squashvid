@@ -463,7 +463,7 @@ export function TorrentFileBrowser({
                 className={`seg-btn accent ${noCompress ? 'active' : ''}`}
                 style={{ padding: '3px 8px', fontSize: 11 }}
                 onClick={() => onNoCompressChange?.(true)}
-                title="Direct Leech: skip FFmpeg encoding and upload raw torrent files straight to Bunkr/Telegram (lossless-splits files >1,950 MB)"
+                title="Direct Leech: skip FFmpeg encoding and upload raw torrent files straight to Bunkr/Telegram (packs files >1,950 MB into stored split .zip parts)"
               >
                 Direct Leech (Raw)
               </button>

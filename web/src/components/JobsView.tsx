@@ -19,12 +19,15 @@ import {
   AlertTriangle,
   Sparkles,
   Clock,
+  Expand,
+  FastForward,
   X,
 } from 'lucide-react';
-import type { BunkrAlbum, DashboardStats, JobRecord, JobStatus } from '@shared/types.ts';
+import type { BunkrAlbum, DashboardStats, DeliveryMode, JobRecord, JobStatus } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 import { copyToClipboard, fmtBytes, fmtDuration, fmtRelativeTime, fmtSourceDisplay, sourceLabel } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
+import { PreviewLightbox } from './PreviewLightbox.tsx';
 
 const STAGES: Array<{ key: string; label: string; statuses: JobStatus[] }> = [
   { key: 'queue', label: 'Queue', statuses: ['queued'] },
@@ -90,6 +93,12 @@ export function JobsView({
   const [refreshingAlbums, setRefreshingAlbums] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
   const [clearingFailed, setClearingFailed] = useState(false);
+  const [previewJob, setPreviewJob] = useState<JobRecord | null>(null);
+  const [loadedPreviews, setLoadedPreviews] = useState<Set<string>>(() => new Set());
+  const [failedPreviews, setFailedPreviews] = useState<Set<string>>(() => new Set());
+  const [skipEncodeTarget, setSkipEncodeTarget] = useState<JobRecord | null>(null);
+  const [skipEncodeDelivery, setSkipEncodeDelivery] = useState<DeliveryMode>('bunkr');
+  const [submittingSkipEncode, setSubmittingSkipEncode] = useState(false);
 
   const visibleActiveJobs = useMemo(() => jobs.filter((j) => isActiveStatus(j.status)), [jobs]);
   const retryableFailedJobs = useMemo(() => {
@@ -216,6 +225,43 @@ export function JobsView({
       notify(err instanceof Error ? err.message : 'Cancel failed', 'err');
     } finally {
       setBusyId(null);
+    }
+  }
+
+  function openSkipEncodeModal(job: JobRecord) {
+    const curDelivery: DeliveryMode =
+      job.destination === 'telegram' || job.destination === 'both'
+        ? job.destination
+        : job.config?.delivery === 'telegram' || job.config?.delivery === 'both'
+          ? job.config.delivery
+          : 'bunkr';
+    setSkipEncodeDelivery(curDelivery);
+    setSkipEncodeTarget(job);
+  }
+
+  async function confirmSkipEncode() {
+    if (!skipEncodeTarget) return;
+    setSubmittingSkipEncode(true);
+    try {
+      const res = await api.skipEncodeJob(skipEncodeTarget.id, skipEncodeDelivery);
+      const destTxt =
+        res.delivery === 'telegram'
+          ? 'Telegram DM'
+          : res.delivery === 'both'
+            ? 'Bunkr + Telegram'
+            : 'Bunkr';
+      notify(
+        res.status === 'encoding' || res.status === 'probing'
+          ? `Stopping compression — runner will send raw to ${destTxt} on next heartbeat (~12s)`
+          : `Will skip compression and send raw to ${destTxt} right after download`,
+        'ok',
+      );
+      setSkipEncodeTarget(null);
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not request raw upload', 'err');
+    } finally {
+      setSubmittingSkipEncode(false);
     }
   }
 
@@ -502,6 +548,17 @@ export function JobsView({
                 ? Math.max(2, Math.min(100, (job.output_size_bytes / job.input_size_bytes) * 100))
                 : 0;
             const allLinks = job.files.map((f) => f.url).filter((u) => Boolean(u && /^https?:\/\//i.test(u)));
+            const primaryLink =
+              job.status === 'completed'
+                ? allLinks[0] || (job.album_url && /^https?:\/\//i.test(job.album_url) ? job.album_url : null)
+                : null;
+            const showPreview = Boolean(job.has_preview) && !failedPreviews.has(job.id);
+            const thumbLoaded = loadedPreviews.has(job.id);
+            const canSkipEncode =
+              active &&
+              ['queued', 'preflight', 'cleanup', 'downloading', 'probing', 'encoding'].includes(job.status) &&
+              !job.config?.torrentNoCompress;
+            const skipAlreadyRequested = Boolean(job.config?.skipEncodeRequested);
 
             const isSelected = active && selectedIds.has(job.id);
             const staleMin =
@@ -520,6 +577,47 @@ export function JobsView({
                         : 'is-cancelled'
                 }${isSelected ? ' is-selected' : ''}`}
               >
+                <div className={`job-card-shell ${showPreview ? 'has-preview' : ''}`}>
+                  {showPreview ? (
+                    <button
+                      type="button"
+                      className={`job-thumb-btn ${thumbLoaded ? 'is-loaded' : ''}`}
+                      onClick={() => setPreviewJob(job)}
+                      aria-label={`Open 12-frame collage preview for ${job.title}`}
+                      title="Click to inspect full HD 12-frame collage"
+                    >
+                      <img
+                        src={api.jobPreviewUrl(job.id, 'thumb')}
+                        alt={`Preview frames for ${job.title}`}
+                        width={184}
+                        height={104}
+                        loading="lazy"
+                        decoding="async"
+                        className={`job-thumb-img ${thumbLoaded ? 'is-loaded' : ''}`}
+                        onLoad={() =>
+                          setLoadedPreviews((prev) => {
+                            if (prev.has(job.id)) return prev;
+                            const next = new Set(prev);
+                            next.add(job.id);
+                            return next;
+                          })
+                        }
+                        onError={() =>
+                          setFailedPreviews((prev) => {
+                            if (prev.has(job.id)) return prev;
+                            const next = new Set(prev);
+                            next.add(job.id);
+                            return next;
+                          })
+                        }
+                      />
+                      <span className="job-thumb-badge mono" aria-hidden="true">
+                        <Expand size={10} /> 12f
+                      </span>
+                    </button>
+                  ) : null}
+
+                  <div className="job-card-main">
                 {/* Header */}
                 <div className="row-between" style={{ alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
                   <div style={{ minWidth: 0, flex: 1 }}>
@@ -548,6 +646,8 @@ export function JobsView({
                       <span className="badge">{sourceLabel(job.source_type)}</span>
                       {job.config?.torrentNoCompress ? (
                         <span className="badge amber" title="Direct Leech: uploaded raw without FFmpeg compression">Direct Leech</span>
+                      ) : skipAlreadyRequested && active ? (
+                        <span className="badge amber" title="Compression will be skipped and the raw file uploaded directly">Sending Raw</span>
                       ) : null}
                       {(job.source_type === 'torrent' || job.source_type === 'magnet') &&
                       (job.output_info?.torrentRoute
@@ -597,7 +697,20 @@ export function JobsView({
                         {job.gh_duration_sec ? ` · ran ${fmtDuration(job.gh_duration_sec)}` : ''}
                       </span>
                     </div>
-                    <div className="job-title">{job.title}</div>
+                    {primaryLink ? (
+                      <a
+                        href={primaryLink}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="job-title job-title-link"
+                        title={allLinks[0] ? 'Open video on Bunkr' : 'Open Bunkr album'}
+                      >
+                        <span>{job.title}</span>
+                        <ExternalLink size={12} className="job-title-ext" aria-hidden="true" />
+                      </a>
+                    ) : (
+                      <div className="job-title">{job.title}</div>
+                    )}
                     <div className="job-url" title={fmtSourceDisplay(job.source_url)}>{fmtSourceDisplay(job.source_url)}</div>
                   </div>
 
@@ -634,14 +747,25 @@ export function JobsView({
                         {job.album_name || 'Album'}
                       </a>
                     ) : null}
-                    {allLinks.length > 0 ? (
+                    {allLinks.length === 1 ? (
+                      <a
+                        href={allLinks[0]}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn btn-xs btn-primary"
+                        title="Open video on Bunkr"
+                      >
+                        Open <ExternalLink size={10} />
+                      </a>
+                    ) : allLinks.length > 1 ? (
                       <button
                         type="button"
-                        className="btn btn-xs btn-primary"
-                        onClick={() => void doCopy(`all-${job.id}`, allLinks.join('\n'), `Copied ${allLinks.length} link(s) for IDM`)}
+                        className="btn btn-xs"
+                        onClick={() => void doCopy(`all-${job.id}`, allLinks.join('\n'), `Copied ${allLinks.length} links`)}
+                        title="Copy all output links"
                       >
                         {copiedKey === `all-${job.id}` ? <Check size={11} /> : <Copy size={11} />}
-                        {allLinks.length > 1 ? `Copy All (${allLinks.length})` : 'Copy Link'}
+                        Copy All ({allLinks.length})
                       </button>
                     ) : null}
                     {job.gh_run_url && !job.log_purged ? (
@@ -650,15 +774,33 @@ export function JobsView({
                       </a>
                     ) : null}
                     {active ? (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-danger"
-                        disabled={isBusy}
-                        onClick={() => void handleCancel(job.id)}
-                      >
-                        {isBusy ? <Loader2 size={11} className="spin" /> : <Square size={10} />}
-                        Cancel
-                      </button>
+                      <>
+                        {canSkipEncode ? (
+                          <button
+                            type="button"
+                            className={`btn btn-xs ${skipAlreadyRequested ? '' : 'btn-amber'}`}
+                            disabled={isBusy || skipAlreadyRequested}
+                            onClick={() => openSkipEncodeModal(job)}
+                            title={
+                              skipAlreadyRequested
+                                ? 'Already queued to skip compression and upload raw'
+                                : 'Stop compression and immediately upload the original raw file'
+                            }
+                          >
+                            <FastForward size={11} />
+                            {skipAlreadyRequested ? 'Sending Raw…' : 'Send Raw'}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger"
+                          disabled={isBusy}
+                          onClick={() => void handleCancel(job.id)}
+                        >
+                          {isBusy ? <Loader2 size={11} className="spin" /> : <Square size={10} />}
+                          Cancel
+                        </button>
+                      </>
                     ) : (
                       <>
                         <button
@@ -820,7 +962,7 @@ export function JobsView({
                               <button
                                 type="button"
                                 className="btn btn-xs"
-                                onClick={() => void doCopy(f.id, f.url, 'Copied URL')}
+                                onClick={() => void doCopy(f.id, f.url, 'Copied link')}
                               >
                                 {copiedKey === f.id ? <Check size={11} /> : <Copy size={11} />}
                                 Copy
@@ -837,6 +979,8 @@ export function JobsView({
                     ))}
                   </div>
                 ) : null}
+                  </div>
+                </div>
               </article>
             );
           })}
@@ -957,6 +1101,85 @@ export function JobsView({
           </div>
         </div>
       </Modal>
+
+      {/* Mid-Encode Send Raw Confirmation Modal */}
+      <Modal
+        open={Boolean(skipEncodeTarget)}
+        onClose={() => { if (!submittingSkipEncode) setSkipEncodeTarget(null); }}
+        title="Send Raw Without Compression?"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              autoFocus
+              disabled={submittingSkipEncode}
+              onClick={() => setSkipEncodeTarget(null)}
+            >
+              Keep Encoding
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submittingSkipEncode}
+              onClick={() => void confirmSkipEncode()}
+            >
+              {submittingSkipEncode ? <Loader2 size={13} className="spin" /> : <FastForward size={13} />}
+              {submittingSkipEncode ? 'Requesting…' : 'Send Raw Now'}
+            </button>
+          </>
+        }
+      >
+        {skipEncodeTarget ? (
+          <div className="stack-md">
+            <div style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.5 }}>
+              {skipEncodeTarget.status === 'encoding' || skipEncodeTarget.status === 'probing'
+                ? 'Stops FFmpeg on the next heartbeat (~12s) and uploads the untouched downloaded file immediately.'
+                : 'Skips FFmpeg compression and uploads the untouched file as soon as downloading finishes.'}
+            </div>
+            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-1)', padding: '7px 10px', background: 'var(--bg-input)', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', wordBreak: 'break-word' }}>
+              {skipEncodeTarget.title}
+              {skipEncodeTarget.input_size_bytes ? ` · ${fmtBytes(skipEncodeTarget.input_size_bytes)}` : ''}
+            </div>
+            <div className="field">
+              <span className="field-label">Raw Delivery Destination</span>
+              <div className="segmented">
+                {(
+                  [
+                    ['bunkr', 'Bunkr'],
+                    ['telegram', 'Telegram DM'],
+                    ['both', 'Bunkr + Telegram'],
+                  ] as const
+                ).map(([mode, lbl]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`seg-btn accent ${skipEncodeDelivery === mode ? 'active' : ''}`}
+                    onClick={() => setSkipEncodeDelivery(mode)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+              Files over ~1,950 MB are automatically packed into stored split <code className="mono">.zip</code> parts so extraction produces a single untouched video file.
+            </div>
+          </div>
+        ) : null}
+      </Modal>
+
+      {/* Full HD Video Collage Lightbox Viewer */}
+      <PreviewLightbox
+        job={previewJob}
+        primaryLink={
+          previewJob && previewJob.status === 'completed'
+            ? previewJob.files.map((f) => f.url).find((u) => Boolean(u && /^https?:\/\//i.test(u))) ||
+              (previewJob.album_url && /^https?:\/\//i.test(previewJob.album_url) ? previewJob.album_url : null)
+            : null
+        }
+        onClose={() => setPreviewJob(null)}
+      />
     </div>
   );
 }

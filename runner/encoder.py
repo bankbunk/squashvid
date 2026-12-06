@@ -897,17 +897,31 @@ def enforce_size_limit(
         policy = "split_video"
 
     stem, ext = os.path.splitext(os.path.basename(output_path))
-    if policy == "split_zip":
-        split_dir = os.path.join(out_dir, "_zip_parts")
+    part_mib = max(250, min(1840, int((bunkr_max_bytes - 60_000_000) / (1024 * 1024))))
+
+    def _make_split_zip(subdir: str) -> list[str]:
+        split_dir = os.path.join(out_dir, subdir)
         os.makedirs(split_dir, exist_ok=True)
         zip_target = os.path.join(split_dir, f"{stem}.zip")
-        subprocess.run(["zip", "-0", "-j", "-s", "1850m", zip_target, output_path], check=True)
+        try:
+            subprocess.run(["zip", "-0", "-j", "-s", f"{part_mib}m", zip_target, output_path], check=True)
+        except Exception as z_exc:
+            shutil.rmtree(split_dir, ignore_errors=True)
+            os.makedirs(split_dir, exist_ok=True)
+            print(f"[size-guard] zip split failed ({z_exc}); falling back to 7z stored split zip", flush=True)
+            subprocess.run(["7z", "a", "-tzip", "-mx=0", f"-v{part_mib}m", zip_target, output_path], check=True)
         if delete_source:
             os.remove(output_path)
-        parts = sorted(os.path.join(split_dir, f) for f in os.listdir(split_dir) if os.path.isfile(os.path.join(split_dir, f)))
-        return parts
+        return sorted(
+            os.path.join(split_dir, f)
+            for f in os.listdir(split_dir)
+            if os.path.isfile(os.path.join(split_dir, f)) and os.path.getsize(os.path.join(split_dir, f)) > 0
+        )
 
-    # Default / lossless keyframe video split into playable parts (_part01.mp4, _part02.mp4, ...)
+    if policy == "split_zip":
+        return _make_split_zip("_zip_parts")
+
+    # Lossless keyframe video split into playable parts (_part01.mp4, _part02.mp4, ...)
     out_meta = probe_media(output_path)
     dur = max(10.0, float(out_meta.get("durationSec") or info.get("durationSec") or 60.0))
     target_part = bunkr_max_bytes - 140_000_000  # ~1810 MB target per segment for VBR headroom
@@ -937,10 +951,4 @@ def enforce_size_limit(
         num_parts += 1
 
     # Last resort: stored zip split (guaranteed exact byte bound)
-    split_dir = os.path.join(out_dir, "_zip_fallback")
-    os.makedirs(split_dir, exist_ok=True)
-    zip_target = os.path.join(split_dir, f"{stem}.zip")
-    subprocess.run(["zip", "-0", "-j", "-s", "1850m", zip_target, output_path], check=True)
-    if delete_source:
-        os.remove(output_path)
-    return sorted(os.path.join(split_dir, f) for f in os.listdir(split_dir) if os.path.isfile(os.path.join(split_dir, f)))
+    return _make_split_zip("_zip_fallback")

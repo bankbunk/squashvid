@@ -4,6 +4,7 @@ import type {
   BunkrUploadFile,
   ComposerSavedState,
   DashboardStats,
+  DeliveryMode,
   EncoderConfig,
   InspectedFileItem,
   JobRecord,
@@ -255,6 +256,15 @@ export const api = {
       `/api/jobs/${encodeURIComponent(id)}/cancel`,
       { method: 'POST' },
     ),
+
+  skipEncodeJob: (id: string, delivery?: DeliveryMode) =>
+    req<{ ok: boolean; delivery: DeliveryMode; status: string }>(
+      `/api/jobs/${encodeURIComponent(id)}/skip-encode`,
+      { method: 'POST', body: JSON.stringify(delivery ? { delivery } : {}) },
+    ),
+
+  jobPreviewUrl: (id: string, size: 'thumb' | 'full' = 'thumb') =>
+    `/api/jobs/${encodeURIComponent(id)}/preview?size=${size}`,
 
   retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string }) =>
     req<{ ok: boolean; jobId: string }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {

@@ -164,6 +164,8 @@ export interface EncoderConfig {
   torrentBundleNonVideo?: boolean; // Bundle selected non-video torrent files into one .zip archive
   torrentInfoHash?: string; // Canonical BitTorrent info_hash for automatic per-file duplicate tagging
   torrentSelectedNames?: string[]; // Exact original filenames included in this job for duplicate tagging
+  skipEncodeRequested?: boolean; // Mid-job signal to abort FFmpeg and upload raw downloaded file directly
+  skipEncodeDelivery?: DeliveryMode; // Optional destination override when skipping encode mid-job
   delivery?: DeliveryMode;
   tgMeta?: TelegramSourceMeta;
 }
@@ -307,6 +309,7 @@ export interface JobRecord {
   created_at: string;
   updated_at: string;
   completed_at?: string | null;
+  has_preview?: boolean;
   files: JobFileRecord[];
 }
 
