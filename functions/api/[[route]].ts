@@ -64,6 +64,22 @@ import {
   setTelegramAuthConfig,
 } from '../_lib/telegram.ts';
 import {
+  buildRunnerSeedboxPayload,
+  deleteSeedboxTorrent,
+  extractMagnetInfoHashHex,
+  findSeedboxTorrentByHash,
+  getSeedboxConfig,
+  getSeedboxHealth,
+  getSeedboxTorrentFiles,
+  inspectMagnetViaSeedbox,
+  listSeedboxTorrents,
+  maybeAutoCleanupSeedboxHash,
+  normalizeRelPath,
+  pollSeedboxMagnetInspection,
+  stageTorrentOnSeedbox,
+  type StagedSeedboxResult,
+} from '../_lib/seedbox.ts';
+import {
   BASE_ENCODER_CONFIG,
   BUILTIN_PRESETS,
   DEFAULT_APP_SETTINGS,
@@ -522,6 +538,7 @@ async function retryJobsBatch(
   }
 
   const appSettings = await getAppSettings(env);
+  const runnerSeedbox = buildRunnerSeedboxPayload(env);
   const batchId = toRetry.length > 1 ? randomId('batch') : null;
   const ts = nowIso();
   const newIds: string[] = [];
@@ -533,6 +550,46 @@ async function retryJobsBatch(
     };
     delete nextCfg.skipEncodeRequested;
     delete nextCfg.skipEncodeDelivery;
+    let includeSeedbox = false;
+    if (nextCfg.torrentEngine === 'seedbox' && runnerSeedbox) {
+      try {
+        let tb64: string | null = null;
+        if (orig.inspection_id) {
+          const iRow = await env.DB.prepare('SELECT torrent_b64 FROM inspections WHERE id = ?')
+            .bind(orig.inspection_id)
+            .first<{ torrent_b64: string | null }>();
+          tb64 = iRow?.torrent_b64 ?? null;
+        }
+        const selSetStr = expandSelectedIndexSet(orig.selected_files as string | null);
+        const wantedIds = selSetStr ? new Set(Array.from(selSetStr, (s) => Number(s)).filter((n) => n > 0)) : null;
+        const wantedPaths =
+          Array.isArray(nextCfg.seedboxSelectedPaths) && nextCfg.seedboxSelectedPaths.length > 0
+            ? new Set(nextCfg.seedboxSelectedPaths.map(normalizeRelPath))
+            : null;
+        const staged = await stageTorrentOnSeedbox(env, {
+          sourceUrl: String(orig.source_url),
+          infoHash: nextCfg.seedboxHash || nextCfg.torrentInfoHash || null,
+          torrentB64: tb64,
+          wantedIds1Based: wantedIds,
+          wantedRelPaths: wantedPaths,
+          selectedBytes: typeof orig.input_size_bytes === 'number' ? orig.input_size_bytes : null,
+          cleanup: nextCfg.seedboxCleanup || appSettings.seedboxDefaultPrivateCleanup,
+          settings: appSettings,
+        });
+        nextCfg.seedboxHash = staged.hash;
+        nextCfg.seedboxOwned = staged.seedboxOwned;
+        nextCfg.seedboxSavePath = staged.savePath;
+        includeSeedbox = true;
+      } catch {
+        if (!String(orig.source_url || '').toLowerCase().startsWith('seedbox://')) {
+          nextCfg.torrentEngine = 'runner';
+          delete nextCfg.seedboxHash;
+          delete nextCfg.seedboxOwned;
+        }
+      }
+    } else if (nextCfg.torrentEngine === 'seedbox' && !runnerSeedbox && !String(orig.source_url || '').toLowerCase().startsWith('seedbox://')) {
+      nextCfg.torrentEngine = 'runner';
+    }
     const delivery =
       nextCfg.delivery === 'telegram' || nextCfg.delivery === 'both'
         ? nextCfg.delivery
@@ -586,6 +643,7 @@ async function retryJobsBatch(
         delivery,
         tg_meta: nextCfg.tgMeta || null,
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+        ...(includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
       },
       env.PAYLOAD_SECRET,
     );
@@ -1028,6 +1086,9 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       d.output_info && typeof d.output_info === 'object' ? (d.output_info as Record<string, unknown>) : null;
     ctx.waitUntil(
       (async () => {
+        if (status === 'completed' && jobCfg.seedboxHash && jobCfg.seedboxOwned && jobCfg.seedboxCleanup === 'delete_after') {
+          await maybeAutoCleanupSeedboxHash(env, jobCfg.seedboxHash).catch(() => {});
+        }
         await sendCompletionNotifications(
           settings,
           {
@@ -1660,15 +1721,16 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
     // 4. Bootstrap (fast parallel load of all cloud-synced GUI state)
     if (path === '/api/bootstrap' && request.method === 'GET') {
-      const [appSettings, composerState, customPresets, albums, bunkrHealth, repoInfo] = await Promise.all([
-        getAppSettings(env),
+      const appSettings = await getAppSettings(env);
+      const [composerState, customPresets, albums, bunkrHealth, repoInfo, seedboxHealth, stats] = await Promise.all([
         getComposerState(env),
         listCustomPresets(env),
         bunkrListAlbums(env).catch(() => []),
         bunkrCheck(env),
         getRepoInfo(env),
+        getSeedboxHealth(env, { timeoutMs: 2500, settings: appSettings }),
+        getDashboardStats(env, appSettings.monthlyMinuteBudget),
       ]);
-      const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
       return withCookie(
         json({
           ok: true,
@@ -1680,6 +1742,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           stats,
           bunkrHealth,
           repoInfo,
+          seedboxHealth,
         }),
         slidingCookie,
       );
@@ -1692,12 +1755,26 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     if (path === '/api/settings' && request.method === 'PUT') {
       const incoming = await readJsonBody<Partial<AppSettings>>(request);
       const current = await getAppSettings(env);
+      const pubClean =
+        incoming.seedboxDefaultPublicCleanup === 'keep_seeding' || incoming.seedboxDefaultPublicCleanup === 'delete_after'
+          ? incoming.seedboxDefaultPublicCleanup
+          : current.seedboxDefaultPublicCleanup;
+      const privClean =
+        incoming.seedboxDefaultPrivateCleanup === 'keep_seeding' || incoming.seedboxDefaultPrivateCleanup === 'delete_after'
+          ? incoming.seedboxDefaultPrivateCleanup
+          : current.seedboxDefaultPrivateCleanup;
       const merged: AppSettings = {
         ...DEFAULT_APP_SETTINGS,
         ...current,
         ...incoming,
         monthlyMinuteBudget: Math.max(100, Math.min(100000, Number(incoming.monthlyMinuteBudget ?? current.monthlyMinuteBudget) || 2000)),
         bunkrChunkMb: Math.max(10, Math.min(90, Number(incoming.bunkrChunkMb ?? current.bunkrChunkMb) || 50)),
+        seedboxEnabled: typeof incoming.seedboxEnabled === 'boolean' ? incoming.seedboxEnabled : current.seedboxEnabled,
+        seedboxQuotaGb: Math.max(50, Math.min(100000, Number(incoming.seedboxQuotaGb ?? current.seedboxQuotaGb) || 500)),
+        seedboxCycleResetDay: Math.max(1, Math.min(28, Math.round(Number(incoming.seedboxCycleResetDay ?? current.seedboxCycleResetDay) || 7))),
+        seedboxDefaultPublicCleanup: pubClean,
+        seedboxDefaultPrivateCleanup: privClean,
+        seedboxPrivateMaxRatio: Math.max(0, Math.min(50, Number(incoming.seedboxPrivateMaxRatio ?? current.seedboxPrivateMaxRatio) || 0)),
       };
       await saveSettingKey(env, 'app_settings', merged);
       return withCookie(json({ ok: true, settings: merged }), slidingCookie);
@@ -1773,7 +1850,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const urls = (body.urls || []).map((u) => String(u).trim()).filter(Boolean).slice(0, 25);
       if (!urls.length) return errorJson('Provide at least one URL');
 
-      const [bunkrHealth, items] = await Promise.all([
+      const appSettings = await getAppSettings(env);
+      const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
+      const [bunkrHealth, rawItems] = await Promise.all([
         bunkrCheck(env),
         Promise.all(
           urls.map((u) =>
@@ -1786,6 +1865,17 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           ),
         ),
       ]);
+      const items = checkSeedbox
+        ? await Promise.all(
+            rawItems.map(async (it) => {
+              if (it.sourceType !== 'torrent' && it.sourceType !== 'magnet') return it;
+              const h = it.infoHash || (it.sourceType === 'magnet' ? extractMagnetInfoHashHex(it.normalizedUrl) : null);
+              if (!h) return it;
+              const match = await findSeedboxTorrentByHash(env, h, 1800);
+              return match ? { ...it, infoHash: h, seedboxMatch: match } : { ...it, infoHash: h };
+            }),
+          )
+        : rawItems;
       return withCookie(json({ ok: true, bunkrHealth, items }), slidingCookie);
     }
 
@@ -1810,7 +1900,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       if (bytes.byteLength > 4_000_000) return errorJson('.torrent file must be under 4 MB');
       const parsed = parseTorrentBytes(bytes);
       const infoHash = await computeTorrentInfoHash(parsed);
-      const { files: annotatedFiles, alreadyDoneCount } = await annotateTorrentFilesWithHistory(env, infoHash, parsed.files);
+      const appSettings = await getAppSettings(env);
+      const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
+      const [{ files: annotatedFiles, alreadyDoneCount }, seedboxMatch] = await Promise.all([
+        annotateTorrentFilesWithHistory(env, infoHash, parsed.files),
+        checkSeedbox ? findSeedboxTorrentByHash(env, infoHash, 1800) : Promise.resolve(null),
+      ]);
       const id = randomId('insp');
       const safeTorrentUri = `torrent://${id}/${encodeURIComponent(fileName)}`;
       const ts = nowIso();
@@ -1835,6 +1930,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             is_private: parsed.isPrivate,
             tracker_count: parsed.trackerCount,
             is_v2_only: parsed.isV2Only,
+            seedbox_match: seedboxMatch,
             files: annotatedFiles,
           },
         }),
@@ -1842,7 +1938,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       );
     }
 
-    // 9. Remote Metadata Inspection (magnet DHT / yt-dlp playlist — 0 idle minutes!)
+    // 9. Remote Metadata Inspection (instant Seedbox magnet resolve with 0 Actions runs, or inspect.yml fallback!)
     if (path === '/api/inspect/remote' && request.method === 'POST') {
       const body = await readJsonBody<{
         url?: string;
@@ -1856,6 +1952,78 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const stype = classifySourceUrl(targetUrl, body.sourceType || 'auto');
       const id = randomId('insp');
       const ts = nowIso();
+
+      // Fast path: magnet metadata resolution directly on Giga-Rapid qBittorrent (stopCondition=MetadataReceived, 0 GitHub runs!)
+      if (stype === 'magnet' && targetUrl.toLowerCase().startsWith('magnet:')) {
+        const sbRes = await inspectMagnetViaSeedbox(env, targetUrl, 14_000);
+        if (sbRes.status === 'ready' && sbRes.files?.length) {
+          const histRes = await annotateTorrentFilesWithHistory(env, sbRes.infoHash || null, sbRes.files);
+          const seedboxMatch = sbRes.alreadyOnSeedbox && sbRes.infoHash
+            ? await findSeedboxTorrentByHash(env, sbRes.infoHash, 1800)
+            : null;
+          await env.DB.prepare(
+            `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
+             VALUES (?, ?, 'magnet', ?, 'ready', ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              id,
+              targetUrl,
+              sbRes.title || filenameFromUrl(targetUrl),
+              JSON.stringify(sbRes.files),
+              sbRes.torrentB64 ?? null,
+              sbRes.totalSizeBytes ?? null,
+              ts,
+              ts,
+            )
+            .run();
+          return withCookie(
+            json({
+              ok: true,
+              id,
+              status: 'ready',
+              via: 'seedbox',
+              inspection: {
+                id,
+                source_url: targetUrl,
+                source_type: 'magnet',
+                title: sbRes.title || filenameFromUrl(targetUrl),
+                status: 'ready',
+                total_size_bytes: sbRes.totalSizeBytes ?? null,
+                info_hash: sbRes.infoHash || null,
+                already_done_count: histRes.alreadyDoneCount,
+                is_private: Boolean(sbRes.isPrivate),
+                seedbox_match: seedboxMatch,
+                files: histRes.files,
+                created_at: ts,
+              },
+            }),
+            slidingCookie,
+          );
+        }
+        if (sbRes.status === 'pending') {
+          await env.DB.prepare(
+            `INSERT INTO inspections (id, source_url, source_type, title, status, created_at, updated_at)
+             VALUES (?, ?, 'magnet', ?, 'running', ?, ?)`,
+          )
+            .bind(id, targetUrl, filenameFromUrl(targetUrl), ts, ts)
+            .run();
+          // Also persist encrypted inspect payload in case seedbox times out after 55s and falls back to inspect.yml
+          const encFallback = await encryptPayloadAesGcm(
+            {
+              source_url: targetUrl,
+              source_type: 'magnet',
+              config: { referer: body.referer || '', userAgent: body.userAgent || '', sourceOverride: body.sourceType || 'auto' },
+              cookies: body.cookies || null,
+            },
+            env.PAYLOAD_SECRET,
+          );
+          await env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
+            .bind(id, 'inspect', encFallback, ts)
+            .run();
+          return withCookie(json({ ok: true, id, status: 'running', via: 'seedbox' }), slidingCookie);
+        }
+      }
+
       await env.DB.prepare(
         `INSERT INTO inspections (id, source_url, source_type, title, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
@@ -1886,7 +2054,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(id).run();
         return errorJson(msg, 502);
       }
-      return withCookie(json({ ok: true, id, status: 'queued' }), slidingCookie);
+      return withCookie(json({ ok: true, id, status: 'queued', via: 'runner' }), slidingCookie);
     }
 
     const mInsp = path.match(/^\/api\/inspect\/([A-Za-z0-9_-]+)$/);
@@ -1899,7 +2067,48 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       if (!row) return errorJson('Inspection not found', 404);
       if (row.status === 'queued' || row.status === 'running') {
         const ageMs = Date.now() - new Date(String(row.created_at)).getTime();
-        if (ageMs > 11 * 60_000) {
+        // Continue polling Giga-Rapid magnet metadata if initiated via Seedbox (status='running' & no gh_run_id)
+        if (row.source_type === 'magnet' && row.status === 'running' && !row.gh_run_id) {
+          const timedOutOnSeedbox = ageMs > 55_000;
+          const pollRes = await pollSeedboxMagnetInspection(env, String(row.source_url || ''), timedOutOnSeedbox);
+          if (pollRes.status === 'ready' && pollRes.files?.length) {
+            const tsNow = nowIso();
+            await env.DB.prepare(
+              `UPDATE inspections SET status = 'ready', title = ?, files_json = ?, torrent_b64 = ?, total_size_bytes = ?, updated_at = ? WHERE id = ?`,
+            )
+              .bind(
+                pollRes.title || String(row.title || 'Torrent'),
+                JSON.stringify(pollRes.files),
+                pollRes.torrentB64 ?? null,
+                pollRes.totalSizeBytes ?? null,
+                tsNow,
+                mInsp[1],
+              )
+              .run();
+            await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(mInsp[1]).run();
+            row.status = 'ready';
+            row.title = pollRes.title || row.title;
+            row.files_json = JSON.stringify(pollRes.files);
+            row.total_size_bytes = pollRes.totalSizeBytes ?? null;
+          } else if (pollRes.status === 'unavailable' || timedOutOnSeedbox) {
+            // Fall back seamlessly to inspect.yml on GitHub Actions!
+            try {
+              await dispatchInspectWorkflow(env, mInsp[1]);
+              await env.DB.prepare("UPDATE inspections SET status = 'queued', updated_at = ? WHERE id = ?")
+                .bind(nowIso(), mInsp[1])
+                .run();
+              row.status = 'queued';
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Magnet inspect failed';
+              await env.DB.prepare("UPDATE inspections SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?")
+                .bind(msg, nowIso(), mInsp[1])
+                .run();
+              row.status = 'failed';
+              row.error_message = msg;
+            }
+          }
+        }
+        if ((row.status === 'queued' || row.status === 'running') && ageMs > 11 * 60_000) {
           await env.DB.prepare("UPDATE inspections SET status = 'failed', error_message = 'Inspection timed out after 11 minutes.', updated_at = ? WHERE id = ?")
             .bind(nowIso(), mInsp[1])
             .run();
@@ -1909,11 +2118,15 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       }
       const rawFiles = safeJsonParse<InspectedFileItem[]>(row.files_json as string, []);
       const isTorInsp = row.source_type === 'torrent' || row.source_type === 'magnet';
-      const inspHash = isTorInsp ? extractMagnetInfoHash(String(row.source_url || '')) : null;
-      const histRes =
+      const inspHash = isTorInsp ? (extractMagnetInfoHashHex(String(row.source_url || '')) || extractMagnetInfoHash(String(row.source_url || ''))) : null;
+      const appSettings = isTorInsp && row.status === 'ready' ? await getAppSettings(env).catch(() => null) : null;
+      const checkSb = Boolean(appSettings && appSettings.seedboxEnabled !== false && getSeedboxConfig(env));
+      const [histRes, seedboxMatch] = await Promise.all([
         isTorInsp && row.status === 'ready' && rawFiles.length > 0
-          ? await annotateTorrentFilesWithHistory(env, inspHash, rawFiles)
-          : { files: rawFiles, alreadyDoneCount: 0 };
+          ? annotateTorrentFilesWithHistory(env, inspHash, rawFiles)
+          : Promise.resolve({ files: rawFiles, alreadyDoneCount: 0 }),
+        checkSb && inspHash ? findSeedboxTorrentByHash(env, inspHash, 1500) : Promise.resolve(null),
+      ]);
       return withCookie(
         json({
           ok: true,
@@ -1926,6 +2139,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             total_size_bytes: row.total_size_bytes,
             info_hash: inspHash,
             already_done_count: histRes.alreadyDoneCount,
+            seedbox_match: seedboxMatch,
             error_message: row.error_message,
             files: histRes.files,
             created_at: row.created_at,
@@ -2025,6 +2239,11 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           torrentNoCompress?: boolean;
           torrentBundleNonVideo?: boolean;
           torrentPackZip?: boolean;
+          torrentEngine?: 'seedbox' | 'runner';
+          seedboxHash?: string;
+          seedboxCleanup?: 'keep_seeding' | 'delete_after';
+          seedboxSelectedPaths?: string[];
+          torrentIsPrivate?: boolean;
         }>;
         presetId?: string;
         presetName?: string;
@@ -2043,11 +2262,122 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       if (!items.length) return errorJson('Provide at least one source URL or torrent');
 
       const appSettings = await getAppSettings(env);
+      const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
       const config: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
       const customPresets = await listCustomPresets(env);
       const presetId = body.presetId || 'custom';
       const presetObj = BUILTIN_PRESETS.find((p) => p.id === presetId) || customPresets.find((p) => p.id === presetId);
       const presetName = body.presetName || presetObj?.name || 'Custom';
+
+      // Atomic Seedbox Staging: group all items sharing the same torrent and stage ONCE in qBittorrent
+      // with the union of selected files BEFORE dispatching parallel GitHub Actions runners!
+      const stagedByGroup = new Map<string, StagedSeedboxResult>();
+      const fallbackWarnings: string[] = [];
+      const sbGroupMap = new Map<
+        string,
+        {
+          sourceUrl: string;
+          infoHash: string | null;
+          inspectionId: string | null;
+          wantsAll: boolean;
+          ids: Set<number>;
+          relPaths: Set<string>;
+          totalBytes: number;
+          isPrivateHint: boolean;
+          cleanup: 'keep_seeding' | 'delete_after';
+          isSeedboxOnly: boolean;
+        }
+      >();
+      const itemGroupKey = new Map<number, string>();
+
+      for (let idx = 0; idx < items.length; idx++) {
+        const it = items[idx];
+        const srcUrl = String(it.url).trim();
+        const isSbUri = srcUrl.toLowerCase().startsWith('seedbox://');
+        const stype =
+          it.sourceType && it.sourceType !== 'auto'
+            ? it.sourceType
+            : classifySourceUrl(srcUrl, config.sourceOverride || 'auto');
+        if (stype !== 'torrent' && stype !== 'magnet' && !isSbUri) continue;
+        const wantsSeedbox = isSbUri || it.torrentEngine === 'seedbox';
+        if (!wantsSeedbox) continue;
+        if (!runnerSeedbox) {
+          if (isSbUri) return errorJson('Seedbox is not configured or disabled.', 503);
+          continue;
+        }
+        const rawHash = (it.seedboxHash || it.torrentInfoHash || extractMagnetInfoHashHex(srcUrl) || '').trim().toLowerCase();
+        const gKey = rawHash || it.inspectionId || srcUrl;
+        itemGroupKey.set(idx, gKey);
+        let grp = sbGroupMap.get(gKey);
+        if (!grp) {
+          const defClean = it.torrentIsPrivate
+            ? appSettings.seedboxDefaultPrivateCleanup
+            : appSettings.seedboxDefaultPublicCleanup;
+          grp = {
+            sourceUrl: srcUrl,
+            infoHash: rawHash || null,
+            inspectionId: it.inspectionId || null,
+            wantsAll: false,
+            ids: new Set<number>(),
+            relPaths: new Set<string>(),
+            totalBytes: 0,
+            isPrivateHint: Boolean(it.torrentIsPrivate),
+            cleanup: it.seedboxCleanup === 'delete_after' || it.seedboxCleanup === 'keep_seeding' ? it.seedboxCleanup : defClean,
+            isSeedboxOnly: isSbUri,
+          };
+          sbGroupMap.set(gKey, grp);
+        }
+        if (!it.selectedFiles || it.selectedFiles === 'all') {
+          grp.wantsAll = true;
+        } else {
+          const parsedIds = expandSelectedIndexSet(it.selectedFiles);
+          if (parsedIds) {
+            for (const idStr of parsedIds) {
+              const n = Number(idStr);
+              if (n > 0) grp.ids.add(n);
+            }
+          }
+        }
+        if (Array.isArray(it.seedboxSelectedPaths)) {
+          for (const rp of it.seedboxSelectedPaths) {
+            const norm = normalizeRelPath(rp);
+            if (norm) grp.relPaths.add(norm);
+          }
+        }
+        if (typeof it.knownSizeBytes === 'number' && it.knownSizeBytes > 0) {
+          grp.totalBytes += it.knownSizeBytes;
+        }
+      }
+
+      for (const [gKey, grp] of sbGroupMap.entries()) {
+        try {
+          let torrentB64: string | null = null;
+          if (grp.inspectionId) {
+            const iRow = await env.DB.prepare('SELECT torrent_b64 FROM inspections WHERE id = ?')
+              .bind(grp.inspectionId)
+              .first<{ torrent_b64: string | null }>();
+            torrentB64 = iRow?.torrent_b64 ?? null;
+          }
+          const staged = await stageTorrentOnSeedbox(env, {
+            sourceUrl: grp.sourceUrl,
+            infoHash: grp.infoHash,
+            torrentB64,
+            wantedIds1Based: grp.wantsAll ? null : grp.ids.size > 0 ? grp.ids : null,
+            wantedRelPaths: grp.wantsAll ? null : grp.relPaths.size > 0 ? grp.relPaths : null,
+            selectedBytes: grp.totalBytes > 0 ? grp.totalBytes : null,
+            isPrivateHint: grp.isPrivateHint,
+            cleanup: grp.cleanup,
+            settings: appSettings,
+          });
+          stagedByGroup.set(gKey, staged);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Seedbox staging failed';
+          if (grp.isSeedboxOnly) {
+            return errorJson(`Seedbox error: ${msg}`, 502);
+          }
+          fallbackWarnings.push(`Seedbox unavailable (${msg}); fell back to GitHub Runner (WARP).`);
+        }
+      }
 
       // Handle Bunkr album resolution ONCE for the entire batch
       let albumId: string | null = null;
@@ -2084,7 +2414,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const ts = nowIso();
       const createdJobIds: string[] = [];
 
-      for (const item of items) {
+      for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
+        const item = items[itemIdx];
         const srcUrl = String(item.url).trim();
         const stype = item.sourceType && item.sourceType !== 'auto'
           ? item.sourceType
@@ -2099,13 +2430,25 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           }
         }
         const hasFileNames = Object.keys(cleanFileNames).length > 0;
+        const gKey = itemGroupKey.get(itemIdx);
+        const staged = gKey ? stagedByGroup.get(gKey) : undefined;
         const cleanInfoHash =
-          typeof item.torrentInfoHash === 'string' && /^[a-fA-F0-9]{32,64}$/.test(item.torrentInfoHash.trim())
+          staged?.hash ||
+          (typeof item.torrentInfoHash === 'string' && /^[a-fA-F0-9]{32,64}$/.test(item.torrentInfoHash.trim())
             ? item.torrentInfoHash.trim().toLowerCase()
-            : undefined;
+            : undefined);
         const cleanSelNames = Array.isArray(item.torrentSelectedNames)
           ? item.torrentSelectedNames.map((n) => String(n || '').trim().slice(0, 240)).filter(Boolean).slice(0, 200)
           : undefined;
+        const cleanSelPaths = Array.isArray(item.seedboxSelectedPaths)
+          ? item.seedboxSelectedPaths.map((p) => String(p || '').trim().slice(0, 400)).filter(Boolean).slice(0, 400)
+          : undefined;
+        const sbCleanup =
+          item.seedboxCleanup === 'delete_after' || item.seedboxCleanup === 'keep_seeding'
+            ? item.seedboxCleanup
+            : staged?.isPrivate
+              ? appSettings.seedboxDefaultPrivateCleanup
+              : appSettings.seedboxDefaultPublicCleanup;
         const itemConfig: EncoderConfig & { fileNames?: Record<string, string> } = {
           ...config,
           ...(itemCustomName ? { customName: itemCustomName } : {}),
@@ -2115,6 +2458,18 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           ...(typeof item.torrentNoCompress === 'boolean' ? { torrentNoCompress: item.torrentNoCompress } : {}),
           ...(typeof item.torrentBundleNonVideo === 'boolean' ? { torrentBundleNonVideo: item.torrentBundleNonVideo } : {}),
           ...(typeof item.torrentPackZip === 'boolean' ? { torrentPackZip: item.torrentPackZip } : {}),
+          ...(staged
+            ? {
+                torrentEngine: 'seedbox' as const,
+                seedboxHash: staged.hash,
+                seedboxOwned: staged.seedboxOwned,
+                seedboxCleanup: staged.seedboxOwned ? sbCleanup : 'keep_seeding',
+                seedboxSavePath: staged.savePath,
+                ...(cleanSelPaths?.length ? { seedboxSelectedPaths: cleanSelPaths } : {}),
+              }
+            : stype === 'torrent' || stype === 'magnet'
+              ? { torrentEngine: 'runner' as const }
+              : {}),
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId('j');
@@ -2124,7 +2479,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
            progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
            selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
           .bind(
             jobId,
@@ -2133,6 +2488,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             srcUrl,
             urlHash,
             stype,
+            staged ? 'Staged on Seedbox · waiting for runner...' : 'Waiting for GitHub runner...',
             presetId,
             presetName,
             JSON.stringify(itemConfig),
@@ -2166,6 +2522,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             delivery,
             tg_meta: itemConfig.tgMeta || null,
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+            ...(staged && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
           },
           env.PAYLOAD_SECRET,
         );
@@ -2199,6 +2556,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           jobIds: createdJobIds,
           album: albumId ? { id: albumId, name: albumName, url: albumUrl } : null,
           createdAlbum,
+          ...(fallbackWarnings.length ? { warnings: fallbackWarnings } : {}),
         }),
         slidingCookie,
       );
@@ -2475,6 +2833,52 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       delete nextCfg.skipEncodeRequested;
       delete nextCfg.skipEncodeDelivery;
       const appSettings = await getAppSettings(env);
+      const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
+      let includeSeedbox = false;
+      const isSbUri = String(orig.source_url || '').toLowerCase().startsWith('seedbox://');
+      if ((nextCfg.torrentEngine === 'seedbox' || isSbUri) && runnerSeedbox) {
+        try {
+          let tb64: string | null = null;
+          if (orig.inspection_id) {
+            const iRow = await env.DB.prepare('SELECT torrent_b64 FROM inspections WHERE id = ?')
+              .bind(orig.inspection_id)
+              .first<{ torrent_b64: string | null }>();
+            tb64 = iRow?.torrent_b64 ?? null;
+          }
+          const selSetStr = expandSelectedIndexSet(orig.selected_files as string | null);
+          const wantedIds = selSetStr ? new Set(Array.from(selSetStr, (s) => Number(s)).filter((n) => n > 0)) : null;
+          const wantedPaths =
+            Array.isArray(nextCfg.seedboxSelectedPaths) && nextCfg.seedboxSelectedPaths.length > 0
+              ? new Set(nextCfg.seedboxSelectedPaths.map(normalizeRelPath))
+              : null;
+          const staged = await stageTorrentOnSeedbox(env, {
+            sourceUrl: String(orig.source_url),
+            infoHash: nextCfg.seedboxHash || nextCfg.torrentInfoHash || null,
+            torrentB64: tb64,
+            wantedIds1Based: wantedIds,
+            wantedRelPaths: wantedPaths,
+            selectedBytes: typeof orig.input_size_bytes === 'number' ? orig.input_size_bytes : null,
+            cleanup: nextCfg.seedboxCleanup || appSettings.seedboxDefaultPrivateCleanup,
+            settings: appSettings,
+          });
+          nextCfg.torrentEngine = 'seedbox';
+          nextCfg.seedboxHash = staged.hash;
+          nextCfg.seedboxOwned = staged.seedboxOwned;
+          nextCfg.seedboxSavePath = staged.savePath;
+          includeSeedbox = true;
+        } catch (sbErr) {
+          if (isSbUri) {
+            return errorJson(`Seedbox error: ${sbErr instanceof Error ? sbErr.message : 'unavailable'}`, 502);
+          }
+          nextCfg.torrentEngine = 'runner';
+          delete nextCfg.seedboxHash;
+          delete nextCfg.seedboxOwned;
+        }
+      } else if (isSbUri) {
+        return errorJson('Seedbox is not configured or disabled.', 503);
+      } else if (nextCfg.torrentEngine === 'seedbox') {
+        nextCfg.torrentEngine = 'runner';
+      }
       const newId = randomId('j');
       const ts = nowIso();
 
@@ -2530,6 +2934,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           delivery: retryDelivery,
           tg_meta: nextCfg.tgMeta || null,
           bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+          ...(includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
         },
         env.PAYLOAD_SECRET,
       );
@@ -2712,6 +3117,61 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       return withCookie(json({ ok: true }), slidingCookie);
     }
 
+    // 11c. Seedbox (Giga-Rapid) Control & File Inspection Endpoints
+    if (path === '/api/seedbox/status' && request.method === 'GET') {
+      const appSettings = await getAppSettings(env);
+      const health = await getSeedboxHealth(env, { timeoutMs: 5000, settings: appSettings });
+      return withCookie(json({ ok: true, health }), slidingCookie);
+    }
+    if (path === '/api/seedbox/torrents' && request.method === 'GET') {
+      const appSettings = await getAppSettings(env);
+      const health = await getSeedboxHealth(env, { timeoutMs: 5000, settings: appSettings });
+      if (!health.ok) {
+        return withCookie(json({ ok: true, health, torrents: [] }), slidingCookie);
+      }
+      const torrents = await listSeedboxTorrents(env, 8000);
+      return withCookie(json({ ok: true, health, torrents }), slidingCookie);
+    }
+    const mSbFiles = path.match(/^\/api\/seedbox\/torrents\/([a-fA-F0-9]{32,64})\/files$/);
+    if (mSbFiles && request.method === 'GET') {
+      const appSettings = await getAppSettings(env);
+      if (appSettings.seedboxEnabled === false || !getSeedboxConfig(env)) {
+        return errorJson('Seedbox is not available', 503);
+      }
+      const res = await getSeedboxTorrentFiles(env, mSbFiles[1]);
+      if (!res) return errorJson('Torrent not found on Seedbox', 404);
+      const hist = await annotateTorrentFilesWithHistory(env, res.torrent.hash, res.files);
+      return withCookie(
+        json({
+          ok: true,
+          torrent: res.torrent,
+          files: hist.files,
+          already_done_count: hist.alreadyDoneCount,
+        }),
+        slidingCookie,
+      );
+    }
+    const mSbDel = path.match(/^\/api\/seedbox\/torrents\/([a-fA-F0-9]{32,64})$/);
+    if (mSbDel && request.method === 'DELETE') {
+      const cleanHash = mSbDel[1].toLowerCase();
+      const forceDel = url.searchParams.get('force') === '1';
+      if (!forceDel) {
+        const activeRow = await env.DB.prepare(
+          `SELECT COUNT(*) AS n FROM jobs
+           WHERE status NOT IN ('completed','failed','cancelled')
+             AND INSTR(LOWER(config_json), ?) > 0`,
+        )
+          .bind(cleanHash)
+          .first<{ n: number }>();
+        if (Number(activeRow?.n || 0) > 0) {
+          return errorJson('Cannot delete torrent while an active Squash runner is pulling from it.', 409);
+        }
+      }
+      const del = await deleteSeedboxTorrent(env, cleanHash, true);
+      if (!del.ok) return errorJson(del.error || 'Delete failed', 502);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
     // 12. System Health & GitHub Actions Maintenance
     if (path === '/api/actions/purge' && request.method === 'POST') {
       const raw = await request.text().catch(() => '');
@@ -2736,14 +3196,15 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
     if (path === '/api/health/system' && request.method === 'GET') {
       await maybeAutoPurgeOldRuns(env).catch(() => {});
-      const [bunkrHealth, repoInfo, recentRuns, appSettings] = await Promise.all([
+      const appSettings = await getAppSettings(env);
+      const [bunkrHealth, repoInfo, recentRuns, seedboxHealth, stats] = await Promise.all([
         bunkrCheck(env),
         getRepoInfo(env),
         listRecentRuns(env, 8),
-        getAppSettings(env),
+        getSeedboxHealth(env, { timeoutMs: 4000, settings: appSettings }),
+        getDashboardStats(env, appSettings.monthlyMinuteBudget),
       ]);
-      const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
-      return withCookie(json({ ok: true, bunkrHealth, repoInfo, recentRuns, stats }), slidingCookie);
+      return withCookie(json({ ok: true, bunkrHealth, repoInfo, recentRuns, seedboxHealth, stats }), slidingCookie);
     }
 
     return errorJson('API endpoint not found', 404);

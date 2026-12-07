@@ -10,6 +10,9 @@ import type {
   JobRecord,
   PreflightItemResult,
   PresetDefinition,
+  SeedboxHealth,
+  SeedboxMatchInfo,
+  SeedboxTorrentSummary,
   SourceType,
   TelegramAllowedUser,
   TelegramBotStatus,
@@ -99,6 +102,7 @@ export interface BootstrapResponse {
   stats: DashboardStats;
   bunkrHealth: BunkrHealth;
   repoInfo: RepoInfo;
+  seedboxHealth?: SeedboxHealth;
 }
 
 export interface InspectionResponse {
@@ -113,6 +117,7 @@ export interface InspectionResponse {
   is_private?: boolean;
   tracker_count?: number;
   is_v2_only?: boolean;
+  seedbox_match?: SeedboxMatchInfo | null;
   error_message?: string | null;
   files: InspectedFileItem[];
 }
@@ -180,10 +185,13 @@ export const api = {
     userAgent?: string;
     cookies?: string;
   }) =>
-    req<{ ok: boolean; id: string; status: string }>('/api/inspect/remote', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    req<{ ok: boolean; id: string; status: string; via?: 'seedbox' | 'runner'; inspection?: InspectionResponse }>(
+      '/api/inspect/remote',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   getInspection: (id: string) =>
     req<{ ok: boolean; inspection: InspectionResponse }>(`/api/inspect/${encodeURIComponent(id)}`),
@@ -213,6 +221,11 @@ export const api = {
       torrentNoCompress?: boolean;
       torrentBundleNonVideo?: boolean;
       torrentPackZip?: boolean;
+      torrentEngine?: 'seedbox' | 'runner';
+      seedboxHash?: string;
+      seedboxCleanup?: 'keep_seeding' | 'delete_after';
+      seedboxSelectedPaths?: string[];
+      torrentIsPrivate?: boolean;
     }>;
     presetId: string;
     presetName: string;
@@ -232,6 +245,7 @@ export const api = {
       jobIds: string[];
       album: { id: string; name: string; url: string } | null;
       createdAlbum?: BunkrAlbum | null;
+      warnings?: string[];
     }>('/api/jobs', { method: 'POST', body: JSON.stringify(payload) }),
 
   updateJobsAlbum: (payload: {
@@ -305,9 +319,23 @@ export const api = {
       ok: boolean;
       bunkrHealth: BunkrHealth;
       repoInfo: RepoInfo;
+      seedboxHealth?: SeedboxHealth;
       recentRuns: Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string; updated_at?: string }>;
       stats: DashboardStats;
     }>('/api/health/system'),
+
+  seedboxStatus: () => req<{ ok: boolean; health: SeedboxHealth }>('/api/seedbox/status'),
+  seedboxTorrents: () =>
+    req<{ ok: boolean; health: SeedboxHealth; torrents: SeedboxTorrentSummary[] }>('/api/seedbox/torrents'),
+  seedboxTorrentFiles: (hash: string) =>
+    req<{
+      ok: boolean;
+      torrent: SeedboxTorrentSummary;
+      files: InspectedFileItem[];
+      already_done_count: number;
+    }>(`/api/seedbox/torrents/${encodeURIComponent(hash)}/files`),
+  seedboxDeleteTorrent: (hash: string) =>
+    req<{ ok: boolean }>(`/api/seedbox/torrents/${encodeURIComponent(hash)}`, { method: 'DELETE' }),
 
   purgeActionsRuns: (maxAgeHours = 0) =>
     req<{ ok: boolean; deleted: number; failed: number; kept: number; remaining: number }>(

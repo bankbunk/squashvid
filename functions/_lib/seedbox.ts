@@ -1,0 +1,1136 @@
+import type { Env } from './env.ts';
+import { safeJsonParse } from './env.ts';
+import { getAppSettings, saveSettingKey } from './db.ts';
+import { fromBase64, toBase64 } from './crypto.ts';
+import { VIDEO_EXTENSIONS } from '../../shared/presets.ts';
+import type {
+  AppSettings,
+  InspectedFileItem,
+  SeedboxCleanupPolicy,
+  SeedboxHealth,
+  SeedboxMatchInfo,
+  SeedboxTorrentSummary,
+} from '../../shared/types.ts';
+
+const GIB = 1024 ** 3;
+const SAFETY_BUFFER_BYTES = 6 * GIB;
+export const SQUASH_AUTO_TAG = 'squash-auto';
+export const SQUASH_INSPECT_TAG = 'squash-inspect';
+const SQUASH_CATEGORY = 'squash';
+
+const DL_STATES = new Set([
+  'downloading',
+  'forcedDL',
+  'stalledDL',
+  'metaDL',
+  'queuedDL',
+  'checkingDL',
+  'allocating',
+]);
+
+const PAUSED_STATES = new Set([
+  'pausedDL',
+  'stoppedDL',
+  'pausedUP',
+  'stoppedUP',
+]);
+
+export interface SeedboxConfig {
+  qbtUrl: string;
+  qbtUser: string;
+  qbtPass: string;
+  httpUrl?: string;
+  httpUser?: string;
+  httpPass?: string;
+  ftpHost?: string;
+  ftpPort?: number;
+  ftpUser?: string;
+  ftpPass?: string;
+  rootStrip: string;
+  totalDiskBytes: number;
+  label: string;
+  transport: 'https+ftps' | 'https' | 'ftps';
+}
+
+export interface RunnerSeedboxPayload {
+  label: string;
+  qbt_url: string;
+  qbt_user: string;
+  qbt_pass: string;
+  http_url?: string;
+  http_user?: string;
+  http_pass?: string;
+  ftp_host?: string;
+  ftp_port?: number;
+  ftp_user?: string;
+  ftp_pass?: string;
+  root_strip: string;
+}
+
+export function getSeedboxConfig(env: Env): SeedboxConfig | null {
+  const qbtUrl = (env.SEEDBOX_QBT_URL || '').trim().replace(/\/+$/, '');
+  const qbtUser = (env.SEEDBOX_QBT_USER || '').trim();
+  const qbtPass = (env.SEEDBOX_QBT_PASS || '').trim();
+  if (!qbtUrl || !qbtUser || !qbtPass) return null;
+
+  const httpUrl = (env.SEEDBOX_HTTP_URL || '').trim().replace(/\/+$/, '') || undefined;
+  const httpUser = (env.SEEDBOX_HTTP_USER || '').trim() || undefined;
+  const httpPass = (env.SEEDBOX_HTTP_PASS || '').trim() || undefined;
+  const hasHttp = Boolean(httpUrl && httpUser && httpPass);
+
+  const ftpHost = (env.SEEDBOX_FTP_HOST || '').trim() || undefined;
+  const ftpPortRaw = Number((env.SEEDBOX_FTP_PORT || '').trim() || '21');
+  const ftpPort = Number.isInteger(ftpPortRaw) && ftpPortRaw > 0 && ftpPortRaw <= 65535 ? ftpPortRaw : 21;
+  const ftpUser = (env.SEEDBOX_FTP_USER || '').trim() || undefined;
+  const ftpPass = (env.SEEDBOX_FTP_PASS || '').trim() || undefined;
+  const hasFtp = Boolean(ftpHost && ftpUser && ftpPass);
+
+  if (!hasHttp && !hasFtp) return null;
+
+  const totalGb = Math.max(10, Number(env.SEEDBOX_TOTAL_DISK_GB || 125) || 125);
+  return {
+    qbtUrl,
+    qbtUser,
+    qbtPass,
+    httpUrl: hasHttp ? httpUrl : undefined,
+    httpUser: hasHttp ? httpUser : undefined,
+    httpPass: hasHttp ? httpPass : undefined,
+    ftpHost: hasFtp ? ftpHost : undefined,
+    ftpPort: hasFtp ? ftpPort : undefined,
+    ftpUser: hasFtp ? ftpUser : undefined,
+    ftpPass: hasFtp ? ftpPass : undefined,
+    rootStrip: (env.SEEDBOX_ROOT_STRIP || '').trim().replace(/\/+$/, ''),
+    totalDiskBytes: Math.round(totalGb * GIB),
+    label: (env.SEEDBOX_LABEL || 'Giga-Rapid').trim() || 'Giga-Rapid',
+    transport: hasHttp && hasFtp ? 'https+ftps' : hasHttp ? 'https' : 'ftps',
+  };
+}
+
+export function buildRunnerSeedboxPayload(env: Env): RunnerSeedboxPayload | null {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return null;
+  return {
+    label: cfg.label,
+    qbt_url: cfg.qbtUrl,
+    qbt_user: cfg.qbtUser,
+    qbt_pass: cfg.qbtPass,
+    ...(cfg.httpUrl ? { http_url: cfg.httpUrl, http_user: cfg.httpUser, http_pass: cfg.httpPass } : {}),
+    ...(cfg.ftpHost ? { ftp_host: cfg.ftpHost, ftp_port: cfg.ftpPort, ftp_user: cfg.ftpUser, ftp_pass: cfg.ftpPass } : {}),
+    root_strip: cfg.rootStrip,
+  };
+}
+
+let cachedSid: { key: string; cookie: string; at: number } | null = null;
+const SID_TTL_MS = 10 * 60_000;
+
+async function fetchTimed(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractSidCookie(res: Response): string | null {
+  const h = res.headers as Headers & { getSetCookie?: () => string[] };
+  const list = typeof h.getSetCookie === 'function' ? h.getSetCookie() : [];
+  const rawList = list.length ? list : [res.headers.get('set-cookie') || ''].filter(Boolean);
+  for (const raw of rawList) {
+    const m = raw.match(/\b((?:QBT_)?SID[^=;\s]*=[^;\s]+)/i);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+async function loginQbt(cfg: SeedboxConfig, timeoutMs: number, force = false): Promise<string> {
+  const cacheKey = `${cfg.qbtUrl}|${cfg.qbtUser}`;
+  if (!force && cachedSid && cachedSid.key === cacheKey && Date.now() - cachedSid.at < SID_TTL_MS) {
+    return cachedSid.cookie;
+  }
+  const body = new URLSearchParams({ username: cfg.qbtUser, password: cfg.qbtPass }).toString();
+  const res = await fetchTimed(
+    `${cfg.qbtUrl}/api/v2/auth/login`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: cfg.qbtUrl,
+        Referer: `${cfg.qbtUrl}/`,
+      },
+      body,
+    },
+    timeoutMs,
+  );
+  const txt = (await res.text().catch(() => '')).trim();
+  const okStatus = res.status === 204 || (res.status === 200 && txt.toLowerCase().startsWith('ok'));
+  if (!okStatus) {
+    cachedSid = null;
+    throw new Error(res.status === 403 ? 'Seedbox auth rejected (check credentials)' : `Seedbox login HTTP ${res.status}`);
+  }
+  const cookie = extractSidCookie(res) || '';
+  if (cookie) {
+    cachedSid = { key: cacheKey, cookie, at: Date.now() };
+  }
+  return cookie;
+}
+
+async function qbtFetch(
+  cfg: SeedboxConfig,
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = 8000,
+): Promise<Response> {
+  let cookie = await loginQbt(cfg, Math.min(timeoutMs, 5000), false);
+  const runOnce = async (sid: string) => {
+    const headers = new Headers(init.headers || {});
+    headers.set('Origin', cfg.qbtUrl);
+    headers.set('Referer', `${cfg.qbtUrl}/`);
+    if (sid) headers.set('Cookie', sid);
+    return fetchTimed(`${cfg.qbtUrl}${path}`, { ...init, headers }, timeoutMs);
+  };
+  let res = await runOnce(cookie);
+  if (res.status === 403) {
+    cookie = await loginQbt(cfg, Math.min(timeoutMs, 5000), true);
+    res = await runOnce(cookie);
+  }
+  return res;
+}
+
+async function qbtJson<T>(cfg: SeedboxConfig, path: string, init: RequestInit = {}, timeoutMs = 8000): Promise<T> {
+  const res = await qbtFetch(cfg, path, init, timeoutMs);
+  if (!res.ok) {
+    const t = await res.text().catch(() => '');
+    throw new Error(`Seedbox API ${path} HTTP ${res.status}${t ? `: ${t.slice(0, 120)}` : ''}`);
+  }
+  return (await res.json()) as T;
+}
+
+function parseTags(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function getExt(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot >= 0 ? name.slice(dot).toLowerCase() : '';
+}
+
+export function normalizeRelPath(p: string): string {
+  return String(p || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/\/+/g, '/')
+    .trim()
+    .toLowerCase();
+}
+
+export function extractMagnetInfoHashHex(uri: string): string | null {
+  const m = String(uri || '').match(/xt=urn:btih:([a-fA-F0-9]{40}|[A-Z2-7]{32})/i);
+  if (!m) return null;
+  const raw = m[1];
+  if (/^[a-fA-F0-9]{40}$/.test(raw)) return raw.toLowerCase();
+  // Decode 32-char Base32 RFC 4648 infohash to 40-char lowercase hex
+  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of raw.toUpperCase()) {
+    const idx = alpha.indexOf(ch);
+    if (idx < 0) return null;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  if (out.length !== 20) return null;
+  return out.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function currentCycleKey(resetDay: number): string {
+  const day = Math.max(1, Math.min(28, Math.round(resetDay || 7)));
+  const now = new Date();
+  let y = now.getUTCFullYear();
+  let m = now.getUTCMonth() + 1;
+  if (now.getUTCDate() < day) {
+    m -= 1;
+    if (m < 1) {
+      m = 12;
+      y -= 1;
+    }
+  }
+  return `${y}-${String(m).padStart(2, '0')}-d${day}`;
+}
+
+async function computeCycleUploadBytes(env: Env, alltimeUl: number, resetDay: number): Promise<number> {
+  const key = currentCycleKey(resetDay);
+  try {
+    const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'seedbox_cycle_tracker'")
+      .first<{ value_json: string }>();
+    const prev = row ? safeJsonParse<{ cycleKey?: string; baselineAlltimeUl?: number }>(row.value_json, {}) : null;
+    if (!prev || prev.cycleKey !== key || typeof prev.baselineAlltimeUl !== 'number' || prev.baselineAlltimeUl > alltimeUl) {
+      // On first-ever tracking of a fresh slot (<25 GiB uploaded), anchor at 0 so current cycle reflects true usage
+      const nextBase = !prev && alltimeUl < 25 * GIB ? 0 : alltimeUl;
+      await saveSettingKey(env, 'seedbox_cycle_tracker', { cycleKey: key, baselineAlltimeUl: nextBase }).catch(() => {});
+      return Math.max(0, alltimeUl - nextBase);
+    }
+    return Math.max(0, alltimeUl - prev.baselineAlltimeUl);
+  } catch {
+    return alltimeUl;
+  }
+}
+
+interface QbtMainData {
+  server_state?: {
+    free_space_on_disk?: number;
+    alltime_ul?: number;
+    dl_info_speed?: number;
+    up_info_speed?: number;
+    connection_status?: string;
+  };
+  torrents?: Record<string, QbtRawTorrent>;
+}
+
+interface QbtRawTorrent {
+  hash?: string;
+  infohash_v1?: string;
+  infohash_v2?: string;
+  name?: string;
+  size?: number;
+  total_size?: number;
+  progress?: number;
+  state?: string;
+  dlspeed?: number;
+  upspeed?: number;
+  eta?: number;
+  ratio?: number;
+  uploaded?: number;
+  amount_left?: number;
+  num_seeds?: number;
+  num_leechs?: number;
+  added_on?: number;
+  completion_on?: number;
+  category?: string;
+  tags?: string;
+  is_private?: boolean | null;
+  save_path?: string;
+}
+
+interface QbtRawFile {
+  index?: number;
+  name?: string;
+  size?: number;
+  progress?: number;
+  priority?: number;
+}
+
+function mapRawTorrent(hashKey: string, t: QbtRawTorrent): SeedboxTorrentSummary {
+  const hash = (t.hash || hashKey || '').trim().toLowerCase();
+  const tags = parseTags(t.tags);
+  return {
+    hash,
+    name: String(t.name || hash || 'Torrent'),
+    sizeBytes: Number(t.size || 0),
+    totalSizeBytes: Number(t.total_size || t.size || 0),
+    progress: Number(t.progress || 0),
+    state: String(t.state || 'unknown'),
+    dlspeed: Number(t.dlspeed || 0),
+    upspeed: Number(t.upspeed || 0),
+    eta: Number(t.eta ?? -1),
+    ratio: Number(t.ratio || 0),
+    uploadedBytes: Number(t.uploaded || 0),
+    amountLeftBytes: Number(t.amount_left || 0),
+    numSeeds: Number(t.num_seeds || 0),
+    numLeechs: Number(t.num_leechs || 0),
+    addedOn: Number(t.added_on || 0),
+    completionOn: Number(t.completion_on || 0),
+    category: String(t.category || ''),
+    tags,
+    isPrivate: Boolean(t.is_private),
+    isSquashOwned: tags.includes(SQUASH_AUTO_TAG),
+    savePath: String(t.save_path || ''),
+  };
+}
+
+export async function getSeedboxHealth(
+  env: Env,
+  opts: { timeoutMs?: number; settings?: AppSettings; includeDisabledCheck?: boolean } = {},
+): Promise<SeedboxHealth> {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) {
+    return { configured: false, status: 'unconfigured', ok: false };
+  }
+  const settings = opts.settings ?? (await getAppSettings(env).catch(() => null));
+  if (opts.includeDisabledCheck !== false && settings && settings.seedboxEnabled === false) {
+    return {
+      configured: true,
+      status: 'offline',
+      ok: false,
+      label: cfg.label,
+      transport: cfg.transport,
+      error: 'Disabled in Settings',
+    };
+  }
+  const timeoutMs = opts.timeoutMs ?? 2500;
+  try {
+    const [md, verRes] = await Promise.all([
+      qbtJson<QbtMainData>(cfg, '/api/v2/sync/maindata?rid=0', {}, timeoutMs),
+      qbtFetch(cfg, '/api/v2/app/version', {}, timeoutMs).then((r) => (r.ok ? r.text() : '')).catch(() => ''),
+    ]);
+    const ss = md.server_state || {};
+    const freeDiskBytes = Math.max(0, Number(ss.free_space_on_disk || 0));
+    const alltimeUpBytes = Math.max(0, Number(ss.alltime_ul || 0));
+    const rawTorrents = Object.entries(md.torrents || {})
+      .map(([k, v]) => mapRawTorrent(k, v))
+      .filter((t) => !t.tags.includes(SQUASH_INSPECT_TAG));
+
+    let pendingDownloadBytes = 0;
+    let activeDownloads = 0;
+    let activeSeeds = 0;
+    for (const t of rawTorrents) {
+      if (DL_STATES.has(t.state)) {
+        pendingDownloadBytes += Math.max(0, t.amountLeftBytes);
+        if (t.state === 'downloading' || t.state === 'forcedDL' || t.dlspeed > 0) activeDownloads += 1;
+      } else if (t.progress >= 0.9999 && !PAUSED_STATES.has(t.state)) {
+        activeSeeds += 1;
+      }
+    }
+    const effectiveFreeBytes = Math.max(0, freeDiskBytes - pendingDownloadBytes - SAFETY_BUFFER_BYTES);
+    const quotaGb = settings?.seedboxQuotaGb || 500;
+    const resetDay = settings?.seedboxCycleResetDay || 7;
+    const cycleUpBytes = await computeCycleUploadBytes(env, alltimeUpBytes, resetDay);
+
+    return {
+      configured: true,
+      status: 'ready',
+      ok: true,
+      label: cfg.label,
+      qbtVersion: verRes.trim() || undefined,
+      transport: cfg.transport,
+      freeDiskBytes,
+      effectiveFreeBytes,
+      totalDiskBytes: cfg.totalDiskBytes,
+      pendingDownloadBytes,
+      activeDownloads,
+      activeSeeds,
+      torrentCount: rawTorrents.length,
+      dlSpeedBytes: Number(ss.dl_info_speed || 0),
+      upSpeedBytes: Number(ss.up_info_speed || 0),
+      alltimeUpBytes,
+      cycleUpBytes,
+      cycleQuotaBytes: Math.round(quotaGb * GIB),
+      connectionStatus: String(ss.connection_status || 'unknown'),
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === 'AbortError'
+        ? 'Seedbox timed out'
+        : err instanceof Error
+          ? err.message
+          : 'Seedbox unreachable';
+    return {
+      configured: true,
+      status: 'offline',
+      ok: false,
+      label: cfg.label,
+      transport: cfg.transport,
+      error: msg.slice(0, 180),
+    };
+  }
+}
+
+export async function listSeedboxTorrents(env: Env, timeoutMs = 8000): Promise<SeedboxTorrentSummary[]> {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return [];
+  const list = await qbtJson<QbtRawTorrent[]>(cfg, '/api/v2/torrents/info', {}, timeoutMs);
+  return (list || [])
+    .map((t) => mapRawTorrent(String(t.hash || ''), t))
+    .filter((t) => t.hash && !t.tags.includes(SQUASH_INSPECT_TAG))
+    .sort((a, b) => {
+      const aDl = DL_STATES.has(a.state) ? 1 : 0;
+      const bDl = DL_STATES.has(b.state) ? 1 : 0;
+      if (aDl !== bDl) return bDl - aDl;
+      return b.addedOn - a.addedOn;
+    });
+}
+
+export async function findSeedboxTorrentByHash(
+  env: Env,
+  infoHash: string | null | undefined,
+  timeoutMs = 2200,
+): Promise<SeedboxMatchInfo | null> {
+  const clean = String(infoHash || '').trim().toLowerCase();
+  if (!clean || !/^[a-f0-9]{32,64}$/.test(clean)) return null;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return null;
+  try {
+    const list = await qbtJson<QbtRawTorrent[]>(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(clean)}`,
+      {},
+      timeoutMs,
+    );
+    const first = Array.isArray(list) ? list[0] : null;
+    if (!first) return null;
+    const mapped = mapRawTorrent(clean, first);
+    if (mapped.tags.includes(SQUASH_INSPECT_TAG)) return null;
+    return {
+      hash: mapped.hash,
+      name: mapped.name,
+      progress: mapped.progress,
+      state: mapped.state,
+      sizeBytes: mapped.sizeBytes,
+      isPrivate: mapped.isPrivate,
+      isSquashOwned: mapped.isSquashOwned,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function mapQbtFilesToInspected(rootName: string, qFiles: QbtRawFile[]): InspectedFileItem[] {
+  const out: InspectedFileItem[] = [];
+  const multi = qFiles.length > 1;
+  for (let i = 0; i < qFiles.length; i++) {
+    const f = qFiles[i];
+    const idx = typeof f.index === 'number' ? f.index : i;
+    const rawPath = String(f.name || `file_${idx + 1}`).replace(/\\/g, '/');
+    const parts = rawPath.split('/').filter(Boolean);
+    const fname = parts[parts.length - 1] || rawPath;
+    if (fname.startsWith('_____padding_file_')) continue;
+    let relPath = rawPath;
+    if (multi && rootName && rawPath.startsWith(`${rootName}/`)) {
+      relPath = rawPath.slice(rootName.length + 1);
+    }
+    const ext = getExt(fname);
+    out.push({
+      id: String(idx + 1),
+      name: fname,
+      path: rawPath,
+      relPath,
+      sizeBytes: Number(f.size || 0),
+      isVideo: VIDEO_EXTENSIONS.has(ext),
+      ext,
+      progress: typeof f.progress === 'number' ? f.progress : undefined,
+    });
+  }
+  return out;
+}
+
+async function detectQbtTorrentPrivate(
+  cfg: SeedboxConfig,
+  hash: string,
+  infoRaw: QbtRawTorrent,
+  timeoutMs = 5000,
+): Promise<boolean> {
+  if (typeof infoRaw.is_private === 'boolean') return infoRaw.is_private;
+  try {
+    const props = await qbtJson<{ is_private?: boolean }>(
+      cfg,
+      `/api/v2/torrents/properties?hash=${encodeURIComponent(hash)}`,
+      {},
+      timeoutMs,
+    );
+    if (typeof props?.is_private === 'boolean') return props.is_private;
+  } catch {
+    // fall through
+  }
+  try {
+    const trs = await qbtJson<Array<{ url?: string; status?: number; msg?: string }>>(
+      cfg,
+      `/api/v2/torrents/trackers?hash=${encodeURIComponent(hash)}`,
+      {},
+      timeoutMs,
+    );
+    for (const tr of trs || []) {
+      const u = String(tr.url || '');
+      const m = String(tr.msg || '').toLowerCase();
+      if (u.startsWith('**') && m.includes('private')) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export async function getSeedboxTorrentFiles(
+  env: Env,
+  hash: string,
+): Promise<{ torrent: SeedboxTorrentSummary; files: InspectedFileItem[] } | null> {
+  const clean = String(hash || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return null;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return null;
+
+  const [infoArr, qFiles] = await Promise.all([
+    qbtJson<QbtRawTorrent[]>(cfg, `/api/v2/torrents/info?hashes=${encodeURIComponent(clean)}`, {}, 8000),
+    qbtJson<QbtRawFile[]>(cfg, `/api/v2/torrents/files?hash=${encodeURIComponent(clean)}`, {}, 8000),
+  ]);
+  const raw = Array.isArray(infoArr) ? infoArr[0] : null;
+  if (!raw) return null;
+  const isPrivate = await detectQbtTorrentPrivate(cfg, clean, raw, 5000);
+  const torrent = { ...mapRawTorrent(clean, raw), isPrivate };
+  const files = mapQbtFilesToInspected(torrent.name, qFiles || []);
+  return { torrent, files };
+}
+
+export async function deleteSeedboxTorrent(
+  env: Env,
+  hash: string,
+  deleteFiles = true,
+): Promise<{ ok: boolean; error?: string }> {
+  const clean = String(hash || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return { ok: false, error: 'Invalid torrent hash' };
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return { ok: false, error: 'Seedbox is not configured' };
+  const body = new URLSearchParams({
+    hashes: clean,
+    deleteFiles: deleteFiles ? 'true' : 'false',
+  }).toString();
+  const res = await qbtFetch(
+    cfg,
+    '/api/v2/torrents/delete',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    },
+    10_000,
+  );
+  if (!res.ok) return { ok: false, error: `Delete failed (HTTP ${res.status})` };
+  return { ok: true };
+}
+
+async function startOrResumeQbt(cfg: SeedboxConfig, hash: string): Promise<void> {
+  const body = new URLSearchParams({ hashes: hash }).toString();
+  const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+  const r1 = await qbtFetch(cfg, '/api/v2/torrents/start', { method: 'POST', headers, body }, 6000);
+  if (r1.ok) return;
+  await qbtFetch(cfg, '/api/v2/torrents/resume', { method: 'POST', headers, body }, 6000);
+}
+
+async function setQbtFilePrio(cfg: SeedboxConfig, hash: string, indices0: number[], priority: number): Promise<void> {
+  if (!indices0.length) return;
+  // Batch in chunks of 100 to avoid oversized query bodies on huge torrents
+  for (let i = 0; i < indices0.length; i += 100) {
+    const slice = indices0.slice(i, i + 100).join('|');
+    const body = new URLSearchParams({ hash, id: slice, priority: String(priority) }).toString();
+    await qbtFetch(
+      cfg,
+      '/api/v2/torrents/filePrio',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      },
+      8000,
+    );
+  }
+}
+
+export interface SeedboxMagnetInspectResult {
+  status: 'ready' | 'pending' | 'unavailable';
+  infoHash?: string;
+  title?: string;
+  files?: InspectedFileItem[];
+  totalSizeBytes?: number;
+  torrentB64?: string | null;
+  isPrivate?: boolean;
+  alreadyOnSeedbox?: boolean;
+}
+
+async function exportAndBuildMagnetResult(
+  cfg: SeedboxConfig,
+  hash: string,
+  infoRaw: QbtRawTorrent,
+  qFiles: QbtRawFile[],
+  isExisting: boolean,
+): Promise<SeedboxMagnetInspectResult> {
+  const title = String(infoRaw.name || 'Torrent');
+  const files = mapQbtFilesToInspected(title, qFiles);
+  const totalSizeBytes = files.reduce((a, f) => a + (f.sizeBytes || 0), 0);
+  const isPrivate = await detectQbtTorrentPrivate(cfg, hash, infoRaw, 4000);
+  let torrentB64: string | null = null;
+  try {
+    const exp = await qbtFetch(cfg, `/api/v2/torrents/export?hash=${encodeURIComponent(hash)}`, {}, 8000);
+    if (exp.ok) {
+      const buf = new Uint8Array(await exp.arrayBuffer());
+      if (buf.byteLength > 0 && buf.byteLength <= 2_500_000) {
+        torrentB64 = toBase64(buf);
+      }
+    }
+  } catch {
+    // Export optional
+  }
+  if (!isExisting) {
+    // Clean up temporary metadata-only probe entry immediately
+    await qbtFetch(
+      cfg,
+      '/api/v2/torrents/delete',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ hashes: hash, deleteFiles: 'true' }).toString(),
+      },
+      6000,
+    ).catch(() => {});
+  }
+  return {
+    status: 'ready',
+    infoHash: hash,
+    title,
+    files,
+    totalSizeBytes,
+    torrentB64,
+    isPrivate,
+    alreadyOnSeedbox: isExisting,
+  };
+}
+
+/**
+ * Fast magnet metadata inspection via Giga-Rapid qBittorrent (`stopCondition=MetadataReceived`, 0 payload bytes).
+ * Runs inside Vercel with 0 GitHub Actions runs; seamlessly returns 'pending' or 'unavailable' for fallback.
+ */
+export async function inspectMagnetViaSeedbox(
+  env: Env,
+  magnetUri: string,
+  timeoutMs = 15_000,
+): Promise<SeedboxMagnetInspectResult> {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return { status: 'unavailable' };
+  const settings = await getAppSettings(env).catch(() => null);
+  if (settings && settings.seedboxEnabled === false) return { status: 'unavailable' };
+
+  const hash = extractMagnetInfoHashHex(magnetUri);
+  if (!hash) return { status: 'unavailable' };
+
+  try {
+    const existingArr = await qbtJson<QbtRawTorrent[]>(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(hash)}`,
+      {},
+      4000,
+    );
+    const existing = Array.isArray(existingArr) ? existingArr[0] : null;
+    if (existing) {
+      const isTemp = parseTags(existing.tags).includes(SQUASH_INSPECT_TAG);
+      if (existing.state !== 'metaDL') {
+        const qFiles = await qbtJson<QbtRawFile[]>(
+          cfg,
+          `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`,
+          {},
+          5000,
+        );
+        if (qFiles?.length) {
+          return await exportAndBuildMagnetResult(cfg, hash, existing, qFiles, !isTemp);
+        }
+      }
+      if (!isTemp) {
+        // User's own magnet is currently resolving metadata; don't disturb it
+        return { status: 'pending', infoHash: hash };
+      }
+    } else {
+      const fd = new FormData();
+      fd.append('urls', magnetUri.trim());
+      fd.append('stopCondition', 'MetadataReceived');
+      fd.append('tags', SQUASH_INSPECT_TAG);
+      fd.append('category', SQUASH_INSPECT_TAG);
+      fd.append('autoTMM', 'false');
+      fd.append('contentLayout', 'Original');
+      const addRes = await qbtFetch(cfg, '/api/v2/torrents/add', { method: 'POST', body: fd }, 8000);
+      if (!addRes.ok) return { status: 'unavailable' };
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1100));
+      const arr = await qbtJson<QbtRawTorrent[]>(
+        cfg,
+        `/api/v2/torrents/info?hashes=${encodeURIComponent(hash)}`,
+        {},
+        4000,
+      ).catch(() => []);
+      const cur = arr?.[0];
+      if (!cur) continue;
+      if (cur.state !== 'metaDL' && Number(cur.size || 0) > 0) {
+        const qFiles = await qbtJson<QbtRawFile[]>(
+          cfg,
+          `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`,
+          {},
+          5000,
+        ).catch(() => []);
+        if (qFiles?.length) {
+          const isTemp = parseTags(cur.tags).includes(SQUASH_INSPECT_TAG);
+          return await exportAndBuildMagnetResult(cfg, hash, cur, qFiles, !isTemp);
+        }
+      }
+    }
+    return { status: 'pending', infoHash: hash };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+export async function pollSeedboxMagnetInspection(
+  env: Env,
+  magnetUri: string,
+  cleanupIfPending = false,
+): Promise<SeedboxMagnetInspectResult> {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return { status: 'unavailable' };
+  const hash = extractMagnetInfoHashHex(magnetUri);
+  if (!hash) return { status: 'unavailable' };
+
+  try {
+    const arr = await qbtJson<QbtRawTorrent[]>(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(hash)}`,
+      {},
+      4500,
+    );
+    const cur = arr?.[0];
+    if (!cur) return { status: 'unavailable' };
+    const isTemp = parseTags(cur.tags).includes(SQUASH_INSPECT_TAG);
+    if (cur.state !== 'metaDL' && Number(cur.size || 0) > 0) {
+      const qFiles = await qbtJson<QbtRawFile[]>(
+        cfg,
+        `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`,
+        {},
+        5000,
+      );
+      if (qFiles?.length) {
+        return await exportAndBuildMagnetResult(cfg, hash, cur, qFiles, !isTemp);
+      }
+    }
+    if (cleanupIfPending && isTemp) {
+      await deleteSeedboxTorrent(env, hash, true).catch(() => {});
+      return { status: 'unavailable' };
+    }
+    return { status: 'pending', infoHash: hash };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+export interface StageTorrentParams {
+  sourceUrl: string;
+  infoHash?: string | null;
+  torrentB64?: string | null;
+  wantedIds1Based: Set<number> | null; // null means ALL files
+  wantedRelPaths?: Set<string> | null; // normalized relative paths for path-first matching
+  selectedBytes?: number | null;
+  isPrivateHint?: boolean;
+  cleanup: SeedboxCleanupPolicy;
+  settings: AppSettings;
+}
+
+export interface StagedSeedboxResult {
+  hash: string;
+  savePath: string;
+  seedboxOwned: boolean;
+  alreadyPresent: boolean;
+  isPrivate: boolean;
+}
+
+export async function stageTorrentOnSeedbox(
+  env: Env,
+  params: StageTorrentParams,
+): Promise<StagedSeedboxResult> {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) throw new Error('Seedbox is not configured');
+
+  let knownHash = (params.infoHash || '').trim().toLowerCase() || null;
+  if (!knownHash && params.sourceUrl.toLowerCase().startsWith('seedbox://')) {
+    const m = params.sourceUrl.match(/^seedbox:\/\/([a-f0-9]{32,64})/i);
+    if (m) knownHash = m[1].toLowerCase();
+  }
+  if (!knownHash && params.sourceUrl.toLowerCase().startsWith('magnet:')) {
+    knownHash = extractMagnetInfoHashHex(params.sourceUrl);
+  }
+
+  // 1. Check if torrent ALREADY exists on Giga-Rapid (personal or previous Squash wave)
+  let existing: QbtRawTorrent | null = null;
+  if (knownHash) {
+    const arr = await qbtJson<QbtRawTorrent[]>(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(knownHash)}`,
+      {},
+      6000,
+    ).catch(() => []);
+    if (arr?.[0]) {
+      const tags = parseTags(arr[0].tags);
+      if (tags.includes(SQUASH_INSPECT_TAG)) {
+        // Remove stale inspect entry so we add cleanly with proper category/ratio/filePrio
+        await deleteSeedboxTorrent(env, knownHash, true).catch(() => {});
+      } else {
+        existing = arr[0];
+      }
+    }
+  }
+
+  const resolveWantedIndices = (qFiles: QbtRawFile[]): { wanted: number[]; unwanted: number[]; needsDownload: boolean } => {
+    const wanted: number[] = [];
+    const unwanted: number[] = [];
+    let needsDownload = false;
+    const normPaths = params.wantedRelPaths && params.wantedRelPaths.size > 0 ? params.wantedRelPaths : null;
+    const barePaths = normPaths ? new Set(Array.from(normPaths).filter((p) => !p.includes('/'))) : null;
+    const idSet = params.wantedIds1Based;
+
+    const entries = qFiles.map((f, i) => {
+      const idx0 = typeof f.index === 'number' ? f.index : i;
+      const rawName = String(f.name || '');
+      const fullNorm = normalizeRelPath(rawName);
+      const slash = fullNorm.indexOf('/');
+      const strippedNorm = slash > 0 ? fullNorm.slice(slash + 1) : fullNorm;
+      const baseNorm = fullNorm.split('/').pop() || fullNorm;
+      return { f, idx0, fullNorm, strippedNorm, baseNorm };
+    });
+
+    // Pass 1: path-first match (prevents BEP-47 padding-file index shifts from selecting wrong files)
+    let matchedIdxSet: Set<number> | null = null;
+    if (normPaths) {
+      const byPath = new Set<number>();
+      for (const e of entries) {
+        if (
+          normPaths.has(e.fullNorm) ||
+          normPaths.has(e.strippedNorm) ||
+          (barePaths && barePaths.size > 0 && barePaths.has(e.baseNorm))
+        ) {
+          byPath.add(e.idx0);
+        }
+      }
+      if (byPath.size > 0) matchedIdxSet = byPath;
+    }
+
+    for (const e of entries) {
+      let isWanted = false;
+      if (!idSet && !normPaths) {
+        isWanted = true;
+      } else if (matchedIdxSet) {
+        isWanted = matchedIdxSet.has(e.idx0);
+      } else if (idSet) {
+        isWanted = idSet.has(e.idx0 + 1);
+      }
+      if (isWanted) {
+        wanted.push(e.idx0);
+        if (Number(e.f.progress || 0) < 0.9999) needsDownload = true;
+      } else {
+        unwanted.push(e.idx0);
+      }
+    }
+    return { wanted, unwanted, needsDownload };
+  };
+
+  if (existing && knownHash) {
+    const tags = parseTags(existing.tags);
+    const seedboxOwned = tags.includes(SQUASH_AUTO_TAG);
+    const isPrivate = await detectQbtTorrentPrivate(cfg, knownHash, existing, 5000);
+    const qFiles = await qbtJson<QbtRawFile[]>(
+      cfg,
+      `/api/v2/torrents/files?hash=${encodeURIComponent(knownHash)}`,
+      {},
+      8000,
+    ).catch(() => []);
+
+    if (qFiles.length > 0) {
+      const { wanted, needsDownload } = resolveWantedIndices(qFiles);
+      // NEVER downgrade existing files on an existing torrent — ONLY upgrade newly requested priority=0 files!
+      const toUpgrade = wanted.filter((idx0) => {
+        const entry = qFiles.find((f, i) => (typeof f.index === 'number' ? f.index : i) === idx0);
+        return entry && Number(entry.priority ?? 1) === 0;
+      });
+      if (toUpgrade.length > 0) {
+        await setQbtFilePrio(cfg, knownHash, toUpgrade, 1);
+      }
+      if (needsDownload && (PAUSED_STATES.has(String(existing.state || '')) || toUpgrade.length > 0)) {
+        await startOrResumeQbt(cfg, knownHash);
+      }
+    }
+
+    return {
+      hash: knownHash,
+      savePath: String(existing.save_path || ''),
+      seedboxOwned,
+      alreadyPresent: true,
+      isPrivate,
+    };
+  }
+
+  // 2. Brand-new torrent: verify effective free space first!
+  if (params.sourceUrl.toLowerCase().startsWith('seedbox://')) {
+    throw new Error('Selected torrent is no longer present on Seedbox.');
+  }
+  const health = await getSeedboxHealth(env, { timeoutMs: 5000, settings: params.settings });
+  if (!health.ok) {
+    throw new Error(health.error || 'Seedbox is currently offline');
+  }
+  if (
+    params.selectedBytes &&
+    params.selectedBytes > 0 &&
+    typeof health.effectiveFreeBytes === 'number' &&
+    params.selectedBytes > health.effectiveFreeBytes
+  ) {
+    const freeGb = (health.effectiveFreeBytes / GIB).toFixed(1);
+    const needGb = (params.selectedBytes / GIB).toFixed(1);
+    throw new Error(`Not enough Seedbox free space (${freeGb} GiB safe free < ${needGb} GiB selected)`);
+  }
+
+  // Add torrent to qBittorrent (stopped=true for .torrent so unwanted files never download!)
+  const fd = new FormData();
+  const isPrivateHint = Boolean(params.isPrivateHint);
+  const ratioLim = isPrivateHint
+    ? params.settings.seedboxPrivateMaxRatio > 0
+      ? String(params.settings.seedboxPrivateMaxRatio)
+      : '-2'
+    : params.cleanup === 'delete_after'
+      ? '0'
+      : '1';
+
+  fd.append('tags', SQUASH_AUTO_TAG);
+  fd.append('category', SQUASH_CATEGORY);
+  fd.append('autoTMM', 'false');
+  fd.append('contentLayout', 'Original');
+  fd.append('ratioLimit', ratioLim);
+
+  const hasTorrentBytes = Boolean(params.torrentB64);
+  if (hasTorrentBytes && params.torrentB64) {
+    const raw = fromBase64(params.torrentB64);
+    const ab = new ArrayBuffer(raw.byteLength);
+    new Uint8Array(ab).set(raw);
+    fd.append('stopped', 'true');
+    fd.append('paused', 'true');
+    fd.append('torrents', new Blob([ab], { type: 'application/x-bittorrent' }), 'target.torrent');
+  } else {
+    if (params.wantedIds1Based || (params.wantedRelPaths && params.wantedRelPaths.size > 0)) {
+      fd.append('stopCondition', 'MetadataReceived');
+    }
+    fd.append('urls', params.sourceUrl.trim());
+  }
+
+  const addRes = await qbtFetch(cfg, '/api/v2/torrents/add', { method: 'POST', body: fd }, 15_000);
+  const addTxt = (await addRes.text().catch(() => '')).trim();
+  if (!addRes.ok || addTxt.toLowerCase().includes('fails')) {
+    throw new Error(`Seedbox rejected torrent (HTTP ${addRes.status}${addTxt ? `: ${addTxt.slice(0, 120)}` : ''})`);
+  }
+
+  // Locate newly added torrent & wait briefly for file list so selective priority applies before downloading
+  let addedInfo: QbtRawTorrent | null = null;
+  let qFiles: QbtRawFile[] = [];
+  const waitDeadline = Date.now() + (hasTorrentBytes ? 7000 : 14_000);
+  while (Date.now() < waitDeadline) {
+    await new Promise((r) => setTimeout(r, 600));
+    const qs = knownHash
+      ? `/api/v2/torrents/info?hashes=${encodeURIComponent(knownHash)}`
+      : `/api/v2/torrents/info?tag=${encodeURIComponent(SQUASH_AUTO_TAG)}&sort=added_on&reverse=true`;
+    const arr = await qbtJson<QbtRawTorrent[]>(cfg, qs, {}, 5000).catch(() => []);
+    if (arr?.[0]) {
+      addedInfo = arr[0];
+      knownHash = String(addedInfo.hash || knownHash || '').toLowerCase();
+      if (knownHash && addedInfo.state !== 'metaDL') {
+        qFiles = await qbtJson<QbtRawFile[]>(
+          cfg,
+          `/api/v2/torrents/files?hash=${encodeURIComponent(knownHash)}`,
+          {},
+          5000,
+        ).catch(() => []);
+        if (qFiles.length > 0) break;
+      }
+    }
+  }
+
+  if (!knownHash || !addedInfo) {
+    throw new Error('Torrent was added to Seedbox but hash did not appear in time.');
+  }
+
+  if (qFiles.length > 1 && (params.wantedIds1Based || (params.wantedRelPaths && params.wantedRelPaths.size > 0))) {
+    const { wanted, unwanted } = resolveWantedIndices(qFiles);
+    if (unwanted.length > 0 && wanted.length > 0) {
+      await setQbtFilePrio(cfg, knownHash, unwanted, 0);
+      await setQbtFilePrio(cfg, knownHash, wanted, 1);
+    }
+  }
+
+  await startOrResumeQbt(cfg, knownHash);
+  const isPrivate = await detectQbtTorrentPrivate(cfg, knownHash, addedInfo, 4000).catch(() => isPrivateHint);
+
+  return {
+    hash: knownHash,
+    savePath: String(addedInfo.save_path || ''),
+    seedboxOwned: true,
+    alreadyPresent: false,
+    isPrivate,
+  };
+}
+
+/**
+ * Safe post-batch auto-cleanup: deletes a Squash-owned torrent from Giga-Rapid ONLY when:
+ * 1. Zero active sibling jobs still reference this seedboxHash
+ * 2. Zero sibling jobs in the latest run failed (preserves instant Retry cache!)
+ * 3. Completed jobs explicitly requested `seedboxOwned === true && seedboxCleanup === 'delete_after'`
+ * 4. The torrent on Giga-Rapid still carries the `squash-auto` tag (never touches personal torrents!)
+ */
+export async function maybeAutoCleanupSeedboxHash(env: Env, hash: string): Promise<boolean> {
+  const clean = String(hash || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return false;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return false;
+
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT id, batch_id, status, config_json, created_at
+       FROM jobs
+       WHERE source_type IN ('torrent','magnet') AND INSTR(LOWER(config_json), ?) > 0
+       ORDER BY created_at DESC LIMIT 80`,
+    )
+      .bind(clean)
+      .all<{ id: string; batch_id: string | null; status: string; config_json: string; created_at: string }>();
+
+    const matching = (results || [])
+      .map((r) => ({ ...r, cfg: safeJsonParse<Record<string, unknown>>(r.config_json, {}) }))
+      .filter((r) => String(r.cfg.seedboxHash || '').toLowerCase() === clean);
+
+    if (!matching.length) return false;
+
+    // Never delete if ANY job referencing this hash is still active
+    if (matching.some((r) => !['completed', 'failed', 'cancelled'].includes(r.status))) {
+      return false;
+    }
+
+    // Scope failure check to the latest batch (or single latest job)
+    const latest = matching[0];
+    const scope = latest.batch_id
+      ? matching.filter((r) => r.batch_id === latest.batch_id)
+      : [latest];
+
+    if (scope.some((r) => r.status === 'failed')) {
+      return false; // Preserve seedbox files for instant Retry!
+    }
+    const wantsDelete =
+      scope.some((r) => r.status === 'completed') &&
+      scope.every((r) => r.cfg.seedboxOwned === true && r.cfg.seedboxCleanup === 'delete_after');
+    if (!wantsDelete) return false;
+
+    // Extra safety belt: confirm torrent on Giga-Rapid still carries squash-auto tag!
+    const infoArr = await qbtJson<QbtRawTorrent[]>(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(clean)}`,
+      {},
+      5000,
+    ).catch(() => []);
+    const live = infoArr?.[0];
+    if (!live || !parseTags(live.tags).includes(SQUASH_AUTO_TAG)) {
+      return false;
+    }
+
+    const del = await deleteSeedboxTorrent(env, clean, true);
+    return del.ok;
+  } catch {
+    return false;
+  }
+}

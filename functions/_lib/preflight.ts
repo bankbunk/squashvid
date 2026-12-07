@@ -1,7 +1,7 @@
 import type { Env } from './env.ts';
 import type { InspectedFileItem, PreflightItemResult, SourceType } from '../../shared/types.ts';
 import { ARCHIVE_EXTENSIONS, VIDEO_EXTENSIONS } from '../../shared/presets.ts';
-import { parseTorrentBytes } from '../../shared/bencode.ts';
+import { computeTorrentInfoHash, parseTorrentBytes } from '../../shared/bencode.ts';
 import { isAllowedHttpUrl, nowIso, randomId } from './env.ts';
 import { sha256Hex, toBase64 } from './crypto.ts';
 
@@ -33,7 +33,7 @@ export function classifySourceUrl(rawUrl: string, override: SourceType = 'auto')
   const low = trimmed.toLowerCase();
   if (low.startsWith('magnet:')) return 'magnet';
   if (low.startsWith('telegram://')) return 'telegram';
-  if (low.startsWith('torrent://')) return 'torrent';
+  if (low.startsWith('torrent://') || low.startsWith('seedbox://')) return 'torrent';
 
   let u: URL;
   try {
@@ -92,8 +92,8 @@ export function filenameFromUrl(url: string): string {
       return 'Telegram Video';
     }
   }
-  if (url.toLowerCase().startsWith('torrent://')) {
-    const rest = url.slice('torrent://'.length);
+  if (url.toLowerCase().startsWith('torrent://') || url.toLowerCase().startsWith('seedbox://')) {
+    const rest = url.slice(url.indexOf('://') + 3);
     const seg = rest.split('/').filter(Boolean).pop() || rest;
     try {
       return decodeURIComponent(seg).slice(0, 140) || 'Torrent';
@@ -298,6 +298,7 @@ export async function runPreflightForUrl(
         };
       }
       const parsed = parseTorrentBytes(buf);
+      const infoHash = await computeTorrentInfoHash(parsed).catch(() => null);
       const inspId = randomId('insp');
       const ts = nowIso();
       await env.DB.prepare(
@@ -315,6 +316,8 @@ export async function runPreflightForUrl(
         filename: parsed.name,
         sizeBytes: parsed.totalSizeBytes,
         files: parsed.files,
+        infoHash,
+        isPrivate: parsed.isPrivate,
         inspectionId: inspId,
         ...df,
         message: df.exceedsRunnerDisk

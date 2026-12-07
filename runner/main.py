@@ -260,6 +260,13 @@ def run_inspect(job_id: str, client: WebhookClient) -> int:
             err = scrub_tracker_secrets(err)
         except Exception:
             pass
+        if seedbox_secrets:
+            try:
+                from seedbox_io import scrub_seedbox_secrets
+
+                err = scrub_seedbox_secrets(err, seedbox_secrets)
+            except Exception:
+                pass
         if is_public_repo():
             print(f"[inspect] failed ({exc.__class__.__name__}); details sent to dashboard.", flush=True)
         else:
@@ -306,6 +313,15 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             delivery = "bunkr"
         tg_meta_raw = payload.get("tg_meta") or config.get("tgMeta")
         tg_meta: dict[str, Any] | None = tg_meta_raw if isinstance(tg_meta_raw, dict) else None
+        seedbox_raw = payload.get("seedbox")
+        seedbox_cfg: dict[str, Any] | None = seedbox_raw if isinstance(seedbox_raw, dict) else None
+        seedbox_hash: str = str(config.get("seedboxHash") or "").strip().lower()
+        use_seedbox = bool(config.get("torrentEngine") == "seedbox" and seedbox_cfg and seedbox_hash)
+        seedbox_secrets: list[str] = []
+        if seedbox_cfg:
+            from seedbox_io import mask_seedbox_config
+
+            seedbox_secrets = mask_seedbox_config(seedbox_cfg)
         wants_bunkr = delivery in ("bunkr", "both")
         wants_telegram = delivery in ("telegram", "both")
 
@@ -364,11 +380,11 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             bunkr_online = False
             bunkr_max_bytes = BUNKR_SAFE_MAX_BYTES  # Also fits Telegram's 2000 MB MTProto bot cap cleanly
 
-        # 2. If torrent/magnet, load cached .torrent from D1 or resolve metadata for accurate disk sizing
+        # 2. If torrent/magnet (runner mode), load cached .torrent from D1 or resolve metadata for accurate disk sizing
         cached_torrent_path: str | None = None
         t_meta: dict[str, Any] | None = None
         t_known_secrets: list[str] = []
-        if source_type in ("torrent", "magnet"):
+        if source_type in ("torrent", "magnet") and not use_seedbox:
             from torrent_io import extract_and_mask_torrent_secrets, parse_torrent_file
 
             meta_dir = os.path.join(work_dir, "meta")
@@ -429,12 +445,13 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             url, source_type, config, cookies_text=cookies_text,
             torrent_path=cached_torrent_path, selected_files=selected_files
         )
-        # In streaming wave mode, only ONE wave sits on SSD at a time -> size disk check to the largest single wave!
-        disk_probe_bytes = (
-            max((int(w.get("bytes") or 0) for w in planned_waves), default=0) or est_input_bytes
-            if use_streaming_waves
-            else est_input_bytes
-        )
+        # In streaming/seedbox wave mode, only ONE wave sits on SSD at a time -> size upfront disk check to a single wave!
+        if use_streaming_waves:
+            disk_probe_bytes = max((int(w.get("bytes") or 0) for w in planned_waves), default=0) or est_input_bytes
+        elif use_seedbox and not pack_all_zip and est_input_bytes and est_input_bytes > 18 * 1024 ** 3:
+            disk_probe_bytes = 12 * 1024 ** 3
+        else:
+            disk_probe_bytes = est_input_bytes
         is_arc = source_type == "archive" or pack_all_zip or is_archive_file(url.split("?")[0])
         audio_only = (config.get("videoCodec") == "none" or no_compress) and not pack_all_zip
 
@@ -1169,8 +1186,137 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         pass
                 shutil.rmtree(item_out_dir, ignore_errors=True)
 
-        # 4. Download & process source (storage-aware streaming waves for multi-wave torrents!)
-        if use_streaming_waves:
+        # 4. Download & process source (Seedbox pull, storage-aware streaming waves, or direct download)
+        if use_seedbox and seedbox_cfg:
+            from seedbox_io import pull_seedbox_files, wait_for_seedbox_files
+
+            raw_dir = os.path.join(work_dir, "raw")
+            os.makedirs(raw_dir, exist_ok=True)
+            sb_label = str(seedbox_cfg.get("label") or "Seedbox")
+            sel_paths_raw = config.get("seedboxSelectedPaths")
+            sel_paths = [str(p) for p in sel_paths_raw] if isinstance(sel_paths_raw, list) else None
+
+            client.progress(
+                "downloading",
+                f"Checking files on {sb_label}...",
+                12.0,
+                extra={"disk_cleaned": disk_cleaned, "input_size_bytes": est_input_bytes},
+                force=True,
+            )
+
+            def _sb_wait_cb(pct: float, spd: str | None, eta: int | None, lbl: str | None) -> None:
+                mapped = 12.0 + (pct / 100.0) * 9.0  # 12% -> 21%
+                client.progress("downloading", lbl or f"{sb_label}: Downloading ({pct:.0f}%)", mapped, speed_text=spd, eta_sec=eta)
+
+            assigned_files, sb_save_path, sb_stats = wait_for_seedbox_files(
+                sb_cfg=seedbox_cfg,
+                torrent_hash=seedbox_hash,
+                selected_files=selected_files,
+                selected_paths=sel_paths,
+                progress_cb=_sb_wait_cb,
+                cancel_check=client.check_cancelled,
+            )
+            runtime_ctx["torrent_stats"] = sb_stats
+
+            # Partition assigned files into SSD-safe pull waves when a huge batch (>18 GB) runs on 1 runner
+            sb_total_b = sum(int(f.get("size") or 0) for f in assigned_files)
+            sb_wave_cap = 22 * 1024 ** 3 if pack_all_zip else (18 * 1024 ** 3 if no_compress else 12 * 1024 ** 3)
+            sb_waves: list[list[dict[str, Any]]] = []
+            if len(assigned_files) <= 1 or sb_total_b <= sb_wave_cap or pack_all_zip:
+                sb_waves = [assigned_files]
+            else:
+                cur_w: list[dict[str, Any]] = []
+                cur_wb = 0
+                wave_lim = 12 * 1024 ** 3 if no_compress else 8 * 1024 ** 3
+                for af in assigned_files:
+                    asz = int(af.get("size") or 0)
+                    if cur_w and cur_wb + asz > wave_lim:
+                        sb_waves.append(cur_w)
+                        cur_w = []
+                        cur_wb = 0
+                    cur_w.append(af)
+                    cur_wb += asz
+                if cur_w:
+                    sb_waves.append(cur_w)
+
+            # Populate duplicate basename set across full assigned list so multi-disc VOBs never collide across waves
+            _sb_seen: set[str] = set()
+            for _af in assigned_files:
+                _bn = os.path.basename(str(_af.get("name") or "").replace("\\", "/")).lower()
+                if _bn in _sb_seen:
+                    torrent_dup_basenames.add(_bn)
+                elif _bn:
+                    _sb_seen.add(_bn)
+
+            total_sb_waves = len(sb_waves)
+            total_sb_planned = len(assigned_files)
+            wave_pct_base = 21.0
+            wave_pct_total = 77.0
+            for sw_i, sw_files in enumerate(sb_waves, start=1):
+                if sw_i > 1:
+                    remaining_s = MAX_JOB_BUDGET_SEC - (time.monotonic() - started_at)
+                    if remaining_s < 15 * 60:
+                        warnings.append(
+                            f"Stopped before pull wave {sw_i}/{total_sb_waves} to stay safely inside GitHub's 6h limit — "
+                            "re-pick remaining files from 'From Seedbox' (completed ones are tagged Done)."
+                        )
+                        break
+
+                sw_bytes = sum(int(f.get("size") or 0) for f in sw_files)
+                need_sw = int(sw_bytes * (2.2 if (not no_compress or pack_all_zip) else 1.4)) + 3_000_000_000
+                if not disk_cleaned and need_sw > shutil.disk_usage(work_dir).free:
+                    disk_cleaned, _ = ensure_space(
+                        sw_bytes, work_dir=work_dir, is_archive=pack_all_zip, audio_only=audio_only, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
+                    )
+
+                sw_span = wave_pct_total * (max(1, sw_bytes) / max(1, sb_total_b))
+                sw_base = wave_pct_base
+                wave_pct_base += sw_span
+                pull_span = sw_span * (0.35 if no_compress else 0.16)
+                proc_base = sw_base + pull_span
+                proc_span = sw_span - pull_span
+
+                def _sb_pull_cb(pct: float, spd: str | None, eta: int | None, lbl: str | None, _b: float = sw_base, _s: float = pull_span) -> None:
+                    client.progress("downloading", lbl or f"Pulling from {sb_label} ({pct:.0f}%)", _b + (pct / 100.0) * _s, speed_text=spd, eta_sec=eta)
+
+                local_files, used_tr = pull_seedbox_files(
+                    sb_cfg=seedbox_cfg,
+                    assigned_files=sw_files,
+                    save_path=sb_save_path,
+                    raw_dir=raw_dir,
+                    progress_cb=_sb_pull_cb,
+                    cancel_check=client.check_cancelled,
+                )
+                sb_stats["route"] = used_tr
+                sb_stats["seedboxTransport"] = used_tr
+                runtime_ctx["torrent_stats"] = sb_stats
+
+                sw_bundle = os.path.join(work_dir, f"sb_bundle_{sw_i}")
+                sw_suf = f"_part{sw_i:02d}" if (pack_all_zip and total_sb_waves > 1) else ""
+                wq = _build_work_queue(local_files, sw_bundle, raw_root=raw_dir, wave_suffix=sw_suf)
+                delta = len(local_files) - len(wq)
+                if delta != 0:
+                    total_sb_planned = max(global_item_counter + len(wq), total_sb_planned - delta)
+                if wq:
+                    _process_work_queue(
+                        wq,
+                        pct_base=proc_base,
+                        pct_span=proc_span,
+                        total_planned_items=total_sb_planned,
+                        allow_keep_seeding=False,
+                        defer_raw_delete=False,
+                    )
+                shutil.rmtree(sw_bundle, ignore_errors=True)
+                for lf in local_files:
+                    try:
+                        if os.path.isfile(lf):
+                            os.remove(lf)
+                    except OSError:
+                        pass
+
+            if not uploaded_records:
+                raise RuntimeError("No downloadable files were uploaded from the Seedbox selection.")
+        elif use_streaming_waves:
             from torrent_io import open_torrent_wave_session
 
             raw_dir = os.path.join(work_dir, "raw")
@@ -1339,6 +1485,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             first_output_info["torrentPrivate"] = bool(t_stats_final.get("isPrivate", False))
             if t_stats_final.get("route"):
                 first_output_info["torrentRoute"] = str(t_stats_final["route"])
+            if t_stats_final.get("seedboxTransport"):
+                first_output_info["seedboxTransport"] = str(t_stats_final["seedboxTransport"])
 
         duration_wall = int(time.monotonic() - started_at)
         saved_pct = (
@@ -1396,6 +1544,13 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             err = scrub_tracker_secrets(err)
         except Exception:
             pass
+        if seedbox_secrets:
+            try:
+                from seedbox_io import scrub_seedbox_secrets
+
+                err = scrub_seedbox_secrets(err, seedbox_secrets)
+            except Exception:
+                pass
         is_priv = os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() != "false"
         if is_priv:
             print(f"[error] {err}", flush=True)

@@ -196,6 +196,12 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   discordWebhookUrl: '',
   telegramBotToken: '',
   telegramChatId: '',
+  seedboxEnabled: true,
+  seedboxQuotaGb: 500,
+  seedboxCycleResetDay: 7,
+  seedboxDefaultPublicCleanup: 'delete_after',
+  seedboxDefaultPrivateCleanup: 'keep_seeding',
+  seedboxPrivateMaxRatio: 1,
 };
 
 export const VIDEO_EXTENSIONS = new Set([

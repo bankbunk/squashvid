@@ -14,10 +14,10 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import type { AppSettings, BunkrAlbum, PresetDefinition, TelegramBotStatus } from '@shared/types.ts';
+import type { AppSettings, BunkrAlbum, PresetDefinition, SeedboxCleanupPolicy, SeedboxHealth, TelegramBotStatus } from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
 import { api, type BunkrHealth, type RepoInfo } from '../lib/api.ts';
-import { fmtRelativeTime } from '../lib/format.ts';
+import { fmtBytes, fmtRelativeTime } from '../lib/format.ts';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -26,6 +26,8 @@ interface SettingsViewProps {
   albums: BunkrAlbum[];
   bunkrHealth: BunkrHealth | null;
   repoInfo: RepoInfo | null;
+  seedboxHealth: SeedboxHealth | null;
+  onSeedboxHealthChange?: (h: SeedboxHealth) => void;
   onLogout: () => Promise<void>;
   onLogoutAll: (includeCurrent: boolean) => Promise<void>;
   onRunsPurged?: () => void;
@@ -39,6 +41,8 @@ export function SettingsView({
   albums,
   bunkrHealth: initialBunkr,
   repoInfo: initialRepo,
+  seedboxHealth: initialSeedbox,
+  onSeedboxHealthChange,
   onLogout,
   onLogoutAll,
   onRunsPurged,
@@ -48,6 +52,7 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [bunkr, setBunkr] = useState<BunkrHealth | null>(initialBunkr);
   const [repo, setRepo] = useState<RepoInfo | null>(initialRepo);
+  const [seedbox, setSeedbox] = useState<SeedboxHealth | null>(initialSeedbox);
   const [runs, setRuns] = useState<Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [purgingRuns, setPurgingRuns] = useState(false);
@@ -70,6 +75,10 @@ export function SettingsView({
       ]);
       setBunkr(res.bunkrHealth);
       setRepo(res.repoInfo);
+      if (res.seedboxHealth) {
+        setSeedbox(res.seedboxHealth);
+        onSeedboxHealthChange?.(res.seedboxHealth);
+      }
       setRuns(res.recentRuns);
       if (tgRes?.ok) setTgStatus(tgRes.status);
     } catch {
@@ -77,7 +86,7 @@ export function SettingsView({
     } finally {
       setCheckingHealth(false);
     }
-  }, []);
+  }, [onSeedboxHealthChange]);
 
   useEffect(() => {
     void loadHealth();
@@ -88,6 +97,7 @@ export function SettingsView({
     try {
       await onSave(draft);
       notify('Settings saved to Cloudflare D1', 'ok');
+      void loadHealth();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to save settings', 'err');
     } finally {
@@ -360,6 +370,80 @@ export function SettingsView({
               </span>
             </label>
           </div>
+
+          {seedbox?.configured ? (
+            <div style={{ marginTop: 6, paddingTop: 12, borderTop: '1px solid var(--border)' }} className="stack-md">
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={draft.seedboxEnabled}
+                  onChange={(e) => setDraft({ ...draft, seedboxEnabled: e.target.checked })}
+                />
+                <span>
+                  Enable {seedbox.label || 'Seedbox'} torrent integration
+                  <span className="check-sub">Auto-routes torrents through your Seedbox when free space fits and accelerates magnet inspection (turn off to hide all Seedbox features)</span>
+                </span>
+              </label>
+              <div className="form-grid-4">
+                <div className="field">
+                  <label htmlFor="set-sb-pub" className="field-label">Public Torrent After Upload</label>
+                  <select
+                    id="set-sb-pub"
+                    className="select"
+                    value={draft.seedboxDefaultPublicCleanup}
+                    onChange={(e) => setDraft({ ...draft, seedboxDefaultPublicCleanup: e.target.value as SeedboxCleanupPolicy })}
+                  >
+                    <option value="delete_after">Delete from Seedbox</option>
+                    <option value="keep_seeding">Keep Seeding</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="set-sb-priv" className="field-label">Private Torrent After Upload</label>
+                  <select
+                    id="set-sb-priv"
+                    className="select"
+                    value={draft.seedboxDefaultPrivateCleanup}
+                    onChange={(e) => setDraft({ ...draft, seedboxDefaultPrivateCleanup: e.target.value as SeedboxCleanupPolicy })}
+                  >
+                    <option value="keep_seeding">Keep Seeding</option>
+                    <option value="delete_after">Delete from Seedbox</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="set-sb-ratio" className="field-label">
+                    Private Max Ratio
+                    <span className="field-hint">0 = qBt default</span>
+                  </label>
+                  <input
+                    id="set-sb-ratio"
+                    type="number"
+                    className="input mono"
+                    min={0}
+                    max={50}
+                    step={0.5}
+                    value={draft.seedboxPrivateMaxRatio}
+                    onChange={(e) => setDraft({ ...draft, seedboxPrivateMaxRatio: Math.max(0, Number(e.target.value) || 0) })}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="set-sb-quota" className="field-label">
+                    Monthly Quota (GiB)
+                    <span className="field-hint">Resets day {draft.seedboxCycleResetDay}</span>
+                  </label>
+                  <input
+                    id="set-sb-quota"
+                    type="number"
+                    className="input mono"
+                    min={50}
+                    max={100000}
+                    step={50}
+                    value={draft.seedboxQuotaGb}
+                    onChange={(e) => setDraft({ ...draft, seedboxQuotaGb: Number(e.target.value) || 500 })}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
         </div>
       </section>
 
@@ -690,6 +774,62 @@ export function SettingsView({
               )}
             </div>
           </div>
+
+          {seedbox?.configured ? (() => {
+            const totDisk = seedbox.totalDiskBytes || 125 * 1024 ** 3;
+            const freeDisk = seedbox.freeDiskBytes ?? 0;
+            const usedPct = seedbox.ok ? Math.min(100, Math.round(((totDisk - freeDisk) / Math.max(1, totDisk)) * 100)) : 0;
+            const quotaPct =
+              seedbox.ok && seedbox.cycleQuotaBytes
+                ? Math.min(100, Math.round(((seedbox.cycleUpBytes || 0) / seedbox.cycleQuotaBytes) * 100))
+                : 0;
+            return (
+              <div className="pf-item">
+                <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    <span style={{ fontWeight: 600 }}>Seedbox ({seedbox.label || 'Giga-Rapid'})</span>
+                    {seedbox.qbtVersion ? <span className="badge">qBt {seedbox.qbtVersion}</span> : null}
+                    {seedbox.transport ? <span className="badge cyan">{seedbox.transport.toUpperCase()}</span> : null}
+                  </div>
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    {seedbox.ok && quotaPct >= 85 ? (
+                      <span
+                        className={`badge ${quotaPct >= 100 ? 'rose' : 'amber'}`}
+                        title={`Estimated monthly outgoing upload is at ${quotaPct}% of your ${Math.round((seedbox.cycleQuotaBytes || 0) / 1024 ** 3)} GiB soft limit`}
+                      >
+                        {quotaPct >= 100 ? 'Quota Limit Reached' : `Quota ${quotaPct}%`}
+                      </span>
+                    ) : null}
+                    <span className={`badge ${seedbox.ok ? 'green' : 'rose'}`}>
+                      {seedbox.ok ? 'Online' : 'Offline'}
+                    </span>
+                  </div>
+                </div>
+                {seedbox.ok ? (
+                  <>
+                    <div className="row-between" style={{ gap: 10, flexWrap: 'wrap' }}>
+                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                        Disk: {fmtBytes(freeDisk, 1)} free / {fmtBytes(totDisk, 0)} (safe headroom {fmtBytes(seedbox.effectiveFreeBytes ?? freeDisk, 1)}) · {seedbox.torrentCount ?? 0} torrent(s)
+                      </span>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                        Est. cycle ↑{fmtBytes(seedbox.cycleUpBytes || 0, 1)} / {fmtBytes(seedbox.cycleQuotaBytes || 500 * 1024 ** 3, 0)} ({quotaPct}%) · {seedbox.connectionStatus || 'connected'}
+                      </span>
+                    </div>
+                    <progress
+                      className={`sb-meter sb-meter-wide${usedPct >= 88 ? ' is-warn' : ''}`}
+                      value={usedPct}
+                      max={100}
+                      aria-label={`Seedbox disk usage ${usedPct}%`}
+                    />
+                  </>
+                ) : (
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                    {seedbox.error || 'Unreachable — Seedbox features are hidden automatically until connection is restored.'}
+                  </div>
+                )}
+              </div>
+            );
+          })() : null}
 
           {checkingHealth && runs.length === 0 ? (
             <div className="table-wrap" aria-busy="true" aria-label="Loading workflow runs">

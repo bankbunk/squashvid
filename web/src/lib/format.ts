@@ -74,7 +74,17 @@ export function sourceLabel(t: SourceType): string {
 
 export function fmtSourceDisplay(url: string): string {
   const raw = String(url || '').trim();
-  if (!raw.toLowerCase().startsWith('telegram://')) return raw;
+  const low = raw.toLowerCase();
+  if (low.startsWith('seedbox://')) {
+    const rest = raw.slice('seedbox://'.length);
+    const slash = rest.indexOf('/');
+    const nameRaw = slash >= 0 ? rest.slice(slash + 1) : '';
+    let name = nameRaw;
+    try { name = decodeURIComponent(nameRaw); } catch {}
+    const hashShort = (slash >= 0 ? rest.slice(0, slash) : rest).slice(0, 8);
+    return ['Seedbox', name || hashShort].filter(Boolean).join(' · ');
+  }
+  if (!low.startsWith('telegram://')) return raw;
   try {
     const u = new URL(raw);
     const msgId = u.pathname.replace(/^\/+/, '').split('/')[0] || '';

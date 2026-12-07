@@ -72,7 +72,7 @@ def detect_source_type(url: str, override: str = "auto") -> str:
         return "magnet"
     if low.startswith("telegram://"):
         return "telegram"
-    if low.startswith("torrent://"):
+    if low.startswith("torrent://") or low.startswith("seedbox://"):
         return "torrent"
     try:
         parsed = urllib.parse.urlparse(url.strip())

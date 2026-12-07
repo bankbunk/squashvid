@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { packFilesIntoRunners } from '@shared/presets.ts';
-import type { InspectedFileItem, TorrentPackMode } from '@shared/types.ts';
+import type { InspectedFileItem, SeedboxCleanupPolicy, TorrentDownloadEngine, TorrentPackMode } from '@shared/types.ts';
 import { fmtBytes, fmtDuration } from '../lib/format.ts';
 
 type TypeFilter = 'all' | 'videos' | 'other' | 'undownloaded';
@@ -44,6 +44,15 @@ export interface TorrentFileBrowserProps {
   onPackZipChange?: (v: boolean) => void;
   packMode?: TorrentPackMode;
   onPackModeChange?: (m: TorrentPackMode) => void;
+  seedboxAvailable?: boolean;
+  seedboxLabel?: string;
+  seedboxLocked?: boolean;
+  alreadyOnSeedbox?: boolean;
+  seedboxReason?: string | null;
+  downloadEngine?: TorrentDownloadEngine;
+  onDownloadEngineChange?: (e: TorrentDownloadEngine) => void;
+  seedboxCleanup?: SeedboxCleanupPolicy;
+  onSeedboxCleanupChange?: (c: SeedboxCleanupPolicy) => void;
 }
 
 function defaultStemForRename(name: string): string {
@@ -105,6 +114,15 @@ export function TorrentFileBrowser({
   onPackZipChange,
   packMode = 'balanced',
   onPackModeChange,
+  seedboxAvailable = false,
+  seedboxLabel = 'Seedbox',
+  seedboxLocked = false,
+  alreadyOnSeedbox = false,
+  seedboxReason = null,
+  downloadEngine = 'runner',
+  onDownloadEngineChange,
+  seedboxCleanup = 'keep_seeding',
+  onSeedboxCleanupChange,
 }: TorrentFileBrowserProps) {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
@@ -523,7 +541,7 @@ export function TorrentFileBrowser({
                 ) : null}
               </div>
             )}
-            {isPrivate && packed.groups.length > 1 ? (
+            {isPrivate && packed.groups.length > 1 && !(seedboxAvailable && downloadEngine === 'seedbox') ? (
               <span
                 className="badge amber"
                 title="Private trackers can flag simultaneous downloads from multiple IPs on one passkey — switch to 1 Runner if your tracker enforces 1 IP."
@@ -532,6 +550,69 @@ export function TorrentFileBrowser({
               </span>
             ) : null}
           </div>
+
+          {seedboxAvailable ? (
+            <div className="torrent-opt-grp">
+              <span className="torrent-opt-lbl">Download</span>
+              {seedboxLocked ? (
+                <span className="badge green" title={`Pulls files directly from ${seedboxLabel} (exempt from bandwidth quota)`}>
+                  {seedboxLabel}
+                </span>
+              ) : (
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={`seg-btn accent ${downloadEngine === 'seedbox' ? 'active' : ''}`}
+                    style={{ padding: '3px 8px', fontSize: 11 }}
+                    onClick={() => onDownloadEngineChange?.('seedbox')}
+                    title={`Download on ${seedboxLabel} (10 Gbps connectable, 1 static IP, unmetered pull to Squash)`}
+                  >
+                    {seedboxLabel}
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn accent ${downloadEngine === 'runner' ? 'active' : ''}`}
+                    style={{ padding: '3px 8px', fontSize: 11 }}
+                    onClick={() => onDownloadEngineChange?.('runner')}
+                    title="Download directly inside GitHub Actions runner via Cloudflare WARP"
+                  >
+                    Runner
+                  </button>
+                </div>
+              )}
+              {seedboxReason && downloadEngine === 'runner' ? (
+                <span className="badge amber" title={seedboxReason}>
+                  {seedboxReason}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {seedboxAvailable && downloadEngine === 'seedbox' && !alreadyOnSeedbox && onSeedboxCleanupChange ? (
+            <div className="torrent-opt-grp">
+              <span className="torrent-opt-lbl">After</span>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`seg-btn accent ${seedboxCleanup === 'delete_after' ? 'active' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => onSeedboxCleanupChange('delete_after')}
+                  title="Automatically delete torrent and files from Seedbox once all batch uploads succeed"
+                >
+                  Delete
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn accent ${seedboxCleanup === 'keep_seeding' ? 'active' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => onSeedboxCleanupChange('keep_seeding')}
+                  title="Keep seeding on Seedbox to build tracker ratio (respects qBittorrent ratio limits)"
+                >
+                  Keep Seeding
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {noCompress && selectedIds.size > 1 && onPackZipChange ? (
             <div className="torrent-opt-grp">

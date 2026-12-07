@@ -95,6 +95,66 @@ export type OverLimitPolicy = 'reencode_1900' | 'split_video' | 'split_zip';
 export type NonVideoPolicy = 'skip' | 'upload_as_is';
 export type AlbumMode = 'none' | 'existing' | 'create_new' | 'auto_per_batch';
 export type TorrentPackMode = 'streaming' | 'balanced' | 'parallel';
+export type TorrentDownloadEngine = 'seedbox' | 'runner';
+export type SeedboxCleanupPolicy = 'keep_seeding' | 'delete_after';
+export type SeedboxStatusState = 'unconfigured' | 'offline' | 'ready';
+
+export interface SeedboxMatchInfo {
+  hash: string;
+  name: string;
+  progress: number;
+  state: string;
+  sizeBytes: number;
+  isPrivate: boolean;
+  isSquashOwned: boolean;
+}
+
+export interface SeedboxHealth {
+  configured: boolean;
+  status: SeedboxStatusState;
+  ok: boolean;
+  label?: string;
+  qbtVersion?: string;
+  transport?: 'https+ftps' | 'https' | 'ftps' | 'none';
+  freeDiskBytes?: number;
+  effectiveFreeBytes?: number;
+  totalDiskBytes?: number;
+  pendingDownloadBytes?: number;
+  activeDownloads?: number;
+  activeSeeds?: number;
+  torrentCount?: number;
+  dlSpeedBytes?: number;
+  upSpeedBytes?: number;
+  alltimeUpBytes?: number;
+  cycleUpBytes?: number;
+  cycleQuotaBytes?: number;
+  connectionStatus?: string;
+  error?: string;
+}
+
+export interface SeedboxTorrentSummary {
+  hash: string;
+  name: string;
+  sizeBytes: number;
+  totalSizeBytes: number;
+  progress: number;
+  state: string;
+  dlspeed: number;
+  upspeed: number;
+  eta: number;
+  ratio: number;
+  uploadedBytes: number;
+  amountLeftBytes: number;
+  numSeeds: number;
+  numLeechs: number;
+  addedOn: number;
+  completionOn: number;
+  category: string;
+  tags: string[];
+  isPrivate: boolean;
+  isSquashOwned: boolean;
+  savePath: string;
+}
 
 export interface TorrentFileHistoryItem {
   status: 'completed' | 'active' | 'failed';
@@ -165,6 +225,12 @@ export interface EncoderConfig {
   torrentPackZip?: boolean; // Pack ALL selected Direct Leech files (preserving folder tree) into stored split .zip parts
   torrentInfoHash?: string; // Canonical BitTorrent info_hash for automatic per-file duplicate tagging
   torrentSelectedNames?: string[]; // Exact original filenames included in this job for duplicate tagging
+  torrentEngine?: TorrentDownloadEngine; // 'seedbox' (Giga-Rapid) or 'runner' (GitHub Actions WARP)
+  seedboxHash?: string; // Canonical lowercase infohash staged on remote seedbox
+  seedboxOwned?: boolean; // True ONLY when Squash freshly added the torrent (safe for auto-cleanup)
+  seedboxCleanup?: SeedboxCleanupPolicy; // Post-upload seedbox action for Squash-owned torrents
+  seedboxSavePath?: string; // Remote save_path reported by qBittorrent
+  seedboxSelectedPaths?: string[]; // Exact relative paths in torrent for path-first matching
   skipEncodeRequested?: boolean; // Mid-job signal to abort FFmpeg and upload raw downloaded file directly
   skipEncodeDelivery?: DeliveryMode; // Optional destination override when skipping encode mid-job
   delivery?: DeliveryMode;
@@ -207,6 +273,12 @@ export interface AppSettings {
   discordWebhookUrl: string;
   telegramBotToken: string;
   telegramChatId: string;
+  seedboxEnabled: boolean;
+  seedboxQuotaGb: number;
+  seedboxCycleResetDay: number;
+  seedboxDefaultPublicCleanup: SeedboxCleanupPolicy;
+  seedboxDefaultPrivateCleanup: SeedboxCleanupPolicy;
+  seedboxPrivateMaxRatio: number;
 }
 
 export type JobStatus =
@@ -242,6 +314,7 @@ export interface MediaStreamInfo {
   torrentSeedingSec?: number;
   torrentPrivate?: boolean;
   torrentRoute?: string;
+  seedboxTransport?: string;
 }
 
 export interface ProbeEstimate {
@@ -325,6 +398,7 @@ export interface InspectedFileItem {
   isVideo: boolean;
   ext: string;
   directUrl?: string;
+  progress?: number;
   history?: TorrentFileHistoryItem | null;
 }
 
@@ -345,6 +419,9 @@ export interface PreflightItemResult {
   needsRemoteInspect?: boolean;
   hlsVariants?: Array<{ resolution: string; bandwidthKbps: number }>;
   files?: InspectedFileItem[];
+  infoHash?: string | null;
+  isPrivate?: boolean;
+  seedboxMatch?: SeedboxMatchInfo | null;
   duplicateJob?: {
     id: string;
     title: string;

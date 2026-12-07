@@ -19,8 +19,10 @@ import type {
   EncoderConfig,
   JobRecord,
   PresetDefinition,
+  SeedboxHealth,
 } from '@shared/types.ts';
 import { api, ApiError, VERIFY_NEEDED_EVENT, VERIFY_OK_EVENT, type BunkrHealth, type RepoInfo } from './lib/api.ts';
+import { fmtBytes } from './lib/format.ts';
 import { LoginView } from './components/LoginView.tsx';
 import { ComposerView } from './components/ComposerView.tsx';
 import { JobsView } from './components/JobsView.tsx';
@@ -107,6 +109,7 @@ export function App() {
   const [albums, setAlbums] = useState<BunkrAlbum[]>([]);
   const [bunkrHealth, setBunkrHealth] = useState<BunkrHealth | null>(null);
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
+  const [seedboxHealth, setSeedboxHealth] = useState<SeedboxHealth | null>(null);
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
   const [bootstrapHydrated, setBootstrapHydrated] = useState(false);
 
@@ -210,6 +213,7 @@ export function App() {
       setStats(b.stats);
       setBunkrHealth(b.bunkrHealth);
       setRepoInfo(b.repoInfo);
+      setSeedboxHealth(b.seedboxHealth ?? null);
       bootstrappedRef.current = true;
       setSyncStatus('synced');
     } catch (err) {
@@ -486,6 +490,16 @@ export function App() {
               <span className={`dot ${bunkrHealth?.ok ? 'ok' : bunkrHealth ? 'err' : 'warn'}`} />
               bunkr
             </span>
+
+            {seedboxHealth?.ok ? (
+              <span
+                className="status-pill hide-md"
+                title={`${seedboxHealth.label || 'Seedbox'} · ${fmtBytes(seedboxHealth.freeDiskBytes ?? 0, 1)} free · ${(seedboxHealth.transport || 'ftps').toUpperCase()}`}
+              >
+                <span className="dot ok" />
+                seedbox · {Math.round((seedboxHealth.freeDiskBytes ?? 0) / (1024 ** 3))}G
+              </span>
+            ) : null}
           </div>
         </div>
       </header>
@@ -521,6 +535,7 @@ export function App() {
           <ComposerView
             state={composerState}
             onStateChange={handleComposerStateChange}
+            appSettings={appSettings}
             customPresets={customPresets}
             onCreatePreset={handleCreatePreset}
             onDeletePreset={handleDeletePreset}
@@ -528,6 +543,8 @@ export function App() {
             onRefreshAlbums={refreshAlbums}
             onAlbumCreated={handleAlbumCreated}
             bunkrHealth={bunkrHealth}
+            seedboxHealth={seedboxHealth}
+            onSeedboxHealthChange={setSeedboxHealth}
             runnerCores={runnerCores}
             prefillUrl={prefillUrl}
             onPrefillConsumed={() => setPrefillUrl(null)}
@@ -567,6 +584,8 @@ export function App() {
             albums={albums}
             bunkrHealth={bunkrHealth}
             repoInfo={repoInfo}
+            seedboxHealth={seedboxHealth}
+            onSeedboxHealthChange={setSeedboxHealth}
             onLogout={async () => {
               await api.logout();
               bootstrappedRef.current = false;

@@ -16,6 +16,20 @@ export interface Env {
   WEBHOOK_SECRET: string;
   SESSION_SECRET: string;
   APP_PASSWORD_HASH: string;
+  // Optional Seedbox (Giga-Rapid qBittorrent + Exempt HTTPS/FTPS)
+  SEEDBOX_QBT_URL?: string;
+  SEEDBOX_QBT_USER?: string;
+  SEEDBOX_QBT_PASS?: string;
+  SEEDBOX_HTTP_URL?: string;
+  SEEDBOX_HTTP_USER?: string;
+  SEEDBOX_HTTP_PASS?: string;
+  SEEDBOX_FTP_HOST?: string;
+  SEEDBOX_FTP_PORT?: string;
+  SEEDBOX_FTP_USER?: string;
+  SEEDBOX_FTP_PASS?: string;
+  SEEDBOX_ROOT_STRIP?: string;
+  SEEDBOX_TOTAL_DISK_GB?: string;
+  SEEDBOX_LABEL?: string;
 }
 
 export type AppContext = EventContext<Env, string, Record<string, unknown>>;

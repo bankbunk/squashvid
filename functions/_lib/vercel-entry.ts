@@ -55,6 +55,19 @@ function getEnv(): Env {
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || '').trim(),
     SESSION_SECRET: (e.SESSION_SECRET || '').trim(),
     APP_PASSWORD_HASH: (e.APP_PASSWORD_HASH || '').trim(),
+    SEEDBOX_QBT_URL: (e.SEEDBOX_QBT_URL || '').trim() || undefined,
+    SEEDBOX_QBT_USER: (e.SEEDBOX_QBT_USER || '').trim() || undefined,
+    SEEDBOX_QBT_PASS: (e.SEEDBOX_QBT_PASS || '').trim() || undefined,
+    SEEDBOX_HTTP_URL: (e.SEEDBOX_HTTP_URL || '').trim() || undefined,
+    SEEDBOX_HTTP_USER: (e.SEEDBOX_HTTP_USER || '').trim() || undefined,
+    SEEDBOX_HTTP_PASS: (e.SEEDBOX_HTTP_PASS || '').trim() || undefined,
+    SEEDBOX_FTP_HOST: (e.SEEDBOX_FTP_HOST || '').trim() || undefined,
+    SEEDBOX_FTP_PORT: (e.SEEDBOX_FTP_PORT || '').trim() || undefined,
+    SEEDBOX_FTP_USER: (e.SEEDBOX_FTP_USER || '').trim() || undefined,
+    SEEDBOX_FTP_PASS: (e.SEEDBOX_FTP_PASS || '').trim() || undefined,
+    SEEDBOX_ROOT_STRIP: (e.SEEDBOX_ROOT_STRIP || '').trim() || undefined,
+    SEEDBOX_TOTAL_DISK_GB: (e.SEEDBOX_TOTAL_DISK_GB || '').trim() || undefined,
+    SEEDBOX_LABEL: (e.SEEDBOX_LABEL || '').trim() || undefined,
   };
 }
 

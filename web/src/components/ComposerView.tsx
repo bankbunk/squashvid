@@ -34,19 +34,26 @@ import {
   packFilesIntoRunners,
 } from '@shared/presets.ts';
 import type {
+  AppSettings,
   BunkrAlbum,
   ComposerSavedState,
   EncoderConfig,
   InspectedFileItem,
   PreflightItemResult,
   PresetDefinition,
+  SeedboxCleanupPolicy,
+  SeedboxHealth,
+  SeedboxMatchInfo,
+  SeedboxTorrentSummary,
   SourceType,
   TelegramInboxItem,
+  TorrentDownloadEngine,
 } from '@shared/types.ts';
 import { api, type BunkrHealth, type InspectionResponse } from '../lib/api.ts';
 import { compressIndices, fmtBytes, fmtDuration, sourceLabel, summarizeConfig } from '../lib/format.ts';
 import { EncoderTabs } from './EncoderTabs.tsx';
 import { Modal } from './Modal.tsx';
+import { SeedboxPicker } from './SeedboxPicker.tsx';
 import { TorrentFileBrowser } from './TorrentFileBrowser.tsx';
 import type { TorrentPackMode } from '@shared/types.ts';
 
@@ -60,6 +67,8 @@ interface LocalTorrentEntry {
   isPrivate?: boolean;
   trackerCount?: number;
   isV2Only?: boolean;
+  fromSeedbox?: boolean;
+  seedboxMatch?: SeedboxMatchInfo | null;
   files: InspectedFileItem[];
   selectedIds: Set<string>;
   noCompress: boolean;
@@ -68,6 +77,10 @@ interface LocalTorrentEntry {
   packZipManual?: boolean;
   packMode: TorrentPackMode;
   packModeManual?: boolean;
+  engine?: TorrentDownloadEngine;
+  engineManual?: boolean;
+  cleanup?: SeedboxCleanupPolicy;
+  cleanupManual?: boolean;
 }
 
 interface UrlTorrentOpts {
@@ -77,6 +90,10 @@ interface UrlTorrentOpts {
   packZipManual?: boolean;
   packMode: TorrentPackMode;
   packModeManual?: boolean;
+  engine?: TorrentDownloadEngine;
+  engineManual?: boolean;
+  cleanup?: SeedboxCleanupPolicy;
+  cleanupManual?: boolean;
 }
 
 function isDiscFolderTorrent(files: InspectedFileItem[]): boolean {
@@ -86,6 +103,7 @@ function isDiscFolderTorrent(files: InspectedFileItem[]): boolean {
 interface ComposerViewProps {
   state: ComposerSavedState;
   onStateChange: (next: ComposerSavedState) => void;
+  appSettings: AppSettings;
   customPresets: PresetDefinition[];
   onCreatePreset: (name: string, desc: string, cfg: EncoderConfig) => Promise<void>;
   onDeletePreset: (id: string) => Promise<void>;
@@ -93,6 +111,8 @@ interface ComposerViewProps {
   onRefreshAlbums: () => Promise<void>;
   onAlbumCreated?: (album: BunkrAlbum) => void;
   bunkrHealth: BunkrHealth | null;
+  seedboxHealth?: SeedboxHealth | null;
+  onSeedboxHealthChange?: (h: SeedboxHealth) => void;
   runnerCores: number;
   prefillUrl?: string | null;
   onPrefillConsumed?: () => void;
@@ -103,6 +123,7 @@ interface ComposerViewProps {
 export function ComposerView({
   state,
   onStateChange,
+  appSettings,
   customPresets,
   onCreatePreset,
   onDeletePreset,
@@ -110,6 +131,8 @@ export function ComposerView({
   onRefreshAlbums,
   onAlbumCreated,
   bunkrHealth,
+  seedboxHealth,
+  onSeedboxHealthChange,
   runnerCores,
   prefillUrl,
   onPrefillConsumed,
@@ -249,10 +272,33 @@ export function ComposerView({
   }, [urlsText]);
 
   useEffect(() => {
-    if (prefillUrl) {
-      setUrlsText(prefillUrl);
+    if (!prefillUrl) return;
+    const raw = prefillUrl.trim();
+    if (raw.toLowerCase().startsWith('seedbox://')) {
+      const m = raw.match(/^seedbox:\/\/([a-f0-9]{32,64})/i);
       onPrefillConsumed?.();
+      if (m && seedboxHealth?.ok) {
+        const hash = m[1].toLowerCase();
+        void api
+          .seedboxTorrentFiles(hash)
+          .then((res) => {
+            handleLoadFromSeedbox({
+              torrent: res.torrent,
+              files: res.files,
+              alreadyDoneCount: res.already_done_count,
+            });
+          })
+          .catch(() => {
+            notify('Torrent is no longer on Seedbox — paste its .torrent or magnet to re-download', 'info');
+          });
+      } else {
+        notify('Seedbox is unavailable for this torrent — paste its .torrent or magnet instead', 'info');
+      }
+      return;
     }
+    setUrlsText(prefillUrl);
+    onPrefillConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefillUrl, onPrefillConsumed]);
 
   // Smart auto-preflight 750ms after URL list changes (free Cloudflare Worker check!)
@@ -285,29 +331,7 @@ export function ComposerView({
           const next = res.inspection;
           setRemoteInspections((prev) => ({ ...prev, [url]: next }));
           if (next.status === 'ready') {
-            const vids = next.files.filter((f) => f.isVideo);
-            const pool = vids.length ? vids : next.files;
-            const fresh = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
-            const freshSet = new Set(fresh.map((f) => f.id));
-            setSelectedByUrl((prev) => ({ ...prev, [url]: freshSet }));
-            setUrlTorrentOpts((prev) => {
-              const cur = prev[url];
-              if (cur?.packModeManual) return prev;
-              const nextPack = chooseDefaultTorrentPackMode(next.files, freshSet, {
-                noCompress: cur?.noCompress,
-                isPrivate: Boolean(next.is_private),
-              });
-              return {
-                ...prev,
-                [url]: {
-                  noCompress: cur?.noCompress ?? false,
-                  bundleNonVideo: cur?.bundleNonVideo ?? false,
-                  packZip: cur?.packZip ?? isDiscFolderTorrent(next.files),
-                  packZipManual: cur?.packZipManual,
-                  packMode: nextPack,
-                },
-              };
-            });
+            applyReadyInspection(url, next);
             const doneNote = next.already_done_count ? ` · ${next.already_done_count} already done` : '';
             notify(`Inspected "${next.title}" · ${next.files.length} file(s)${doneNote}`, 'ok');
           } else if (next.status === 'failed') {
@@ -317,9 +341,98 @@ export function ComposerView({
           // keep polling
         }
       }
-    }, 8000);
+    }, 4500);
     return () => clearInterval(timer);
   }, [remoteInspections, notify]);
+
+  const seedboxOk = Boolean(seedboxHealth?.ok);
+  const seedboxLabel = seedboxHealth?.label || 'Seedbox';
+  const seedboxSafeFree = seedboxOk ? (seedboxHealth?.effectiveFreeBytes ?? seedboxHealth?.freeDiskBytes ?? 0) : 0;
+
+  function applyReadyInspection(url: string, next: InspectionResponse) {
+    const vids = next.files.filter((f) => f.isVideo);
+    const pool = vids.length ? vids : next.files;
+    const fresh = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
+    const freshSet = new Set(fresh.map((f) => f.id));
+    setSelectedByUrl((prev) => ({ ...prev, [url]: freshSet }));
+    setUrlTorrentOpts((prev) => {
+      const cur = prev[url];
+      if (cur?.packModeManual) return prev;
+      const nextPack = chooseDefaultTorrentPackMode(next.files, freshSet, {
+        noCompress: cur?.noCompress,
+        isPrivate: Boolean(next.is_private),
+      });
+      return {
+        ...prev,
+        [url]: {
+          noCompress: cur?.noCompress ?? false,
+          bundleNonVideo: cur?.bundleNonVideo ?? false,
+          packZip: cur?.packZip ?? isDiscFolderTorrent(next.files),
+          packZipManual: cur?.packZipManual,
+          packMode: nextPack,
+          engine: cur?.engine,
+          engineManual: cur?.engineManual,
+          cleanup: cur?.cleanup,
+          cleanupManual: cur?.cleanupManual,
+        },
+      };
+    });
+  }
+
+  function handleLoadFromSeedbox(payload: {
+    torrent: SeedboxTorrentSummary;
+    files: InspectedFileItem[];
+    alreadyDoneCount: number;
+  }) {
+    const { torrent, files, alreadyDoneCount } = payload;
+    const id = `sb_${torrent.hash}`;
+    const vids = files.filter((f) => f.isVideo);
+    const pool = vids.length ? vids : files;
+    const freshPool = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
+    const initialSel = new Set(freshPool.map((f) => f.id));
+    const defaultPack = chooseDefaultTorrentPackMode(files, initialSel, {
+      isPrivate: Boolean(torrent.isPrivate),
+      noCompress: false,
+    });
+    const sbMatch: SeedboxMatchInfo = {
+      hash: torrent.hash,
+      name: torrent.name,
+      progress: torrent.progress,
+      state: torrent.state,
+      sizeBytes: torrent.sizeBytes,
+      isPrivate: torrent.isPrivate,
+      isSquashOwned: torrent.isSquashOwned,
+    };
+    setLocalTorrents((prev) => {
+      if (prev.some((x) => x.infoHash === torrent.hash || x.id === id)) return prev;
+      return [
+        ...prev,
+        {
+          id,
+          title: torrent.name,
+          sourceUrl: `seedbox://${torrent.hash}/${encodeURIComponent(torrent.name)}`,
+          totalSizeBytes: torrent.totalSizeBytes || torrent.sizeBytes || 0,
+          infoHash: torrent.hash,
+          alreadyDoneCount,
+          isPrivate: torrent.isPrivate,
+          fromSeedbox: true,
+          seedboxMatch: sbMatch,
+          files,
+          selectedIds: initialSel,
+          noCompress: false,
+          bundleNonVideo: false,
+          packZip: isDiscFolderTorrent(files),
+          packMode: defaultPack,
+          engine: 'seedbox',
+          engineManual: true,
+          cleanup: 'keep_seeding',
+          cleanupManual: true,
+        },
+      ];
+    });
+    const doneSuffix = alreadyDoneCount > 0 ? ` · ${alreadyDoneCount} already done` : '';
+    notify(`Loaded "${torrent.name}" from ${seedboxLabel} (${files.length} files${doneSuffix})`, 'ok');
+  }
 
   const allPresets = useMemo(() => [...BUILTIN_PRESETS, ...customPresets], [customPresets]);
   const activePreset = useMemo(() => allPresets.find((p) => p.id === state.presetId), [allPresets, state.presetId]);
@@ -418,16 +531,19 @@ export function ComposerView({
             isPrivate: isPriv,
             trackerCount: insp.tracker_count,
             isV2Only: Boolean(insp.is_v2_only),
+            seedboxMatch: insp.seedbox_match ?? null,
             files: insp.files,
             selectedIds: initialSel,
             noCompress: false,
             bundleNonVideo: false,
             packZip: isDiscFolderTorrent(insp.files),
             packMode: defaultPack,
+            cleanup: isPriv ? appSettings.seedboxDefaultPrivateCleanup : appSettings.seedboxDefaultPublicCleanup,
           },
         ]);
         const doneSuffix = doneCount > 0 ? ` · ${doneCount} already done (auto-skipped)` : '';
-        notify(`Parsed "${insp.title}" (${insp.files.length} files${doneSuffix}) · 0 Actions min used`, 'ok');
+        const sbNote = insp.seedbox_match ? ` · Already on ${seedboxLabel}!` : '';
+        notify(`Parsed "${insp.title}" (${insp.files.length} files${doneSuffix}${sbNote}) · 0 Actions min used`, 'ok');
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Could not parse .torrent file', 'err');
       }
@@ -443,11 +559,30 @@ export function ComposerView({
         userAgent: state.config.userAgent || undefined,
         cookies: cookies.trim() || undefined,
       });
+      if (res.status === 'ready' && res.inspection) {
+        setRemoteInspections((prev) => ({ ...prev, [url]: res.inspection! }));
+        applyReadyInspection(url, res.inspection);
+        const doneNote = res.inspection.already_done_count ? ` · ${res.inspection.already_done_count} already done` : '';
+        notify(`Inspected "${res.inspection.title}" via ${seedboxLabel} · ${res.inspection.files.length} file(s)${doneNote} (0 Actions min)`, 'ok');
+        return;
+      }
       setRemoteInspections((prev) => ({
         ...prev,
-        [url]: { id: res.id, source_url: url, source_type: sourceType, title: 'Resolving metadata…', status: 'queued', files: [] },
+        [url]: {
+          id: res.id,
+          source_url: url,
+          source_type: sourceType,
+          title: res.via === 'seedbox' ? `Resolving metadata on ${seedboxLabel}…` : 'Resolving metadata…',
+          status: res.status === 'running' ? 'running' : 'queued',
+          files: [],
+        },
       }));
-      notify('Remote inspect started (~20–60s, exits immediately — 0 idle min)', 'info');
+      notify(
+        res.via === 'seedbox'
+          ? `Fetching magnet metadata via ${seedboxLabel} (0 Actions min)…`
+          : 'Remote inspect started (~20–60s, exits immediately — 0 idle min)',
+        'info',
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to launch remote inspect', 'err');
     }
@@ -569,6 +704,115 @@ export function ComposerView({
     return `${stem}.${fallbackExt}`;
   }
 
+  // Cumulative Seedbox space allocation across all queued torrents (prevents overcommitting 125 GiB disk!)
+  const seedboxDecisions = useMemo(() => {
+    const out: Record<string, { engine: TorrentDownloadEngine; reason: string | null; cleanup: SeedboxCleanupPolicy }> = {};
+    let freeRemaining = seedboxSafeFree;
+    const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
+
+    for (const url of parsedUrls) {
+      const pf = pfMap.get(url);
+      const rem = remoteInspections[url];
+      const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
+      if (baseType !== 'torrent' && baseType !== 'magnet') continue;
+      const uo = urlTorrentOpts[url];
+      const files = rem?.status === 'ready' ? rem.files : pf?.files;
+      const sel = selectedByUrl[url];
+      const selBytes =
+        files && sel
+          ? files.filter((f) => sel.has(f.id)).reduce((a, f) => a + (f.sizeBytes || 0), 0)
+          : (pf?.sizeBytes ?? rem?.total_size_bytes ?? 0);
+      const onBox = Boolean(rem?.seedbox_match || pf?.seedboxMatch);
+      const isPriv = Boolean(rem?.is_private || pf?.isPrivate);
+      const defaultClean: SeedboxCleanupPolicy = onBox
+        ? 'keep_seeding'
+        : isPriv
+          ? appSettings.seedboxDefaultPrivateCleanup
+          : appSettings.seedboxDefaultPublicCleanup;
+      const cleanup = uo?.cleanupManual && uo.cleanup ? uo.cleanup : defaultClean;
+
+      if (!seedboxOk) {
+        out[`url::${url}`] = { engine: 'runner', reason: null, cleanup };
+        continue;
+      }
+      if (uo?.engineManual && uo.engine) {
+        if (uo.engine === 'seedbox' && !onBox && selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
+        out[`url::${url}`] = { engine: uo.engine, reason: null, cleanup };
+        continue;
+      }
+      if (onBox) {
+        out[`url::${url}`] = { engine: 'seedbox', reason: null, cleanup };
+      } else if (selBytes <= 0 || selBytes <= freeRemaining) {
+        if (selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
+        out[`url::${url}`] = { engine: 'seedbox', reason: null, cleanup };
+      } else {
+        out[`url::${url}`] = {
+          engine: 'runner',
+          reason: `Exceeds ${fmtBytes(freeRemaining, 1)} safe free`,
+          cleanup,
+        };
+      }
+    }
+
+    for (const lt of localTorrents) {
+      const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, f) => a + (f.sizeBytes || 0), 0);
+      const onBox = Boolean(lt.fromSeedbox || lt.seedboxMatch);
+      const defaultClean: SeedboxCleanupPolicy = onBox
+        ? 'keep_seeding'
+        : lt.isPrivate
+          ? appSettings.seedboxDefaultPrivateCleanup
+          : appSettings.seedboxDefaultPublicCleanup;
+      const cleanup = lt.cleanupManual && lt.cleanup ? lt.cleanup : defaultClean;
+
+      if (lt.fromSeedbox) {
+        out[`lt::${lt.id}`] = { engine: 'seedbox', reason: null, cleanup: 'keep_seeding' };
+        continue;
+      }
+      if (!seedboxOk) {
+        out[`lt::${lt.id}`] = { engine: 'runner', reason: null, cleanup };
+        continue;
+      }
+      if (lt.engineManual && lt.engine) {
+        if (lt.engine === 'seedbox' && !onBox && selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
+        out[`lt::${lt.id}`] = { engine: lt.engine, reason: null, cleanup };
+        continue;
+      }
+      if (onBox) {
+        out[`lt::${lt.id}`] = { engine: 'seedbox', reason: null, cleanup };
+      } else if (selBytes <= 0 || selBytes <= freeRemaining) {
+        if (selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
+        out[`lt::${lt.id}`] = { engine: 'seedbox', reason: null, cleanup };
+      } else {
+        out[`lt::${lt.id}`] = {
+          engine: 'runner',
+          reason: `Exceeds ${fmtBytes(freeRemaining, 1)} safe free`,
+          cleanup,
+        };
+      }
+    }
+    return out;
+  }, [
+    parsedUrls,
+    preflights,
+    remoteInspections,
+    urlTorrentOpts,
+    selectedByUrl,
+    localTorrents,
+    seedboxOk,
+    seedboxSafeFree,
+    appSettings.seedboxDefaultPrivateCleanup,
+    appSettings.seedboxDefaultPublicCleanup,
+  ]);
+
+  const loadedSeedboxHashes = useMemo(() => {
+    const s = new Set<string>();
+    for (const lt of localTorrents) {
+      if (lt.infoHash) s.add(lt.infoHash.toLowerCase());
+      if (lt.seedboxMatch?.hash) s.add(lt.seedboxMatch.hash.toLowerCase());
+    }
+    return s;
+  }, [localTorrents]);
+
   // Build final dispatch items
   const dispatchItems = useMemo(() => {
     const out: Array<{
@@ -585,6 +829,11 @@ export function ComposerView({
       torrentNoCompress?: boolean;
       torrentBundleNonVideo?: boolean;
       torrentPackZip?: boolean;
+      torrentEngine?: TorrentDownloadEngine;
+      seedboxHash?: string;
+      seedboxCleanup?: SeedboxCleanupPolicy;
+      seedboxSelectedPaths?: string[];
+      torrentIsPrivate?: boolean;
     }> = [];
 
     const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
@@ -595,6 +844,11 @@ export function ComposerView({
       const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
       const isTorUrl = baseType === 'torrent' || baseType === 'magnet';
       const uOpts = urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: 'balanced' as TorrentPackMode };
+      const sbDec = seedboxDecisions[`url::${url}`];
+      const effEngine: TorrentDownloadEngine = isTorUrl && sbDec ? sbDec.engine : 'runner';
+      const effCleanup: SeedboxCleanupPolicy = sbDec?.cleanup || 'keep_seeding';
+      const isPrivUrl = Boolean(rem?.is_private || pf?.isPrivate);
+
       if (pf?.status === 'error' && !overrideErrors[url]) {
         const files = rem?.files || pf.files;
         const sel = selectedByUrl[url];
@@ -604,7 +858,7 @@ export function ComposerView({
             noCompress: isTorUrl ? uOpts.noCompress : false,
             packAllZip: isTorUrl ? uOpts.noCompress && uOpts.packZip : false,
           });
-          if (maxSingleFileBytes > 55 * 1024 ** 3) continue;
+          if (maxSingleFileBytes > 55 * 1024 ** 3 && effEngine !== 'seedbox') continue;
         } else {
           continue;
         }
@@ -614,7 +868,7 @@ export function ComposerView({
       const baseTitle = (rem?.status === 'ready' ? rem.title : pf?.filename) || 'Video';
       const inspId = rem?.status === 'ready' ? rem.id : pf?.inspectionId;
       const scopedRenames = customFileNames[url] || {};
-      const infoHash = rem?.info_hash || undefined;
+      const infoHash = rem?.info_hash || pf?.infoHash || rem?.seedbox_match?.hash || pf?.seedboxMatch?.hash || undefined;
 
       if (files?.length && sel) {
         if (sel.size === 0) continue;
@@ -625,6 +879,7 @@ export function ComposerView({
         });
         for (const grp of groups) {
           const selNames = grp.files.map((gf) => gf.name);
+          const selPaths = grp.files.map((gf) => gf.path || gf.relPath || gf.name);
           const torMeta = isTorUrl
             ? {
                 torrentInfoHash: infoHash,
@@ -632,6 +887,15 @@ export function ComposerView({
                 torrentNoCompress: uOpts.noCompress,
                 torrentBundleNonVideo: uOpts.bundleNonVideo,
                 torrentPackZip: uOpts.noCompress && uOpts.packZip,
+                torrentEngine: effEngine,
+                ...(effEngine === 'seedbox'
+                  ? {
+                      seedboxHash: infoHash,
+                      seedboxCleanup: effCleanup,
+                      seedboxSelectedPaths: selPaths,
+                      torrentIsPrivate: isPrivUrl,
+                    }
+                  : {}),
               }
             : {};
           if (grp.files.length === 1) {
@@ -694,12 +958,24 @@ export function ComposerView({
         inspectionId: inspId,
         knownSizeBytes: pf?.sizeBytes ?? rem?.total_size_bytes ?? null,
         customName: singleRename || undefined,
+        ...(isTorUrl
+          ? {
+              torrentInfoHash: infoHash,
+              torrentEngine: effEngine,
+              ...(effEngine === 'seedbox'
+                ? { seedboxHash: infoHash, seedboxCleanup: effCleanup, torrentIsPrivate: isPrivUrl }
+                : {}),
+            }
+          : {}),
       });
     }
 
     for (const lt of localTorrents) {
       if (lt.selectedIds.size === 0) continue;
       const ltRenames = customFileNames[lt.id] || {};
+      const sbDec = seedboxDecisions[`lt::${lt.id}`];
+      const effEngine: TorrentDownloadEngine = lt.fromSeedbox ? 'seedbox' : (sbDec?.engine || 'runner');
+      const effCleanup: SeedboxCleanupPolicy = sbDec?.cleanup || 'keep_seeding';
       const { groups } = packFilesIntoRunners(lt.files, lt.selectedIds, undefined, {
         mode: lt.packMode,
         noCompress: lt.noCompress,
@@ -707,12 +983,22 @@ export function ComposerView({
       });
       for (const grp of groups) {
         const selNames = grp.files.map((gf) => gf.name);
+        const selPaths = grp.files.map((gf) => gf.path || gf.relPath || gf.name);
         const torMeta = {
           torrentInfoHash: lt.infoHash || undefined,
           torrentSelectedNames: selNames,
           torrentNoCompress: lt.noCompress,
           torrentBundleNonVideo: lt.bundleNonVideo,
           torrentPackZip: lt.noCompress && lt.packZip,
+          torrentEngine: effEngine,
+          ...(effEngine === 'seedbox'
+            ? {
+                seedboxHash: lt.infoHash || lt.seedboxMatch?.hash || undefined,
+                seedboxCleanup: effCleanup,
+                seedboxSelectedPaths: selPaths,
+                torrentIsPrivate: Boolean(lt.isPrivate),
+              }
+            : {}),
         };
         if (grp.files.length === 1) {
           const f = grp.files[0];
@@ -722,7 +1008,7 @@ export function ComposerView({
             title: renamed || f.name,
             sourceType: 'torrent',
             selectedFiles: lt.files.length > 1 ? f.id : 'all',
-            inspectionId: lt.id,
+            inspectionId: lt.fromSeedbox ? undefined : lt.id,
             knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
             customName: renamed || undefined,
             ...torMeta,
@@ -746,7 +1032,7 @@ export function ComposerView({
             title: label,
             sourceType: 'torrent',
             selectedFiles: grp.files.length < lt.files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
-            inspectionId: lt.id,
+            inspectionId: lt.fromSeedbox ? undefined : lt.id,
             knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
             fileNames: Object.keys(grpRenames).length > 0 ? grpRenames : undefined,
             ...torMeta,
@@ -755,7 +1041,7 @@ export function ComposerView({
       }
     }
     return out;
-  }, [parsedUrls, preflights, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames]);
+  }, [parsedUrls, preflights, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames, seedboxDecisions]);
 
   async function handleDispatch() {
     if (!dispatchItems.length) {
@@ -816,6 +1102,9 @@ export function ComposerView({
       setEditingNameKey(null);
       setOverrideErrors({});
       setCookies('');
+      if (res.warnings?.length) {
+        notify(res.warnings[0], 'info');
+      }
       notify(`Dispatched ${res.jobIds.length} compression job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
       onDispatched(res.jobIds.length);
     } catch (err) {
@@ -857,6 +1146,11 @@ export function ComposerView({
     state.config.sourceOverride === 'magnet' ||
     parsedUrls.some((u) => /^magnet:/i.test(u) || /\.torrent(\?|$)/i.test(u)) ||
     preflights.some((p) => p.sourceType === 'torrent' || p.sourceType === 'magnet');
+  const anyRunnerTorrent =
+    hasTorrentSource &&
+    (!seedboxOk ||
+      Object.values(seedboxDecisions).some((d) => d.engine === 'runner') ||
+      Object.keys(seedboxDecisions).length === 0);
   const torrentWarpOn = state.config.torrentWarp !== false;
 
   return (
@@ -1002,6 +1296,17 @@ export function ComposerView({
             </div>
           </div>
         </section>
+      ) : null}
+
+      {/* 0b. FROM SEEDBOX PICKER (strictly hidden whenever Seedbox is unconfigured or offline) */}
+      {seedboxOk && seedboxHealth ? (
+        <SeedboxPicker
+          health={seedboxHealth}
+          loadedHashes={loadedSeedboxHashes}
+          onHealthUpdate={onSeedboxHealthChange}
+          onLoadTorrent={handleLoadFromSeedbox}
+          notify={notify}
+        />
       ) : null}
 
       {/* 1. SOURCE INPUT & PRE-FLIGHT PANEL */}
@@ -1261,6 +1566,8 @@ export function ComposerView({
                     {pickerFiles && pickerFiles.length > 0 ? (() => {
                       const isTorPf = pf.sourceType === 'torrent' || pf.sourceType === 'magnet' || rem?.source_type === 'torrent' || rem?.source_type === 'magnet';
                       const uo = getUrlTorrentOpts(pf.normalizedUrl);
+                      const sbDec = seedboxDecisions[`url::${pf.normalizedUrl}`];
+                      const onBox = Boolean(rem?.seedbox_match || pf.seedboxMatch);
                       return (
                         <TorrentFileBrowser
                           scopeKey={pf.normalizedUrl}
@@ -1272,7 +1579,7 @@ export function ComposerView({
                             if (isTorPf && !uo.packModeManual) {
                               const autoPack = chooseDefaultTorrentPackMode(pickerFiles, next, {
                                 noCompress: uo.noCompress,
-                                isPrivate: Boolean(rem?.is_private),
+                                isPrivate: Boolean(rem?.is_private || pf.isPrivate),
                               });
                               if (autoPack !== uo.packMode) {
                                 updateUrlTorrentOpts(pf.normalizedUrl, { packMode: autoPack });
@@ -1285,7 +1592,7 @@ export function ComposerView({
                           editingNameKey={editingNameKey}
                           onEditingNameKeyChange={setEditingNameKey}
                           showTorrentControls={isTorPf}
-                          isPrivate={Boolean(rem?.is_private)}
+                          isPrivate={Boolean(rem?.is_private || pf.isPrivate)}
                           noCompress={uo.noCompress}
                           onNoCompressChange={(v) =>
                             updateUrlTorrentOpts(pf.normalizedUrl, {
@@ -1295,7 +1602,7 @@ export function ComposerView({
                                 ? {
                                     packMode: chooseDefaultTorrentPackMode(pickerFiles, selSet || new Set(), {
                                       noCompress: v,
-                                      isPrivate: Boolean(rem?.is_private),
+                                      isPrivate: Boolean(rem?.is_private || pf.isPrivate),
                                     }),
                                   }
                                 : {}),
@@ -1307,6 +1614,14 @@ export function ComposerView({
                           onPackZipChange={(v) => updateUrlTorrentOpts(pf.normalizedUrl, { packZip: v, packZipManual: true })}
                           packMode={uo.packMode}
                           onPackModeChange={(m) => updateUrlTorrentOpts(pf.normalizedUrl, { packMode: m, packModeManual: true })}
+                          seedboxAvailable={seedboxOk && isTorPf}
+                          seedboxLabel={seedboxLabel}
+                          alreadyOnSeedbox={onBox}
+                          seedboxReason={sbDec?.reason ?? null}
+                          downloadEngine={sbDec?.engine || 'runner'}
+                          onDownloadEngineChange={(e) => updateUrlTorrentOpts(pf.normalizedUrl, { engine: e, engineManual: true })}
+                          seedboxCleanup={sbDec?.cleanup || 'keep_seeding'}
+                          onSeedboxCleanupChange={(c) => updateUrlTorrentOpts(pf.normalizedUrl, { cleanup: c, cleanupManual: true })}
                         />
                       );
                     })() : null}
@@ -1316,20 +1631,27 @@ export function ComposerView({
             </div>
           ) : null}
 
-          {/* Locally dropped .torrent files */}
+          {/* Locally dropped .torrent files & Seedbox-picked torrents */}
           {localTorrents.map((lt) => {
             const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
             const doneCnt = lt.alreadyDoneCount ?? lt.files.filter((f) => f.history?.status === 'completed').length;
+            const sbDec = seedboxDecisions[`lt::${lt.id}`];
+            const onBox = Boolean(lt.fromSeedbox || lt.seedboxMatch);
             return (
               <div key={lt.id} className="pf-item ready">
                 <div className="row-between">
                   <div className="row-wrap">
                     <CheckCircle2 size={14} style={{ color: 'var(--accent)' }} />
-                    <span className="badge green">Local .torrent</span>
+                    <span className="badge green">{lt.fromSeedbox ? `Seedbox (${seedboxLabel})` : 'Local .torrent'}</span>
+                    {!lt.fromSeedbox && lt.seedboxMatch && seedboxOk ? (
+                      <span className="badge green" title={`Already on ${seedboxLabel} (${Math.round(lt.seedboxMatch.progress * 100)}%) — 0 extra disk space needed`}>
+                        On {seedboxLabel} ({Math.round(lt.seedboxMatch.progress * 100)}%)
+                      </span>
+                    ) : null}
                     {lt.isPrivate ? (
                       <span
                         className="badge amber"
-                        title="Private tracker torrent: DHT/PEX/public trackers are disabled automatically and the runner seeds during encode to help your ratio (downloads still count toward your tracker ratio)."
+                        title="Private tracker torrent: DHT/PEX/public trackers are disabled automatically."
                       >
                         Private · Ratio counts
                       </span>
@@ -1408,13 +1730,22 @@ export function ComposerView({
                   onPackZipChange={(v) => updateLocalTorrent(lt.id, { packZip: v, packZipManual: true })}
                   packMode={lt.packMode}
                   onPackModeChange={(m) => updateLocalTorrent(lt.id, { packMode: m, packModeManual: true })}
+                  seedboxAvailable={seedboxOk}
+                  seedboxLabel={seedboxLabel}
+                  seedboxLocked={Boolean(lt.fromSeedbox)}
+                  alreadyOnSeedbox={onBox}
+                  seedboxReason={sbDec?.reason ?? null}
+                  downloadEngine={sbDec?.engine || 'runner'}
+                  onDownloadEngineChange={(e) => updateLocalTorrent(lt.id, { engine: e, engineManual: true })}
+                  seedboxCleanup={sbDec?.cleanup || 'keep_seeding'}
+                  onSeedboxCleanupChange={(c) => updateLocalTorrent(lt.id, { cleanup: c, cleanupManual: true })}
                 />
               </div>
             );
           })}
 
-          {/* Contextual Cloudflare WARP toggle — shown only for torrent / magnet sources */}
-          {hasTorrentSource ? (
+          {/* Contextual Cloudflare WARP toggle — shown only when at least one torrent downloads on GitHub Runner */}
+          {anyRunnerTorrent ? (
             <div className={`warp-bar ${torrentWarpOn ? 'is-on' : ''}`}>
               <label htmlFor="torrent-warp-switch" className="warp-bar-label">
                 <div className="row" style={{ gap: 9, minWidth: 0, flex: 1 }}>

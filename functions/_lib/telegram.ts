@@ -14,6 +14,13 @@ import {
   MAX_PARALLEL_RUNNERS,
   VIDEO_EXTENSIONS,
 } from '../../shared/presets.ts';
+import {
+  buildRunnerSeedboxPayload,
+  getSeedboxConfig,
+  getSeedboxHealth,
+  listSeedboxTorrents,
+  stageTorrentOnSeedbox,
+} from './seedbox.ts';
 import { parseTorrentBytes } from '../../shared/bencode.ts';
 import type {
   AlbumMode,
@@ -924,6 +931,11 @@ export async function dispatchTelegramInbox(
   }
 
   const appSettings = await getAppSettings(env);
+  const hasTorItems = items.some((it) => it.source_type === 'torrent' || it.source_type === 'magnet');
+  const runnerSeedbox = hasTorItems && appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
+  const sbHealth = runnerSeedbox ? await getSeedboxHealth(env, { timeoutMs: 2500, settings: appSettings }) : null;
+  let sbFreeLeft = sbHealth?.ok && typeof sbHealth.effectiveFreeBytes === 'number' ? sbHealth.effectiveFreeBytes : 0;
+
   const batchId = items.length > 1 ? randomId('batch') : null;
   const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(opts.maxParallel || MAX_PARALLEL_RUNNERS)));
   const ts = nowIso();
@@ -951,12 +963,72 @@ export async function dispatchTelegramInbox(
             replyToMessageId: opts.replyToMessageId || item.message_id,
           };
 
+    let stagedSb: Awaited<ReturnType<typeof stageTorrentOnSeedbox>> | null = null;
+    const isSbUri = item.source_url.toLowerCase().startsWith('seedbox://');
+    const isTorItem = item.source_type === 'torrent' || item.source_type === 'magnet' || isSbUri;
+    if (isTorItem && runnerSeedbox && sbHealth?.ok) {
+      const needBytes = !isSbUri && item.size_bytes && item.size_bytes > 0 ? item.size_bytes : 0;
+      if (needBytes === 0 || needBytes <= sbFreeLeft) {
+        try {
+          let tb64: string | null = null;
+          let isPrivHint = false;
+          if (item.inspection_id) {
+            const iRow = await env.DB.prepare('SELECT torrent_b64 FROM inspections WHERE id = ?')
+              .bind(item.inspection_id)
+              .first<{ torrent_b64: string | null }>();
+            tb64 = iRow?.torrent_b64 ?? null;
+            if (tb64) {
+              try {
+                const rawB = Uint8Array.from(atob(tb64), (c) => c.charCodeAt(0));
+                isPrivHint = parseTorrentBytes(rawB).isPrivate;
+              } catch { /* ignore */ }
+            }
+          }
+          const defClean = isPrivHint
+            ? appSettings.seedboxDefaultPrivateCleanup
+            : appSettings.seedboxDefaultPublicCleanup;
+          stagedSb = await stageTorrentOnSeedbox(env, {
+            sourceUrl: item.source_url,
+            torrentB64: tb64,
+            wantedIds1Based: null,
+            selectedBytes: needBytes || null,
+            isPrivateHint: isPrivHint,
+            cleanup: defClean,
+            settings: appSettings,
+          });
+          if (!stagedSb.alreadyPresent && needBytes > 0) {
+            sbFreeLeft = Math.max(0, sbFreeLeft - needBytes);
+          }
+        } catch (err) {
+          if (isSbUri) {
+            throw err instanceof Error ? err : new Error('Seedbox torrent unavailable');
+          }
+          stagedSb = null; // Fall back silently to GitHub WARP runner
+        }
+      }
+    }
+    if (isSbUri && !stagedSb) {
+      throw new Error('Seedbox is offline or torrent is no longer present on Seedbox.');
+    }
+
     const itemConfig: EncoderConfig = {
       ...BASE_ENCODER_CONFIG,
       ...opts.config,
       delivery,
       ...(cleanCustom ? { customName: cleanCustom } : {}),
       ...(tgMeta ? { tgMeta } : {}),
+      ...(stagedSb
+        ? {
+            torrentEngine: 'seedbox' as const,
+            torrentInfoHash: stagedSb.hash,
+            seedboxHash: stagedSb.hash,
+            seedboxOwned: stagedSb.seedboxOwned,
+            seedboxCleanup: stagedSb.seedboxOwned
+              ? (stagedSb.isPrivate ? appSettings.seedboxDefaultPrivateCleanup : appSettings.seedboxDefaultPublicCleanup)
+              : 'keep_seeding',
+            seedboxSavePath: stagedSb.savePath,
+          }
+        : {}),
     };
 
     const title = (cleanCustom || item.title || filenameFromUrl(item.source_url)).trim().slice(0, 160);
@@ -968,7 +1040,7 @@ export async function dispatchTelegramInbox(
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
        progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
        selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
     )
       .bind(
         jobId,
@@ -977,6 +1049,7 @@ export async function dispatchTelegramInbox(
         item.source_url,
         urlHash,
         item.source_type,
+        stagedSb ? 'Staged on Seedbox · waiting for runner...' : 'Waiting for GitHub runner...',
         opts.presetId || 'custom',
         opts.presetName || 'Custom',
         JSON.stringify(itemConfig),
@@ -1009,6 +1082,7 @@ export async function dispatchTelegramInbox(
         delivery,
         tg_meta: tgMeta || null,
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+        ...(stagedSb && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
       },
       env.PAYLOAD_SECRET,
     );
@@ -1607,6 +1681,78 @@ async function buildRecentView(env: Env): Promise<{ text: string; keyboard: TgIn
       ],
     ],
   };
+}
+
+async function buildSeedboxView(
+  env: Env,
+  page = 0,
+): Promise<{ ok: boolean; text: string; keyboard: TgInlineButton[][] }> {
+  const settings = await getAppSettings(env).catch(() => null);
+  const health = await getSeedboxHealth(env, { timeoutMs: 3000, settings: settings || undefined });
+  if (!health.ok) {
+    return {
+      ok: false,
+      text: 'Seedbox is currently unavailable.',
+      keyboard: [[{ text: '⬅ Inbox', callback_data: 'p:main' }]],
+    };
+  }
+  const torrents = await listSeedboxTorrents(env, 5000).catch(() => []);
+  const label = health.label || 'Seedbox';
+  const freeTxt = fmtSize(health.freeDiskBytes ?? 0);
+  const totTxt = fmtSize(health.totalDiskBytes ?? 0);
+  const safeTxt = fmtSize(health.effectiveFreeBytes ?? health.freeDiskBytes ?? 0);
+  const upTxt = fmtSize(health.cycleUpBytes ?? 0);
+  const quotaTxt = fmtSize(health.cycleQuotaBytes ?? 0);
+  const quotaPct =
+    health.cycleQuotaBytes && health.cycleQuotaBytes > 0
+      ? Math.round(((health.cycleUpBytes || 0) / health.cycleQuotaBytes) * 100)
+      : 0;
+
+  const perPage = 5;
+  const totalPages = Math.max(1, Math.ceil(torrents.length / perPage));
+  const p = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = torrents.slice(p * perPage, (p + 1) * perPage);
+
+  const lines = [
+    `⚡ <b>${escHtml(label)} Seedbox</b>`,
+    `💾 Free: <b>${freeTxt}</b> / ${totTxt} <i>(safe ${safeTxt})</i>`,
+    `📤 Est. cycle: <b>${upTxt}</b> / ${quotaTxt} (${quotaPct}%) · ${torrents.length} torrent${torrents.length === 1 ? '' : 's'}`,
+    '',
+  ];
+
+  const kb: TgInlineButton[][] = [];
+  if (!slice.length) {
+    lines.push('<i>No torrents currently in qBittorrent.</i>');
+  } else {
+    slice.forEach((t, idx) => {
+      const n = p * perPage + idx + 1;
+      const pct = Math.round((t.progress || 0) * 100);
+      const badge = pct >= 100 ? '✅' : '⏳';
+      const priv = t.isPrivate ? ' 🔒' : '';
+      lines.push(
+        `${n}. ${badge} <b>${escHtml(trunc(t.name, 42))}</b>${priv}\n   <code>${fmtSize(t.sizeBytes)} · ${pct}% · ${t.ratio.toFixed(2)}×</code>`,
+      );
+      const h16 = t.hash.slice(0, 16);
+      kb.push([
+        { text: `➕ #${n} Queue`, callback_data: `p:sbq:${h16}` },
+        { text: `🚀 #${n} Compress`, callback_data: `p:sbrun:${h16}` },
+      ]);
+    });
+  }
+
+  if (totalPages > 1) {
+    const nav: TgInlineButton[] = [];
+    if (p > 0) nav.push({ text: '◀ Prev', callback_data: `p:sb:${p - 1}` });
+    nav.push({ text: `${p + 1}/${totalPages}`, callback_data: `p:sb:${p}` });
+    if (p < totalPages - 1) nav.push({ text: 'Next ▶', callback_data: `p:sb:${p + 1}` });
+    kb.push(nav);
+  }
+  kb.push([
+    { text: '🔄 Refresh', callback_data: `p:sb:${p}` },
+    { text: '⬅ Inbox', callback_data: 'p:main' },
+  ]);
+
+  return { ok: true, text: lines.join('\n'), keyboard: kb };
 }
 
 function panelTrackKey(chatId: string): string {
@@ -2415,6 +2561,7 @@ async function handleMessage(
     }
 
     if (cmd === '/help') {
+      const sbHealth = await getSeedboxHealth(env, { timeoutMs: 2000 }).catch(() => null);
       const help = [
         '🤖 <b>Squash Telegram Bot Guide</b>',
         '',
@@ -2429,6 +2576,7 @@ async function handleMessage(
         '<b>Commands:</b>',
         '<code>/menu</code> — Open live control panel',
         '<code>/go</code> — Start compressing all queued items',
+        ...(sbHealth?.ok ? [`<code>/seedbox</code> — Browse &amp; compress ${escHtml(sbHealth.label || 'Seedbox')} torrents`] : []),
         '<code>/album [name]</code> — Pick Bunkr album or set new album name',
         '<code>/preset</code> — Pick encoder preset',
         '<code>/tune</code> — Tune CRF, speed, res, audio, film grain, runners',
@@ -2448,6 +2596,16 @@ async function handleMessage(
         parse_mode: 'HTML',
         reply_markup: { inline_keyboard: [[{ text: '🎬 Open Inbox Panel', callback_data: 'p:main' }]] },
       });
+      return;
+    }
+
+    if (cmd === '/seedbox' || cmd === '/sb') {
+      const sbView = await buildSeedboxView(env, 0);
+      if (!sbView.ok) {
+        await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: sbView.text });
+        return;
+      }
+      await showOrEditPanel(env, botToken, ownerId, state, sbView, { forceNew: true });
       return;
     }
 
@@ -3316,6 +3474,51 @@ async function handleCallback(
     return;
   }
 
+  if (data.startsWith('p:sb:')) {
+    const page = Number(data.slice(5)) || 0;
+    const sbView = await buildSeedboxView(env, page);
+    await showOrEditPanel(env, botToken, ownerId, state, sbView, { editMessageId: msgId });
+    await answer(sbView.ok ? 'Refreshed' : 'Seedbox offline');
+    return;
+  }
+
+  if (data.startsWith('p:sbq:') || data.startsWith('p:sbrun:')) {
+    const isRunNow = data.startsWith('p:sbrun:');
+    const prefix = data.slice(isRunNow ? 8 : 6).toLowerCase();
+    const torrents = await listSeedboxTorrents(env, 5000).catch(() => []);
+    const found = torrents.find((t) => t.hash.toLowerCase().startsWith(prefix));
+    if (!found) {
+      await answer('Torrent no longer found on Seedbox', true);
+      return;
+    }
+    const sbUrl = `seedbox://${found.hash}/${encodeURIComponent(found.name.slice(0, 120))}`;
+    await ensureTelegramInboxTable(env);
+    const id = randomId('tgi');
+    await env.DB.prepare(
+      `INSERT INTO telegram_inbox
+       (id, kind, chat_id, message_id, source_url, source_type, title, size_bytes, is_duplicate, status, created_at)
+       VALUES (?, 'url', ?, ?, ?, 'torrent', ?, ?, 0, 'queued', ?)`,
+    )
+      .bind(id, ownerId, msgId || 0, sbUrl, found.name.slice(0, 160), found.sizeBytes || null, nowIso())
+      .run();
+    if (isRunNow) {
+      await answer(`Starting ${trunc(found.name, 28)}…`);
+      await triggerBotBatchStart(env, botToken, ownerId, state, allPresets, { itemIds: [id], editMessageId: msgId });
+    } else {
+      await answer(`Queued ${trunc(found.name, 28)}`);
+      const items = await listTelegramInbox(env, ownerId);
+      await showOrEditPanel(
+        env,
+        botToken,
+        ownerId,
+        state,
+        buildMainPanel(items, state, allPresets, `⚡ Queued from Seedbox: ${trunc(found.name, 28)}`),
+        { editMessageId: msgId },
+      );
+    }
+    return;
+  }
+
   // Status / Recent / Clean runs / Cancel / Retry / Live Move Album
   if (data === 'p:stat') {
     await hooks.reconcileActiveJobs(env, { force: true }).catch(() => {});
@@ -3654,7 +3857,14 @@ export async function registerTelegramWebhook(
     return { ok: false, error: setRes.description || 'setWebhook failed' };
   }
 
-  await tgApi(botToken, 'setMyCommands', { commands: BOT_COMMANDS });
+  const commands = getSeedboxConfig(env)
+    ? [
+        ...BOT_COMMANDS.slice(0, 3),
+        { command: 'seedbox', description: 'Browse & compress Seedbox torrents' },
+        ...BOT_COMMANDS.slice(3),
+      ]
+    : BOT_COMMANDS;
+  await tgApi(botToken, 'setMyCommands', { commands });
   return { ok: true, webhookUrl: hookUrl };
 }
 

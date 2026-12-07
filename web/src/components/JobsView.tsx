@@ -725,12 +725,18 @@ export function JobsView({
                       {(job.source_type === 'torrent' || job.source_type === 'magnet') &&
                       (job.output_info?.torrentRoute
                         ? job.output_info.torrentRoute !== 'Direct'
-                        : job.config?.torrentWarp !== false) ? (
+                        : job.config?.torrentEngine === 'seedbox' || job.config?.torrentWarp !== false) ? (
                         <span
                           className="badge cyan"
-                          title={`Torrent route: ${job.output_info?.torrentRoute || 'Cloudflare WARP (isolated inside runner)'}`}
+                          title={`Torrent route: ${
+                            job.output_info?.torrentRoute ||
+                            (job.config?.torrentEngine === 'seedbox'
+                              ? 'Seedbox (unmetered exempt pull)'
+                              : 'Cloudflare WARP (isolated inside runner)')
+                          }`}
                         >
-                          {job.output_info?.torrentRoute || 'WARP'}
+                          {job.output_info?.torrentRoute ||
+                            (job.config?.torrentEngine === 'seedbox' ? 'Seedbox' : 'WARP')}
                         </span>
                       ) : null}
                       {typeof job.output_info?.torrentUploadedBytes === 'number' ? (() => {
