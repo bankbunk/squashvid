@@ -24,6 +24,19 @@ export const SQUASH_AUTO_TAG = 'squash-auto';
 export const SQUASH_INSPECT_TAG = 'squash-inspect';
 const SQUASH_CATEGORY = 'squash';
 
+// Curated public trackers appended ONLY to confirmed PUBLIC torrents (never private/registered/passkey!)
+// so public torrents stay fast even when DHT/PeX/LSD are disabled globally for Pornolab/private tracker safety.
+const PUBLIC_TRACKERS_SEEDBOX = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://open.tracker.cl:1337/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://explodie.org:6969/announce',
+  'https://tracker.tamersunion.org:443/announce',
+  'http://tracker.openbittorrent.com:80/announce',
+];
+
 const DL_STATES = new Set([
   'downloading',
   'forcedDL',
@@ -477,13 +490,21 @@ export async function getSeedboxHealth(
   try {
     // Establish/verify session once before issuing parallel API calls (avoids cold-start double-login)
     await loginQbt(cfg, Math.min(timeoutMs, 6500), false);
-    const [md, verRes] = await Promise.all([
+    const [md, verRes, prefs] = await Promise.all([
       qbtJson<QbtMainData>(cfg, '/api/v2/sync/maindata?rid=0', {}, timeoutMs),
       opts.skipVersion
         ? Promise.resolve('')
         : qbtFetch(cfg, '/api/v2/app/version', {}, Math.min(timeoutMs, 5000), { retries: 0 })
             .then((r) => (r.ok ? r.text() : ''))
             .catch(() => ''),
+      opts.skipVersion
+        ? Promise.resolve(null)
+        : qbtJson<{ dht?: boolean; pex?: boolean; lsd?: boolean }>(
+            cfg,
+            '/api/v2/app/preferences',
+            {},
+            Math.min(timeoutMs, 5000),
+          ).catch(() => null),
     ]);
     const ss = md.server_state || {};
     const freeDiskBytes = Math.max(0, Number(ss.free_space_on_disk || 0));
@@ -528,6 +549,9 @@ export async function getSeedboxHealth(
       cycleUpBytes,
       cycleQuotaBytes: Math.round(quotaGb * GIB),
       connectionStatus: String(ss.connection_status || 'unknown'),
+      ...(typeof prefs?.dht === 'boolean' ? { dhtEnabled: prefs.dht } : {}),
+      ...(typeof prefs?.pex === 'boolean' ? { pexEnabled: prefs.pex } : {}),
+      ...(typeof prefs?.lsd === 'boolean' ? { lsdEnabled: prefs.lsd } : {}),
     };
   } catch (err) {
     const msg =
@@ -948,8 +972,19 @@ export async function inspectMagnetViaSeedbox(
         return { status: 'pending', infoHash: hash };
       }
     } else {
+      let probeUrl = magnetUri.trim();
+      const magTrs = extractMagnetTrackers(probeUrl);
+      const magCls = classifyTorrentTrackers(false, magTrs);
+      // For bare/weak PUBLIC magnets only (never private/registered!), append public trackers so metadata resolves even with DHT OFF
+      if (magCls.tier === 'public' && !magCls.isRatioTracked && magTrs.length < 2) {
+        const existingSet = new Set(magTrs.map((t) => t.toLowerCase()));
+        const extra = PUBLIC_TRACKERS_SEEDBOX.filter((t) => !existingSet.has(t.toLowerCase()))
+          .map((t) => `&tr=${encodeURIComponent(t)}`)
+          .join('');
+        probeUrl = `${probeUrl}${extra}`;
+      }
       const fd = new FormData();
-      fd.append('urls', magnetUri.trim());
+      fd.append('urls', probeUrl);
       fd.append('stopCondition', 'MetadataReceived');
       fd.append('tags', SQUASH_INSPECT_TAG);
       fd.append('category', SQUASH_INSPECT_TAG);
@@ -1188,6 +1223,49 @@ export async function setSeedboxTorrentUploadLimit(
   }
 }
 
+export async function setSeedboxPrivacy(
+  env: Env,
+  opts: { dht: boolean; pex: boolean; lsd: boolean },
+): Promise<{ ok: boolean; dht?: boolean; pex?: boolean; lsd?: boolean; error?: string }> {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return { ok: false, error: 'Seedbox is not configured' };
+  try {
+    const payload = JSON.stringify({
+      dht: Boolean(opts.dht),
+      pex: Boolean(opts.pex),
+      lsd: Boolean(opts.lsd),
+    });
+    const res = await qbtFetch(
+      cfg,
+      '/api/v2/app/setPreferences',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ json: payload }).toString(),
+      },
+      8000,
+    );
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      return { ok: false, error: `qBittorrent rejected preference update (HTTP ${res.status}${t ? `: ${t.slice(0, 100)}` : ''})` };
+    }
+    const verify = await qbtJson<{ dht?: boolean; pex?: boolean; lsd?: boolean }>(
+      cfg,
+      '/api/v2/app/preferences',
+      {},
+      6000,
+    ).catch(() => null);
+    return {
+      ok: true,
+      dht: typeof verify?.dht === 'boolean' ? verify.dht : Boolean(opts.dht),
+      pex: typeof verify?.pex === 'boolean' ? verify.pex : Boolean(opts.pex),
+      lsd: typeof verify?.lsd === 'boolean' ? verify.lsd : Boolean(opts.lsd),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not update Seedbox preferences' };
+  }
+}
+
 function resolvePublicUploadPolicy(settings: AppSettings): { upLimitBytes: number; autoUpload: boolean } {
   const raw = typeof settings.seedboxPublicUploadLimitKbps === 'number' ? settings.seedboxPublicUploadLimitKbps : -1;
   if (raw < 0) return { upLimitBytes: 51_200, autoUpload: true }; // Auto: start at 50 KB/s + safe smart boost on rare swarms
@@ -1257,6 +1335,22 @@ async function applySeedboxTorrentPolicy(
         cfg,
         '/api/v2/torrents/toggleSequentialDownload',
         { method: 'POST', headers, body: new URLSearchParams({ hashes: hash }).toString() },
+        6000,
+      ).catch(() => {}),
+    );
+  }
+
+  // Strictly PUBLIC torrents ONLY: append reliable public trackers so downloads stay fast even with global DHT/PeX OFF!
+  if (isPublic && !cls.isRatioTracked) {
+    tasks.push(
+      qbtFetch(
+        cfg,
+        '/api/v2/torrents/addTrackers',
+        {
+          method: 'POST',
+          headers,
+          body: new URLSearchParams({ hash, urls: PUBLIC_TRACKERS_SEEDBOX.join('\n') }).toString(),
+        },
         6000,
       ).catch(() => {}),
     );

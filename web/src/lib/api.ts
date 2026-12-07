@@ -332,6 +332,11 @@ export const api = {
     }>('/api/health/system'),
 
   seedboxStatus: () => req<{ ok: boolean; health: SeedboxHealth }>('/api/seedbox/status'),
+  seedboxSetPrivacy: (payload: { dht: boolean; pex: boolean; lsd: boolean }) =>
+    req<{ ok: boolean; dht?: boolean; pex?: boolean; lsd?: boolean; health?: SeedboxHealth }>('/api/seedbox/privacy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   seedboxTorrents: () =>
     req<{ ok: boolean; health: SeedboxHealth; torrents: SeedboxTorrentSummary[] }>('/api/seedbox/torrents'),
   seedboxTorrentFiles: (hash: string) =>

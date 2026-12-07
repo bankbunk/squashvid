@@ -1541,6 +1541,16 @@ var SAFETY_BUFFER_BYTES = 6 * GIB;
 var SQUASH_AUTO_TAG = "squash-auto";
 var SQUASH_INSPECT_TAG = "squash-inspect";
 var SQUASH_CATEGORY = "squash";
+var PUBLIC_TRACKERS_SEEDBOX = [
+  "udp://tracker.opentrackr.org:1337/announce",
+  "udp://open.stealth.si:80/announce",
+  "udp://tracker.torrent.eu.org:451/announce",
+  "udp://open.tracker.cl:1337/announce",
+  "udp://exodus.desync.com:6969/announce",
+  "udp://explodie.org:6969/announce",
+  "https://tracker.tamersunion.org:443/announce",
+  "http://tracker.openbittorrent.com:80/announce"
+];
 var DL_STATES = /* @__PURE__ */ new Set([
   "downloading",
   "forcedDL",
@@ -1852,9 +1862,15 @@ async function getSeedboxHealth(env, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 6e3;
   try {
     await loginQbt(cfg, Math.min(timeoutMs, 6500), false);
-    const [md, verRes] = await Promise.all([
+    const [md, verRes, prefs] = await Promise.all([
       qbtJson(cfg, "/api/v2/sync/maindata?rid=0", {}, timeoutMs),
-      opts.skipVersion ? Promise.resolve("") : qbtFetch(cfg, "/api/v2/app/version", {}, Math.min(timeoutMs, 5e3), { retries: 0 }).then((r) => r.ok ? r.text() : "").catch(() => "")
+      opts.skipVersion ? Promise.resolve("") : qbtFetch(cfg, "/api/v2/app/version", {}, Math.min(timeoutMs, 5e3), { retries: 0 }).then((r) => r.ok ? r.text() : "").catch(() => ""),
+      opts.skipVersion ? Promise.resolve(null) : qbtJson(
+        cfg,
+        "/api/v2/app/preferences",
+        {},
+        Math.min(timeoutMs, 5e3)
+      ).catch(() => null)
     ]);
     const ss = md.server_state || {};
     const freeDiskBytes = Math.max(0, Number(ss.free_space_on_disk || 0));
@@ -1894,7 +1910,10 @@ async function getSeedboxHealth(env, opts = {}) {
       alltimeUpBytes,
       cycleUpBytes,
       cycleQuotaBytes: Math.round(quotaGb * GIB),
-      connectionStatus: String(ss.connection_status || "unknown")
+      connectionStatus: String(ss.connection_status || "unknown"),
+      ...typeof prefs?.dht === "boolean" ? { dhtEnabled: prefs.dht } : {},
+      ...typeof prefs?.pex === "boolean" ? { pexEnabled: prefs.pex } : {},
+      ...typeof prefs?.lsd === "boolean" ? { lsdEnabled: prefs.lsd } : {}
     };
   } catch (err) {
     const msg = err instanceof Error && err.name === "AbortError" ? "Seedbox timed out" : err instanceof Error ? err.message : "Seedbox unreachable";
@@ -2219,8 +2238,16 @@ async function inspectMagnetViaSeedbox(env, magnetUri, timeoutMs = 15e3) {
         return { status: "pending", infoHash: hash };
       }
     } else {
+      let probeUrl = magnetUri.trim();
+      const magTrs = extractMagnetTrackers(probeUrl);
+      const magCls = classifyTorrentTrackers(false, magTrs);
+      if (magCls.tier === "public" && !magCls.isRatioTracked && magTrs.length < 2) {
+        const existingSet = new Set(magTrs.map((t) => t.toLowerCase()));
+        const extra = PUBLIC_TRACKERS_SEEDBOX.filter((t) => !existingSet.has(t.toLowerCase())).map((t) => `&tr=${encodeURIComponent(t)}`).join("");
+        probeUrl = `${probeUrl}${extra}`;
+      }
       const fd = new FormData();
-      fd.append("urls", magnetUri.trim());
+      fd.append("urls", probeUrl);
       fd.append("stopCondition", "MetadataReceived");
       fd.append("tags", SQUASH_INSPECT_TAG);
       fd.append("category", SQUASH_INSPECT_TAG);
@@ -2389,6 +2416,45 @@ async function setSeedboxTorrentUploadLimit(env, hash, limitBytes) {
     return false;
   }
 }
+async function setSeedboxPrivacy(env, opts) {
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return { ok: false, error: "Seedbox is not configured" };
+  try {
+    const payload = JSON.stringify({
+      dht: Boolean(opts.dht),
+      pex: Boolean(opts.pex),
+      lsd: Boolean(opts.lsd)
+    });
+    const res = await qbtFetch(
+      cfg,
+      "/api/v2/app/setPreferences",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ json: payload }).toString()
+      },
+      8e3
+    );
+    if (!res.ok) {
+      const t = await res.text().catch(() => "");
+      return { ok: false, error: `qBittorrent rejected preference update (HTTP ${res.status}${t ? `: ${t.slice(0, 100)}` : ""})` };
+    }
+    const verify = await qbtJson(
+      cfg,
+      "/api/v2/app/preferences",
+      {},
+      6e3
+    ).catch(() => null);
+    return {
+      ok: true,
+      dht: typeof verify?.dht === "boolean" ? verify.dht : Boolean(opts.dht),
+      pex: typeof verify?.pex === "boolean" ? verify.pex : Boolean(opts.pex),
+      lsd: typeof verify?.lsd === "boolean" ? verify.lsd : Boolean(opts.lsd)
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "Could not update Seedbox preferences" };
+  }
+}
 function resolvePublicUploadPolicy(settings) {
   const raw = typeof settings.seedboxPublicUploadLimitKbps === "number" ? settings.seedboxPublicUploadLimitKbps : -1;
   if (raw < 0) return { upLimitBytes: 51200, autoUpload: true };
@@ -2448,6 +2514,21 @@ async function applySeedboxTorrentPolicy(cfg, hash, infoRaw, wantedCount, cls, r
         cfg,
         "/api/v2/torrents/toggleSequentialDownload",
         { method: "POST", headers, body: new URLSearchParams({ hashes: hash }).toString() },
+        6e3
+      ).catch(() => {
+      })
+    );
+  }
+  if (isPublic && !cls.isRatioTracked) {
+    tasks.push(
+      qbtFetch(
+        cfg,
+        "/api/v2/torrents/addTrackers",
+        {
+          method: "POST",
+          headers,
+          body: new URLSearchParams({ hash, urls: PUBLIC_TRACKERS_SEEDBOX.join("\n") }).toString()
+        },
         6e3
       ).catch(() => {
       })
@@ -10057,6 +10138,24 @@ var onRequest = async (ctx) => {
       const appSettings = await getAppSettings(env);
       const health = await getSeedboxHealth(env, { timeoutMs: 5e3, settings: appSettings });
       return withCookie(json({ ok: true, health }), slidingCookie);
+    }
+    if (path === "/api/seedbox/privacy" && request.method === "POST") {
+      const body = await readJsonBody(request);
+      const dht = Boolean(body.dht);
+      const pex = Boolean(body.pex);
+      const lsd = Boolean(body.lsd);
+      const res = await setSeedboxPrivacy(env, { dht, pex, lsd });
+      if (!res.ok) return errorJson(res.error || "Could not update Seedbox privacy settings", 502);
+      await logActivity(env, {
+        level: "ok",
+        category: "seedbox",
+        action: "seedbox.privacy_updated",
+        message: `Updated Seedbox privacy (DHT=${res.dht ? "ON" : "OFF"}, PeX=${res.pex ? "ON" : "OFF"}, LSD=${res.lsd ? "ON" : "OFF"})`,
+        details: { dht: res.dht, pex: res.pex, lsd: res.lsd }
+      });
+      const appSettings = await getAppSettings(env);
+      const health = await getSeedboxHealth(env, { timeoutMs: 5e3, settings: appSettings });
+      return withCookie(json({ ok: true, dht: res.dht, pex: res.pex, lsd: res.lsd, health }), slidingCookie);
     }
     if (path === "/api/seedbox/torrents" && request.method === "GET") {
       const appSettings = await getAppSettings(env);

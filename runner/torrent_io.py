@@ -103,8 +103,70 @@ def _walk_v2_file_tree(tree: dict[bytes, Any], prefix: list[str], out: list[tupl
             _walk_v2_file_tree(v, prefix + [k], out)
 
 
+_REGISTERED_TRACKER_HOSTS = (
+    "plab.site",
+    "pornolab",
+    "rutracker",
+    "t-ru.org",
+    "nnmclub",
+    "kinozal",
+    "tapochek",
+    "rutor",
+    "iptorrents",
+    "torrentleech",
+    "filelist",
+    "empornium",
+    "happyfappy",
+    "exotica",
+    "avistaz",
+    "cinemaz",
+    "privatehd",
+    "myanonamouse",
+    "redacted",
+    "orpheus",
+    "gazelle",
+)
+
+_PASSKEY_QUERY_RE = re.compile(r"(?:[?&])(uk|passkey|authkey|pid|torrent_pass|apikey|secret|token)=([A-Za-z0-9_-]{6,})", re.I)
+_PASSKEY_PATH_RE = re.compile(r"/(?:[0-9a-f]{16,64}|[A-Za-z0-9]{24,64})/(?:announce|ann)\b", re.I)
+
+
+def _extract_magnet_trackers(uri: str) -> list[str]:
+    if not uri or not uri.lower().startswith("magnet:"):
+        return []
+    out: list[str] = []
+    for m in re.finditer(r"(?:[?&])tr=([^&]+)", uri, re.I):
+        try:
+            u = urllib.parse.unquote(m.group(1)).strip()
+            if u:
+                out.append(u)
+        except Exception:
+            pass
+    return out
+
+
+def _is_ratio_tracked_trackers(trackers: list[str], comment: str = "") -> bool:
+    for tr in trackers:
+        low = str(tr or "").strip().lower()
+        if not low:
+            continue
+        if _PASSKEY_QUERY_RE.search(low) or _PASSKEY_PATH_RE.search(low):
+            return True
+        try:
+            host = (urllib.parse.urlparse(low).hostname or "").lower()
+        except Exception:
+            host = low
+        if any(h in host for h in _REGISTERED_TRACKER_HOSTS):
+            return True
+    if comment:
+        clow = comment.lower()
+        if "pornolab.net" in clow or "rutracker.org" in clow:
+            return True
+    return False
+
+
 def parse_torrent_file(torrent_path: str) -> dict[str, Any]:
-    """Parse a .torrent file purely in Python (tracks private flag, trackers, v2, and exact file indices)."""
+    """Parse a .torrent file purely in Python (tracks private/registered trackers, v2, and exact file indices)."""
     with open(torrent_path, "rb") as fh:
         raw = fh.read()
     root, _ = _bdecode_at(raw, 0)
@@ -113,7 +175,8 @@ def parse_torrent_file(torrent_path: str) -> dict[str, Any]:
 
     info: dict[bytes, Any] = root[b"info"]
     name = _bstr(info.get(b"name.utf-8") or info.get(b"name"), "Torrent")
-    is_private = bool(info.get(b"private") == 1)
+    comment = _bstr(root.get(b"comment"))
+    strict_private = bool(info.get(b"private") == 1)
     is_v2_only = bool(info.get(b"meta version") == 2 and b"pieces" not in info)
 
     trackers: list[str] = []
@@ -132,6 +195,10 @@ def parse_torrent_file(torrent_path: str) -> dict[str, Any]:
                 if u and u not in seen_tr:
                     trackers.append(u)
                     seen_tr.add(u)
+
+    # Treat registered passkey trackers (e.g. Pornolab plab.site/ann?uk=...) identically to private torrents:
+    # disables DHT/PeX/LSD and prevents injecting public trackers!
+    is_private = strict_private or _is_ratio_tracked_trackers(trackers, comment)
 
     files: list[dict[str, Any]] = []
     all_raw_count = 0
@@ -1192,6 +1259,9 @@ def download_torrent_smart(
             f"private={is_private} v2_only={meta.get('is_v2_only', False)} trackers={len(meta['trackers'])} warp={use_warp}",
             flush=True,
         )
+    elif str(target or "").strip().lower().startswith("magnet:"):
+        mag_trs = _extract_magnet_trackers(target)
+        is_private = _is_ratio_tracked_trackers(mag_trs)
 
     if _ensure_qbittorrent_nox():
         warp_tunnel = None
@@ -1260,10 +1330,11 @@ def resolve_magnet_via_transmission(
             tunnel.close()
             raise
         warp_tunnel = tunnel
+    mag_is_priv = _is_ratio_tracked_trackers(_extract_magnet_trackers(magnet_uri))
     session = QBittorrentSession(
         work_dir=out_dir,
         download_dir=out_dir,
-        is_private=False,
+        is_private=mag_is_priv,
         keep_seeding=False,
         warp_tunnel=warp_tunnel,
     )

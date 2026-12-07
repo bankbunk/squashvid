@@ -81,6 +81,7 @@ import {
   maybeAutoCleanupSeedboxHash,
   normalizeRelPath,
   pollSeedboxMagnetInspection,
+  setSeedboxPrivacy,
   stageTorrentOnSeedbox,
   type StagedSeedboxResult,
 } from '../_lib/seedbox.ts';
@@ -3629,6 +3630,24 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const appSettings = await getAppSettings(env);
       const health = await getSeedboxHealth(env, { timeoutMs: 5000, settings: appSettings });
       return withCookie(json({ ok: true, health }), slidingCookie);
+    }
+    if (path === '/api/seedbox/privacy' && request.method === 'POST') {
+      const body = await readJsonBody<{ dht?: boolean; pex?: boolean; lsd?: boolean }>(request);
+      const dht = Boolean(body.dht);
+      const pex = Boolean(body.pex);
+      const lsd = Boolean(body.lsd);
+      const res = await setSeedboxPrivacy(env, { dht, pex, lsd });
+      if (!res.ok) return errorJson(res.error || 'Could not update Seedbox privacy settings', 502);
+      await logActivity(env, {
+        level: 'ok',
+        category: 'seedbox',
+        action: 'seedbox.privacy_updated',
+        message: `Updated Seedbox privacy (DHT=${res.dht ? 'ON' : 'OFF'}, PeX=${res.pex ? 'ON' : 'OFF'}, LSD=${res.lsd ? 'ON' : 'OFF'})`,
+        details: { dht: res.dht, pex: res.pex, lsd: res.lsd },
+      });
+      const appSettings = await getAppSettings(env);
+      const health = await getSeedboxHealth(env, { timeoutMs: 5000, settings: appSettings });
+      return withCookie(json({ ok: true, dht: res.dht, pex: res.pex, lsd: res.lsd, health }), slidingCookie);
     }
     if (path === '/api/seedbox/torrents' && request.method === 'GET') {
       const appSettings = await getAppSettings(env);

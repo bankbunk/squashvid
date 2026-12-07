@@ -67,6 +67,7 @@ export function SettingsView({
   const [runs, setRuns] = useState<Array<{ id: number; name: string; status: string; conclusion: string | null; html_url: string; created_at: string }>>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [purgingRuns, setPurgingRuns] = useState(false);
+  const [updatingSbPrivacy, setUpdatingSbPrivacy] = useState(false);
   const [tgStatus, setTgStatus] = useState<TelegramBotStatus | null>(null);
   const [tgBusy, setTgBusy] = useState<string | null>(null);
   const [showTgToken, setShowTgToken] = useState(false);
@@ -150,6 +151,22 @@ export function SettingsView({
   useEffect(() => {
     void loadHealth();
   }, [loadHealth]);
+
+  async function handleDisableSeedboxDhtPex() {
+    setUpdatingSbPrivacy(true);
+    try {
+      const res = await api.seedboxSetPrivacy({ dht: false, pex: false, lsd: false });
+      if (res.health) {
+        setSeedbox(res.health);
+        onSeedboxHealthChange?.(res.health);
+      }
+      notify('Disabled DHT, PeX, and LSD on Seedbox — private & registered trackers are now isolated', 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update Seedbox privacy settings', 'err');
+    } finally {
+      setUpdatingSbPrivacy(false);
+    }
+  }
 
   async function handleSave() {
     setSaving(true);
@@ -884,6 +901,35 @@ export function SettingsView({
                     {seedbox.transport ? <span className="badge cyan">{seedbox.transport.toUpperCase()}</span> : null}
                   </div>
                   <div className="row-wrap" style={{ gap: 6 }}>
+                    {seedbox.ok && typeof seedbox.dhtEnabled === 'boolean' ? (
+                      seedbox.dhtEnabled || seedbox.pexEnabled || seedbox.lsdEnabled ? (
+                        <>
+                          <span
+                            className="badge amber"
+                            title="DHT/PeX/LSD is ON in qBittorrent — semi-private trackers like Pornolab (Private: No) can leak upload to public DHT peers"
+                          >
+                            DHT/PeX ON
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={updatingSbPrivacy}
+                            onClick={() => void handleDisableSeedboxDhtPex()}
+                            title="Disable DHT, PeX, and LSD globally on Giga-Rapid qBittorrent (Squash adds public trackers automatically to public torrents)"
+                          >
+                            {updatingSbPrivacy ? <Loader2 size={10} className="spin" /> : <Shield size={10} />}
+                            Disable DHT/PeX
+                          </button>
+                        </>
+                      ) : (
+                        <span
+                          className="badge green"
+                          title="DHT, PeX, and LSD are disabled globally — private & registered trackers (e.g. Pornolab) only upload to tracker peers"
+                        >
+                          DHT/PeX Off
+                        </span>
+                      )
+                    ) : null}
                     {seedbox.ok && quotaPct >= 85 ? (
                       <span
                         className={`badge ${quotaPct >= 100 ? 'rose' : 'amber'}`}

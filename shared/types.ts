@@ -132,6 +132,9 @@ export interface SeedboxHealth {
   cycleUpBytes?: number;
   cycleQuotaBytes?: number;
   connectionStatus?: string;
+  dhtEnabled?: boolean;
+  pexEnabled?: boolean;
+  lsdEnabled?: boolean;
   error?: string;
 }
 
