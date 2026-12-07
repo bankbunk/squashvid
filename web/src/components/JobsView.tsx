@@ -58,6 +58,8 @@ interface JobsViewProps {
   onRefreshAlbums: () => Promise<void>;
   onAlbumCreated?: (album: BunkrAlbum) => void;
   loading: boolean;
+  initialLoading?: boolean;
+  statsLoading?: boolean;
   statusFilter: string;
   onStatusFilterChange: (s: string) => void;
   searchQuery: string;
@@ -75,6 +77,8 @@ export function JobsView({
   onRefreshAlbums,
   onAlbumCreated,
   loading,
+  initialLoading = false,
+  statsLoading = false,
   statusFilter,
   onStatusFilterChange,
   searchQuery,
@@ -344,70 +348,97 @@ export function JobsView({
   return (
     <div className="stack-lg">
       {/* KPI Metrics Strip */}
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>Space Saved</span>
-            <Sparkles size={13} style={{ color: 'var(--accent)' }} />
-          </div>
-          <div className="kpi-val" style={{ color: 'var(--accent-bright)' }}>
-            {stats.totalSavedBytes > 0 ? fmtBytes(stats.totalSavedBytes, 2) : '0 MB'}
-          </div>
-          <div className="kpi-sub">
-            {stats.totalInputBytes > 0
-              ? `−${stats.savedPct.toFixed(1)}% · ${fmtBytes(stats.totalInputBytes, 1)} → ${fmtBytes(stats.totalOutputBytes, 1)}`
-              : 'No completed encodes yet'}
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>Active Runners</span>
-            <Activity size={13} style={{ color: stats.activeJobs > 0 ? 'var(--cyan)' : 'var(--text-3)' }} />
-          </div>
-          <div className="kpi-val" style={{ color: stats.activeJobs > 0 ? 'var(--cyan)' : 'var(--text-1)' }}>
-            {stats.activeJobs}
-          </div>
-          <div className="kpi-sub">
-            {stats.activeJobs > 0 ? 'Live polling every 15s' : 'Idle · 0 min/s'}
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>Completed</span>
-          </div>
-          <div className="kpi-val">{stats.completedJobs}</div>
-          <div className="kpi-sub">
-            {stats.totalJobs} total · {stats.failedJobs} failed
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>{isPrivateRepo ? 'Private Quota (Month)' : 'Runner Usage (Month)'}</span>
-            <Clock size={13} style={{ color: 'var(--text-3)' }} />
-          </div>
-          <div className="kpi-val">
-            {stats.monthMinutesUsed}m
-            {isPrivateRepo ? (
-              <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--text-3)' }}>
-                {' '}/ {stats.monthMinuteBudget}m
-              </span>
-            ) : (
-              <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--accent-bright)', marginLeft: 6 }}>
-                unlimited
-              </span>
-            )}
-          </div>
-          {isPrivateRepo ? (
-            <div className="bar-track" style={{ marginTop: 2 }}>
-              <div className={`bar-fill ${quotaClass}`} style={{ width: `${quotaPct}%` }} />
+      <div className="kpi-grid" aria-busy={statsLoading || undefined}>
+        {statsLoading ? (
+          <>
+            <div className="kpi-card">
+              <div className="skel-row"><div className="skel" style={{ width: 78, height: 10 }} /><div className="skel" style={{ width: 13, height: 13 }} /></div>
+              <div className="skel" style={{ width: 118, height: 24, marginTop: 2 }} />
+              <div className="skel" style={{ width: '82%', height: 11 }} />
             </div>
-          ) : (
-            <div className="kpi-sub">Public repo · 4 vCPU / 16 GB</div>
-          )}
-        </div>
+            <div className="kpi-card">
+              <div className="skel-row"><div className="skel" style={{ width: 96, height: 10 }} /><div className="skel" style={{ width: 13, height: 13 }} /></div>
+              <div className="skel" style={{ width: 38, height: 24, marginTop: 2 }} />
+              <div className="skel" style={{ width: '66%', height: 11 }} />
+            </div>
+            <div className="kpi-card">
+              <div className="skel-row"><div className="skel" style={{ width: 68, height: 10 }} /></div>
+              <div className="skel" style={{ width: 48, height: 24, marginTop: 2 }} />
+              <div className="skel" style={{ width: '60%', height: 11 }} />
+            </div>
+            <div className="kpi-card">
+              <div className="skel-row"><div className="skel" style={{ width: 114, height: 10 }} /><div className="skel" style={{ width: 13, height: 13 }} /></div>
+              <div className="skel" style={{ width: 128, height: 24, marginTop: 2 }} />
+              <div className="skel" style={{ width: '74%', height: 11 }} />
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="kpi-card">
+              <div className="kpi-label">
+                <span>Space Saved</span>
+                <Sparkles size={13} style={{ color: 'var(--accent)' }} />
+              </div>
+              <div className="kpi-val" style={{ color: 'var(--accent-bright)' }}>
+                {stats.totalSavedBytes > 0 ? fmtBytes(stats.totalSavedBytes, 2) : '0 MB'}
+              </div>
+              <div className="kpi-sub">
+                {stats.totalInputBytes > 0
+                  ? `−${stats.savedPct.toFixed(1)}% · ${fmtBytes(stats.totalInputBytes, 1)} → ${fmtBytes(stats.totalOutputBytes, 1)}`
+                  : 'No completed encodes yet'}
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-label">
+                <span>Active Runners</span>
+                <Activity size={13} style={{ color: stats.activeJobs > 0 ? 'var(--cyan)' : 'var(--text-3)' }} />
+              </div>
+              <div className="kpi-val" style={{ color: stats.activeJobs > 0 ? 'var(--cyan)' : 'var(--text-1)' }}>
+                {stats.activeJobs}
+              </div>
+              <div className="kpi-sub">
+                {stats.activeJobs > 0 ? 'Live polling every 15s' : 'Idle · 0 min/s'}
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-label">
+                <span>Completed</span>
+              </div>
+              <div className="kpi-val">{stats.completedJobs}</div>
+              <div className="kpi-sub">
+                {stats.totalJobs} total · {stats.failedJobs} failed
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <div className="kpi-label">
+                <span>{isPrivateRepo ? 'Private Quota (Month)' : 'Runner Usage (Month)'}</span>
+                <Clock size={13} style={{ color: 'var(--text-3)' }} />
+              </div>
+              <div className="kpi-val">
+                {stats.monthMinutesUsed}m
+                {isPrivateRepo ? (
+                  <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--text-3)' }}>
+                    {' '}/ {stats.monthMinuteBudget}m
+                  </span>
+                ) : (
+                  <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--accent-bright)', marginLeft: 6 }}>
+                    unlimited
+                  </span>
+                )}
+              </div>
+              {isPrivateRepo ? (
+                <div className="bar-track" style={{ marginTop: 2 }}>
+                  <div className={`bar-fill ${quotaClass}`} style={{ width: `${quotaPct}%` }} />
+                </div>
+              ) : (
+                <div className="kpi-sub">Public repo · 4 vCPU / 16 GB</div>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Filter & Search Toolbar */}
@@ -415,10 +446,10 @@ export function JobsView({
         <div className="segmented" role="group" aria-label="Filter jobs by status">
           {(
             [
-              ['all', `All (${stats.totalJobs})`],
-              ['active', `Active (${stats.activeJobs})`],
-              ['completed', `Completed (${stats.completedJobs})`],
-              ['failed', `Failed (${stats.failedJobs})`],
+              ['all', statsLoading ? 'All' : `All (${stats.totalJobs})`],
+              ['active', statsLoading ? 'Active' : `Active (${stats.activeJobs})`],
+              ['completed', statsLoading ? 'Completed' : `Completed (${stats.completedJobs})`],
+              ['failed', statsLoading ? 'Failed' : `Failed (${stats.failedJobs})`],
             ] as const
           ).map(([key, lbl]) => (
             <button
@@ -526,11 +557,45 @@ export function JobsView({
       ) : null}
 
       {/* Jobs List */}
-      {jobs.length === 0 ? (
+      {initialLoading || (loading && jobs.length === 0) ? (
+        <div className="stack-md" role="status" aria-busy="true" aria-label="Loading jobs">
+          <span className="sr-only">Loading jobs…</span>
+          {[0, 1, 2].map((idx) => (
+            <div key={idx} className="job-skel-card" aria-hidden="true">
+              {idx !== 0 ? <div className="skel job-skel-thumb" /> : null}
+              <div className="job-skel-main">
+                <div className="skel-row">
+                  <div className="skel-badges">
+                    <div className="skel" style={{ width: 68, height: 18 }} />
+                    <div className="skel" style={{ width: 52, height: 18 }} />
+                    <div className="skel" style={{ width: 84, height: 18 }} />
+                    <div className="skel" style={{ width: 70, height: 18 }} />
+                  </div>
+                  <div className="skel-badges">
+                    <div className="skel" style={{ width: 54, height: 22 }} />
+                    <div className="skel" style={{ width: 58, height: 22 }} />
+                    <div className="skel" style={{ width: 52, height: 22 }} />
+                  </div>
+                </div>
+                <div className="skel" style={{ width: idx === 1 ? '62%' : '50%', height: 16 }} />
+                <div className="skel" style={{ width: idx === 2 ? '44%' : '36%', height: 11 }} />
+                <div className="skel" style={{ width: '100%', height: 5 }} />
+                <div className="skel-file">
+                  <div className="skel" style={{ width: idx === 0 ? '42%' : '48%', height: 12 }} />
+                  <div className="skel-badges">
+                    <div className="skel" style={{ width: 48, height: 21 }} />
+                    <div className="skel" style={{ width: 54, height: 21 }} />
+                  </div>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : jobs.length === 0 ? (
         <div className="panel empty-state">
           <Activity size={24} style={{ opacity: 0.45 }} />
           <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-2)' }}>No matching jobs</div>
-          <div style={{ fontSize: 12 }}>Submit a video URL or drop a .torrent in the Compress tab to get started.</div>
+          <div style={{ fontSize: 12 }}>Submit a video URL or drop a .torrent in the New Job tab to get started.</div>
         </div>
       ) : (
         <div className="stack-md">

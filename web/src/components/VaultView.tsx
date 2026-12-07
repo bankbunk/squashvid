@@ -19,11 +19,12 @@ import { Modal } from './Modal.tsx';
 
 interface VaultViewProps {
   albums: BunkrAlbum[];
+  albumsLoading?: boolean;
   onRefreshAlbums: () => Promise<void>;
   notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
 }
 
-export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
+export function VaultView({ albums, albumsLoading = false, onRefreshAlbums, notify }: VaultViewProps) {
   const [files, setFiles] = useState<BunkrUploadFile[]>([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(0);
@@ -107,7 +108,11 @@ export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
           <h2 className="panel-title">
             <FolderOpen size={14} />
             Bunkr Albums
-            <span className="badge">{albums.length}</span>
+            {albumsLoading && albums.length === 0 ? (
+              <span className="skel" style={{ width: 22, height: 17 }} aria-hidden="true" />
+            ) : (
+              <span className="badge">{albums.length}</span>
+            )}
           </h2>
           <div className="row" style={{ gap: 6 }}>
             <a href="https://dash.bunkr.cr/dashboard" target="_blank" rel="noreferrer" className="btn btn-sm">
@@ -119,7 +124,23 @@ export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
           </div>
         </div>
         <div className="panel-body">
-          {albums.length === 0 ? (
+          {albumsLoading && albums.length === 0 ? (
+            <div className="preset-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }} aria-busy="true" aria-label="Loading albums">
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="pf-item" style={{ padding: '11px 12px', gap: 9 }} aria-hidden="true">
+                  <div className="skel-row">
+                    <div className="skel" style={{ width: '54%', height: 13 }} />
+                    <div className="skel" style={{ width: 48, height: 17 }} />
+                  </div>
+                  <div className="skel" style={{ width: '42%', height: 11 }} />
+                  <div className="row" style={{ gap: 5, marginTop: 2 }}>
+                    <div className="skel" style={{ flex: 1, height: 23 }} />
+                    <div className="skel" style={{ flex: 1, height: 23 }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : albums.length === 0 ? (
             <div style={{ color: 'var(--text-3)', fontSize: 12.5 }}>No albums yet. Create one to organize compressed batches.</div>
           ) : (
             <div className="preset-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }}>
@@ -173,7 +194,11 @@ export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
           <h2 className="panel-title">
             <HardDrive size={14} />
             Recent Uploads
-            <span className="badge">{count}</span>
+            {loading && files.length === 0 ? (
+              <span className="skel" style={{ width: 28, height: 17 }} aria-hidden="true" />
+            ) : (
+              <span className="badge">{count}</span>
+            )}
           </h2>
           <div className="row" style={{ gap: 6 }}>
             <button
@@ -197,9 +222,36 @@ export function VaultView({ albums, onRefreshAlbums, notify }: VaultViewProps) {
 
         <div className="panel-body stack-md">
           {loading && files.length === 0 ? (
-            <div className="empty-state">
-              <Loader2 size={20} className="spin" />
-              <span>Loading Bunkr files…</span>
+            <div className="table-wrap" role="status" aria-busy="true" aria-label="Loading Bunkr uploads">
+              <span className="sr-only">Loading Bunkr files…</span>
+              <table className="data-table" aria-hidden="true">
+                <thead>
+                  <tr>
+                    <th>Filename</th>
+                    <th>Album</th>
+                    <th>Size</th>
+                    <th>Uploaded</th>
+                    <th style={{ textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[0, 1, 2, 3, 4, 5].map((i) => (
+                    <tr key={i}>
+                      <td><div className="skel" style={{ width: `${52 + (i % 3) * 14}%`, height: 12 }} /></td>
+                      <td><div className="skel" style={{ width: 64, height: 18 }} /></td>
+                      <td><div className="skel" style={{ width: 58, height: 12 }} /></td>
+                      <td><div className="skel" style={{ width: 92, height: 12 }} /></td>
+                      <td>
+                        <div className="row" style={{ justifyContent: 'flex-end', gap: 5 }}>
+                          <div className="skel" style={{ width: 24, height: 22 }} />
+                          <div className="skel" style={{ width: 24, height: 22 }} />
+                          <div className="skel" style={{ width: 24, height: 22 }} />
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           ) : files.length === 0 ? (
             <div className="empty-state">

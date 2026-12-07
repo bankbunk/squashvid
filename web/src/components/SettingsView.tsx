@@ -637,35 +637,84 @@ export function SettingsView({
             <div className="pf-item">
               <div className="row-between">
                 <span style={{ fontWeight: 600 }}>Bunkr Storage API</span>
-                <span className={`badge ${bunkr?.ok ? 'green' : 'rose'}`}>
-                  {bunkr?.ok ? 'Online' : bunkr?.maintenance ? 'Maintenance' : 'Error'}
-                </span>
+                {checkingHealth && !bunkr ? (
+                  <span className="skel" style={{ width: 50, height: 18 }} aria-hidden="true" />
+                ) : (
+                  <span className={`badge ${bunkr?.ok ? 'green' : 'rose'}`}>
+                    {bunkr?.ok ? 'Online' : bunkr?.maintenance ? 'Maintenance' : 'Error'}
+                  </span>
+                )}
               </div>
-              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
-                Limit: {bunkr?.maxSize || '2000MB'} · Max chunk: {bunkr?.maxChunkMb || 95}MB
-              </div>
-              <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                Node: {bunkr?.nodeUrl || bunkr?.error || '—'}
-              </div>
+              {checkingHealth && !bunkr ? (
+                <>
+                  <div className="skel" style={{ width: '68%', height: 12, marginTop: 2 }} aria-hidden="true" />
+                  <div className="skel" style={{ width: '52%', height: 11 }} aria-hidden="true" />
+                </>
+              ) : (
+                <>
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                    Limit: {bunkr?.maxSize || '2000MB'} · Max chunk: {bunkr?.maxChunkMb || 95}MB
+                  </div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                    Node: {bunkr?.nodeUrl || bunkr?.error || '—'}
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="pf-item">
               <div className="row-between">
                 <span style={{ fontWeight: 600 }}>GitHub Actions Runner</span>
-                <span className={`badge ${repo?.ok ? 'green' : 'rose'}`}>
-                  {repo?.ok ? (repo.isPrivate ? 'Private' : 'Public') : 'Error'}
-                </span>
+                {checkingHealth && !repo ? (
+                  <span className="skel" style={{ width: 48, height: 18 }} aria-hidden="true" />
+                ) : (
+                  <span className={`badge ${repo?.ok ? 'green' : 'rose'}`}>
+                    {repo?.ok ? (repo.isPrivate ? 'Private' : 'Public') : 'Error'}
+                  </span>
+                )}
               </div>
-              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
-                {repo?.fullName || 'bankbunk/squashvid'} ({repo?.defaultBranch || 'main'})
-              </div>
-              <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                Spec: {repo?.runnerSpec || '2 vCPU · 8 GB RAM'}
-              </div>
+              {checkingHealth && !repo ? (
+                <>
+                  <div className="skel" style={{ width: '64%', height: 12, marginTop: 2 }} aria-hidden="true" />
+                  <div className="skel" style={{ width: '48%', height: 11 }} aria-hidden="true" />
+                </>
+              ) : (
+                <>
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                    {repo?.fullName || 'bankbunk/squashvid'} ({repo?.defaultBranch || 'main'})
+                  </div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                    Spec: {repo?.runnerSpec || '2 vCPU · 8 GB RAM'}
+                  </div>
+                </>
+              )}
             </div>
           </div>
 
-          {runs.length > 0 ? (
+          {checkingHealth && runs.length === 0 ? (
+            <div className="table-wrap" aria-busy="true" aria-label="Loading workflow runs">
+              <table className="data-table" aria-hidden="true">
+                <thead>
+                  <tr>
+                    <th>Workflow</th>
+                    <th>Status</th>
+                    <th>Started</th>
+                    <th style={{ textAlign: 'right' }}>Log</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[0, 1, 2].map((i) => (
+                    <tr key={i}>
+                      <td><div className="skel" style={{ width: `${48 + i * 12}%`, height: 12 }} /></td>
+                      <td><div className="skel" style={{ width: 66, height: 18 }} /></td>
+                      <td><div className="skel" style={{ width: 74, height: 12 }} /></td>
+                      <td><div className="skel" style={{ width: 42, height: 20, marginLeft: 'auto' }} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : runs.length > 0 ? (
             <div className="table-wrap">
               <table className="data-table">
                 <thead>

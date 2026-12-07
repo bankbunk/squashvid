@@ -26,21 +26,31 @@ import { ComposerView } from './components/ComposerView.tsx';
 import { JobsView } from './components/JobsView.tsx';
 import { VaultView } from './components/VaultView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { SquashLoader } from './components/SquashLoader.tsx';
+import { CylindricalBackdrop } from './components/CylindricalBackdrop.tsx';
 
-type NavPage = 'compress' | 'jobs' | 'vault' | 'settings';
+type NavPage = 'new' | 'jobs' | 'vault' | 'settings';
 
-const VALID_PAGES = new Set<NavPage>(['compress', 'jobs', 'vault', 'settings']);
+const VALID_PAGES = new Set<NavPage>(['new', 'jobs', 'vault', 'settings']);
 const TAB_STORAGE_KEY = 'squash_active_tab';
+const MIN_SPLASH_MS = 3000;
+
+function normalizePage(raw: string | null | undefined): NavPage | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/^#\/?/, '').trim().toLowerCase();
+  if (cleaned === 'compress') return 'new';
+  return VALID_PAGES.has(cleaned as NavPage) ? (cleaned as NavPage) : null;
+}
 
 function readInitialPage(): NavPage {
-  if (typeof window === 'undefined') return 'compress';
-  const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase() as NavPage;
-  if (VALID_PAGES.has(hash)) return hash;
+  if (typeof window === 'undefined') return 'new';
+  const fromHash = normalizePage(window.location.hash);
+  if (fromHash) return fromHash;
   try {
-    const saved = window.sessionStorage.getItem(TAB_STORAGE_KEY) as NavPage | null;
-    if (saved && VALID_PAGES.has(saved)) return saved;
+    const saved = normalizePage(window.sessionStorage.getItem(TAB_STORAGE_KEY));
+    if (saved) return saved;
   } catch { /* ignore */ }
-  return 'compress';
+  return 'new';
 }
 
 interface ToastItem {
@@ -64,6 +74,10 @@ const EMPTY_STATS: DashboardStats = {
 
 export function App() {
   const [authState, setAuthState] = useState<'checking' | 'anon' | 'authed'>('checking');
+  const [splashMinDone, setSplashMinDone] = useState(false);
+  const [splashVisible, setSplashVisible] = useState(true);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const [splashError, setSplashError] = useState<string | null>(null);
   const [appName, setAppName] = useState('Squash');
   const [page, setPage] = useState<NavPage>(readInitialPage);
 
@@ -79,8 +93,8 @@ export function App() {
 
   useEffect(() => {
     const onHash = () => {
-      const h = window.location.hash.replace(/^#\/?/, '').toLowerCase() as NavPage;
-      if (VALID_PAGES.has(h)) setPage(h);
+      const next = normalizePage(window.location.hash);
+      if (next) setPage(next);
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -94,9 +108,11 @@ export function App() {
   const [bunkrHealth, setBunkrHealth] = useState<BunkrHealth | null>(null);
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
+  const [bootstrapHydrated, setBootstrapHydrated] = useState(false);
 
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsLoading, setJobsLoading] = useState(false);
+  const [jobsHydrated, setJobsHydrated] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [prefillUrl, setPrefillUrl] = useState<string | null>(null);
@@ -104,6 +120,7 @@ export function App() {
   const [verifyNeeded, setVerifyNeeded] = useState(false);
 
   const bootstrappedRef = useRef(false);
+  const startupRanRef = useRef(false);
   const filterInitRef = useRef(false);
   const jobsInFlightRef = useRef(false);
   const pollTickRef = useRef(0);
@@ -174,6 +191,7 @@ export function App() {
         }
       } finally {
         jobsInFlightRef.current = false;
+        setJobsHydrated(true);
         if (!opts?.silent) setJobsLoading(false);
       }
     },
@@ -181,6 +199,7 @@ export function App() {
   );
 
   const loadBootstrap = useCallback(async () => {
+    const jobsPromise = loadJobs({ silent: true, reconcile: true });
     try {
       const b = await api.bootstrap();
       setAppName(b.appName || 'Squash');
@@ -193,30 +212,60 @@ export function App() {
       setRepoInfo(b.repoInfo);
       bootstrappedRef.current = true;
       setSyncStatus('synced');
-      void loadJobs({ silent: true, reconcile: true });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthState('anon');
       }
+    } finally {
+      setBootstrapHydrated(true);
+      await jobsPromise;
     }
   }, [loadJobs]);
 
-  useEffect(() => {
-    void (async () => {
-      try {
-        const s = await api.authStatus();
-        setAppName(s.appName || 'Squash');
-        if (s.authenticated) {
-          setAuthState('authed');
-          await loadBootstrap();
-        } else {
-          setAuthState('anon');
-        }
-      } catch {
+  const checkStartupAuth = useCallback(async () => {
+    setSplashError(null);
+    try {
+      const s = await api.authStatus();
+      setAppName(s.appName || 'Squash');
+      if (s.authenticated) {
+        setAuthState('authed');
+        void loadBootstrap();
+      } else {
         setAuthState('anon');
       }
-    })();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthState('anon');
+      } else if (err instanceof ApiError && err.isChallenge) {
+        setSplashError('Browser verification required — reload the page to continue.');
+      } else {
+        setSplashError(err instanceof Error ? err.message : 'Unable to reach Squash server.');
+      }
+    }
   }, [loadBootstrap]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setSplashMinDone(true), MIN_SPLASH_MS);
+    return () => clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (startupRanRef.current) return;
+    startupRanRef.current = true;
+    void checkStartupAuth();
+  }, [checkStartupAuth]);
+
+  useEffect(() => {
+    if (!splashVisible || splashExiting) return;
+    if (!splashMinDone || authState === 'checking' || splashError) return;
+    setSplashExiting(true);
+  }, [splashVisible, splashExiting, splashMinDone, authState, splashError]);
+
+  useEffect(() => {
+    if (!splashVisible || !splashExiting) return;
+    const done = setTimeout(() => setSplashVisible(false), 280);
+    return () => clearTimeout(done);
+  }, [splashVisible, splashExiting]);
 
   // Re-fetch jobs when filter or search changes (skip duplicate fetch on initial bootstrap)
   useEffect(() => {
@@ -324,39 +373,31 @@ export function App() {
         config: { ...job.config },
         settingsExpanded: true,
       });
-      setPage('compress');
-      notify('Loaded job settings into Composer', 'info');
+      setPage('new');
+      notify('Loaded job settings into New Job', 'info');
     },
     [composerState, handleComposerStateChange, notify],
   );
 
-  if (authState === 'checking') {
-    return (
-      <main className="login-shell" style={{ alignItems: 'center', paddingTop: 0 }}>
-        <div className="row" style={{ color: 'var(--text-2)', fontFamily: 'var(--font-mono)', fontSize: 12.5 }}>
-          <Loader2 size={16} className="spin" />
-          <span>Connecting…</span>
-        </div>
-      </main>
-    );
-  }
-
-  if (authState === 'anon') {
-    return (
-      <LoginView
-        appName={appName}
-        onSuccess={() => {
-          setAuthState('authed');
-          void loadBootstrap();
-        }}
-      />
-    );
-  }
-
   const runnerCores = repoInfo && !repoInfo.isPrivate ? 4 : 2;
+  const statsLoading = !bootstrapHydrated && !jobsHydrated;
 
   return (
-    <div className="app-shell">
+    <>
+      {authState === 'anon' ? (
+        <LoginView
+          appName={appName}
+          onSuccess={() => {
+            setBootstrapHydrated(false);
+            setJobsHydrated(false);
+            setAuthState('authed');
+            void loadBootstrap();
+          }}
+        />
+      ) : authState === 'authed' ? (
+        <>
+          <CylindricalBackdrop />
+          <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
           <div className="brand">
@@ -373,11 +414,11 @@ export function App() {
             <button
               type="button"
               className="nav-btn"
-              aria-current={page === 'compress' ? 'page' : undefined}
-              onClick={() => setPage('compress')}
+              aria-current={page === 'new' ? 'page' : undefined}
+              onClick={() => setPage('new')}
             >
               <Zap size={14} />
-              <span>Compress</span>
+              <span>New Job</span>
             </button>
             <button
               type="button"
@@ -476,7 +517,7 @@ export function App() {
             </div>
           </div>
         ) : null}
-        {page === 'compress' ? (
+        {page === 'new' ? (
           <ComposerView
             state={composerState}
             onStateChange={handleComposerStateChange}
@@ -506,6 +547,8 @@ export function App() {
             onRefreshAlbums={refreshAlbums}
             onAlbumCreated={handleAlbumCreated}
             loading={jobsLoading}
+            initialLoading={!jobsHydrated}
+            statsLoading={statsLoading}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}
             searchQuery={searchQuery}
@@ -515,7 +558,7 @@ export function App() {
             notify={notify}
           />
         ) : page === 'vault' ? (
-          <VaultView albums={albums} onRefreshAlbums={refreshAlbums} notify={notify} />
+          <VaultView albums={albums} albumsLoading={!bootstrapHydrated} onRefreshAlbums={refreshAlbums} notify={notify} />
         ) : (
           <SettingsView
             settings={appSettings}
@@ -527,12 +570,16 @@ export function App() {
             onLogout={async () => {
               await api.logout();
               bootstrappedRef.current = false;
+              setBootstrapHydrated(false);
+              setJobsHydrated(false);
               setAuthState('anon');
             }}
             onLogoutAll={async (inc) => {
               await api.logoutAll(inc);
               if (inc) {
                 bootstrappedRef.current = false;
+                setBootstrapHydrated(false);
+                setJobsHydrated(false);
                 setAuthState('anon');
               } else {
                 notify('Revoked all other device sessions', 'ok');
@@ -554,6 +601,22 @@ export function App() {
           ))}
         </div>
       ) : null}
-    </div>
+          </div>
+        </>
+      ) : null}
+      {splashVisible ? (
+        <SquashLoader
+          exiting={splashExiting}
+          error={splashError}
+          onRetry={() => {
+            if (splashError?.includes('verification')) {
+              window.location.reload();
+            } else {
+              void checkStartupAuth();
+            }
+          }}
+        />
+      ) : null}
+    </>
   );
 }
