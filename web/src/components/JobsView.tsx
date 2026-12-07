@@ -661,7 +661,7 @@ export function JobsView({
               job.input_info?.codec ? job.input_info.codec : '',
               infoH ? `${infoH}p${infoFps ? ` ${infoFps}fps` : ''}` : '',
               job.duration_sec ? `${fmtClock(job.duration_sec)}${fileCount > 1 ? ' total' : ''}` : '',
-              job.input_size_bytes ? fmtBytes(job.input_size_bytes, job.status === 'completed' ? 2 : 1) : '',
+              job.input_size_bytes && job.status !== 'completed' ? fmtBytes(job.input_size_bytes) : '',
             ].filter(Boolean);
             const showSourceLine = /^https?:\/\//i.test(job.source_url || '');
             const isSeedboxStage = /^Giga-Rapid:/i.test(job.stage_label || '');
@@ -669,7 +669,7 @@ export function JobsView({
             const speedText = (job.speed_text || '').replace(isSeedboxStage ? /\s*·\s*Giga-Rapid\s*$/i : /$^/, '');
             const etaClock =
               job.eta_sec && job.eta_sec > 0
-                ? new Date(Date.now() + job.eta_sec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                ? new Date(Date.now() + job.eta_sec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
                 : '';
             const estPct =
               job.probe_est && job.input_size_bytes && job.input_size_bytes > 0 && job.probe_est.estSizeBytes > 0
@@ -1016,7 +1016,7 @@ export function JobsView({
                     {job.probe_est && job.probe_est.estTimeSec > 0 ? (
                       <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
 Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
-{estPct !== null && estPct > 0 ? ` (−${estPct}%)` : ''} · total ~{fmtDuration(job.probe_est.estTimeSec)}
+{estPct !== null && estPct > 0 ? ` (−${estPct}%)` : ''} · encode ~{fmtDuration(job.probe_est.estTimeSec)}
                         {job.probe_est.adjustedPreset ? ` · auto-preset → ${job.probe_est.adjustedPreset}` : ''}
                       </div>
                     ) : null}
