@@ -1,4 +1,4 @@
-import type { InspectedFileItem } from './types.ts';
+import type { InspectedFileItem, TorrentTrackerTier } from './types.ts';
 import { VIDEO_EXTENSIONS } from './presets.ts';
 
 type BencodeValue = number | Uint8Array | BencodeValue[] | { [key: string]: BencodeValue };
@@ -63,14 +63,215 @@ function parseAt(buf: Uint8Array, pos: number): [BencodeValue, number] {
   throw new Error(`Unexpected bencode byte 0x${ch.toString(16)} at offset ${pos}`);
 }
 
+export interface TorrentTrackerClassification {
+  tier: TorrentTrackerTier;
+  isRatioTracked: boolean;
+  trackerLabel: string | null;
+}
+
 export interface ParsedTorrent {
   name: string;
   totalSizeBytes: number;
   files: InspectedFileItem[];
   isPrivate: boolean;
+  trackerTier: TorrentTrackerTier;
+  trackerLabel: string | null;
+  isRatioTracked: boolean;
   trackerCount: number;
   isV2Only: boolean;
   infoBytes: Uint8Array;
+}
+
+const KNOWN_PUBLIC_TRACKER_SUFFIXES = [
+  'opentrackr.org',
+  'openbittorrent.com',
+  'publicbt.com',
+  'torrent.eu.org',
+  'exodus.desync.com',
+  'open.stealth.si',
+  'open.demonii.com',
+  'explodie.org',
+  'tiny-vps.com',
+  'moeking.me',
+  'dler.org',
+  'cyberia.is',
+  'leechers-paradise.org',
+  'coppersurfer.tk',
+  'rarbg.to',
+  'rarbg.me',
+  'nyaa.si',
+  'tracker.wf',
+  'arenabg.com',
+  'internetwarriors.net',
+  'xxx-tracker.com',
+  'retracker.local',
+  'retracker.hq.ertelecom.ru',
+  'bt.t-ru.org',
+  'tracker.gbitt.info',
+  'open.acgnxtracker.com',
+  'tracker.bittor.pw',
+  'tracker.filemail.com',
+  'tracker.bt4g.com',
+  'tracker.qu.ax',
+];
+
+const KNOWN_REGISTERED_TRACKER_SUFFIXES = [
+  'plab.site',
+  'pornolab.net',
+  'pornolab.cc',
+  'pornolab.biz',
+  'kinozal.tv',
+  'nnmclub.to',
+  'nnm-club.me',
+  'tapochek.net',
+  'hdclub.org',
+  'bluebird-hd.org',
+  'uniongang.tv',
+  'baibako.tv',
+  'lostfilm.tv',
+  'newstudio.tv',
+  'anidub.com',
+];
+
+const PASSKEY_QUERY_KEYS = new Set([
+  'uk',
+  'pk',
+  'passkey',
+  'authkey',
+  'pid',
+  'uid',
+  'key',
+  'token',
+  'secret',
+  'pass',
+  'auth',
+  'h',
+]);
+
+function hostMatchesList(host: string, list: string[]): boolean {
+  const h = host.toLowerCase().replace(/\.+$/, '');
+  return list.some((s) => h === s || h.endsWith(`.${s}`));
+}
+
+function cleanTrackerDisplayHost(host: string): string {
+  return host
+    .toLowerCase()
+    .replace(/^(?:bt\d*|tracker\d*|ann\d*|announce\d*|t\d*)\./, '')
+    .replace(/^www\./, '');
+}
+
+function trackerHasPersonalPasskey(rawUrl: string): { matched: boolean; host: string | null } {
+  const u = String(rawUrl || '').trim();
+  if (!u || u.startsWith('**')) return { matched: false, host: null };
+  let parsed: URL;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return { matched: false, host: null };
+  }
+  const host = (parsed.hostname || '').toLowerCase();
+  if (!host) return { matched: false, host: null };
+  if (hostMatchesList(host, KNOWN_PUBLIC_TRACKER_SUFFIXES)) {
+    return { matched: false, host };
+  }
+  if (hostMatchesList(host, KNOWN_REGISTERED_TRACKER_SUFFIXES)) {
+    return { matched: true, host };
+  }
+  // Check personal passkey query params (e.g. ?uk=10-char-token on plab.site / ?passkey=...)
+  for (const [k, v] of parsed.searchParams.entries()) {
+    const kl = k.toLowerCase();
+    const val = v.trim();
+    if (PASSKEY_QUERY_KEYS.has(kl) && val.length >= 6 && /^[A-Za-z0-9._-]+$/.test(val)) {
+      return { matched: true, host };
+    }
+  }
+  // Check passkey token in path segment (e.g. /<24..64 hex or alnum>/announce or /announce/<token>)
+  const segs = parsed.pathname.split('/').filter(Boolean);
+  for (const seg of segs) {
+    const low = seg.toLowerCase();
+    if (low === 'announce' || low === 'scrape' || low === 'ann' || low.endsWith('.php')) continue;
+    if (/^[a-f0-9]{20,64}$/i.test(seg) || (/^[A-Za-z0-9_-]{24,64}$/.test(seg) && /[0-9]/.test(seg) && /[a-zA-Z]/.test(seg))) {
+      return { matched: true, host };
+    }
+  }
+  return { matched: false, host };
+}
+
+/**
+ * 3-tier torrent tracker classification:
+ * - 'private': BitTorrent `info.private === 1`
+ * - 'registered': `private` unset/0 BUT tracker has personal passkey or is a known ratio-tracked semi-private tracker (e.g. plab.site / pornolab.net)
+ * - 'public': Truly public (e.g. 1337x, Nyaa, opentrackr, public DHT) — safe for zero-seed + upload cap
+ */
+export function classifyTorrentTrackers(
+  isPrivateFlag: boolean,
+  trackerUrls: string[],
+  hints?: { publisher?: string; comment?: string },
+): TorrentTrackerClassification {
+  let firstNonPublicHost: string | null = null;
+  let registeredHost: string | null = null;
+
+  for (const raw of trackerUrls) {
+    const res = trackerHasPersonalPasskey(raw);
+    if (res.host && !firstNonPublicHost && !hostMatchesList(res.host, KNOWN_PUBLIC_TRACKER_SUFFIXES)) {
+      firstNonPublicHost = res.host;
+    }
+    if (res.matched && res.host && !registeredHost) {
+      registeredHost = res.host;
+    }
+  }
+
+  if (isPrivateFlag) {
+    return {
+      tier: 'private',
+      isRatioTracked: true,
+      trackerLabel: firstNonPublicHost ? cleanTrackerDisplayHost(firstNonPublicHost) : null,
+    };
+  }
+
+  if (registeredHost) {
+    return {
+      tier: 'registered',
+      isRatioTracked: true,
+      trackerLabel: cleanTrackerDisplayHost(registeredHost),
+    };
+  }
+
+  // Secondary check on publisher/comment for semi-private torrents whose tracker host uses an alias
+  const hintBlob = `${hints?.publisher || ''} ${hints?.comment || ''}`.toLowerCase();
+  for (const suffix of KNOWN_REGISTERED_TRACKER_SUFFIXES) {
+    if (hintBlob.includes(suffix)) {
+      return {
+        tier: 'registered',
+        isRatioTracked: true,
+        trackerLabel: cleanTrackerDisplayHost(suffix),
+      };
+    }
+  }
+
+  return {
+    tier: 'public',
+    isRatioTracked: false,
+    trackerLabel: null,
+  };
+}
+
+export function extractMagnetTrackers(magnetUri: string): string[] {
+  const out: string[] = [];
+  const raw = String(magnetUri || '').trim();
+  if (!raw.toLowerCase().startsWith('magnet:')) return out;
+  const qIdx = raw.indexOf('?');
+  if (qIdx < 0) return out;
+  try {
+    const sp = new URLSearchParams(raw.slice(qIdx + 1));
+    for (const tr of sp.getAll('tr')) {
+      const clean = tr.trim();
+      if (clean) out.push(clean);
+    }
+  } catch {
+    // ignore malformed query
+  }
+  return out;
 }
 
 function bytesToHex(buf: ArrayBuffer): string {
@@ -231,11 +432,18 @@ export function parseTorrentBytes(bytes: Uint8Array): ParsedTorrent {
     });
   }
 
+  const publisher = root.publisher instanceof Uint8Array ? bytesToString(root.publisher).trim() : '';
+  const comment = root.comment instanceof Uint8Array ? bytesToString(root.comment).trim() : '';
+  const cls = classifyTorrentTrackers(isPrivate, Array.from(trackers), { publisher, comment });
+
   return {
     name: rootName,
     totalSizeBytes,
     files,
-    isPrivate,
+    isPrivate: cls.isRatioTracked,
+    trackerTier: cls.tier,
+    trackerLabel: cls.trackerLabel,
+    isRatioTracked: cls.isRatioTracked,
     trackerCount: trackers.size,
     isV2Only,
     infoBytes,

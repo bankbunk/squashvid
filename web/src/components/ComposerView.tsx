@@ -48,6 +48,7 @@ import type {
   SourceType,
   TelegramInboxItem,
   TorrentDownloadEngine,
+  TorrentTrackerTier,
 } from '@shared/types.ts';
 import { api, type BunkrHealth, type InspectionResponse } from '../lib/api.ts';
 import { compressIndices, fmtBytes, fmtDuration, sourceLabel, summarizeConfig } from '../lib/format.ts';
@@ -65,6 +66,8 @@ interface LocalTorrentEntry {
   infoHash?: string | null;
   alreadyDoneCount?: number;
   isPrivate?: boolean;
+  trackerTier?: TorrentTrackerTier;
+  trackerLabel?: string | null;
   trackerCount?: number;
   isV2Only?: boolean;
   fromSeedbox?: boolean;
@@ -81,6 +84,7 @@ interface LocalTorrentEntry {
   engineManual?: boolean;
   cleanup?: SeedboxCleanupPolicy;
   cleanupManual?: boolean;
+  ratioLimit?: number | null;
 }
 
 interface UrlTorrentOpts {
@@ -94,6 +98,7 @@ interface UrlTorrentOpts {
   engineManual?: boolean;
   cleanup?: SeedboxCleanupPolicy;
   cleanupManual?: boolean;
+  ratioLimit?: number | null;
 }
 
 function isDiscFolderTorrent(files: InspectedFileItem[]): boolean {
@@ -467,6 +472,8 @@ export function ComposerView({
           infoHash: torrent.hash,
           alreadyDoneCount,
           isPrivate: torrent.isPrivate,
+          trackerTier: torrent.trackerTier || (torrent.isPrivate ? 'private' : 'public'),
+          trackerLabel: torrent.trackerLabel ?? null,
           fromSeedbox: true,
           seedboxMatch: sbMatch,
           files,
@@ -578,6 +585,8 @@ export function ComposerView({
             infoHash: insp.info_hash ?? null,
             alreadyDoneCount: doneCount,
             isPrivate: isPriv,
+            trackerTier: insp.tracker_tier || (isPriv ? 'private' : 'public'),
+            trackerLabel: insp.tracker_label ?? null,
             trackerCount: insp.tracker_count,
             isV2Only: Boolean(insp.is_v2_only),
             seedboxMatch: insp.seedbox_match ?? null,
@@ -936,8 +945,10 @@ export function ComposerView({
       torrentEngine?: TorrentDownloadEngine;
       seedboxHash?: string;
       seedboxCleanup?: SeedboxCleanupPolicy;
+      seedboxRatioLimit?: number | null;
       seedboxSelectedPaths?: string[];
       torrentIsPrivate?: boolean;
+      torrentTrackerTier?: TorrentTrackerTier;
     }> = [];
 
     const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
@@ -952,6 +963,8 @@ export function ComposerView({
       const effEngine: TorrentDownloadEngine = isTorUrl && sbDec ? sbDec.engine : 'runner';
       const effCleanup: SeedboxCleanupPolicy = sbDec?.cleanup || 'keep_seeding';
       const isPrivUrl = Boolean(rem?.is_private || pf?.isPrivate);
+      const urlTier: TorrentTrackerTier =
+        rem?.tracker_tier || pf?.trackerTier || (isPrivUrl ? 'private' : 'public');
 
       if (pf?.status === 'error' && !overrideErrors[url]) {
         const files = rem?.files || pf.files;
@@ -996,8 +1009,10 @@ export function ComposerView({
                   ? {
                       seedboxHash: infoHash,
                       seedboxCleanup: effCleanup,
+                      seedboxRatioLimit: uOpts.ratioLimit ?? null,
                       seedboxSelectedPaths: selPaths,
                       torrentIsPrivate: isPrivUrl,
+                      torrentTrackerTier: urlTier,
                     }
                   : {}),
               }
@@ -1067,7 +1082,13 @@ export function ComposerView({
               torrentInfoHash: infoHash,
               torrentEngine: effEngine,
               ...(effEngine === 'seedbox'
-                ? { seedboxHash: infoHash, seedboxCleanup: effCleanup, torrentIsPrivate: isPrivUrl }
+                ? {
+                    seedboxHash: infoHash,
+                    seedboxCleanup: effCleanup,
+                    seedboxRatioLimit: uOpts.ratioLimit ?? null,
+                    torrentIsPrivate: isPrivUrl,
+                    torrentTrackerTier: urlTier,
+                  }
                 : {}),
             }
           : {}),
@@ -1099,8 +1120,10 @@ export function ComposerView({
             ? {
                 seedboxHash: lt.infoHash || lt.seedboxMatch?.hash || undefined,
                 seedboxCleanup: effCleanup,
+                seedboxRatioLimit: lt.ratioLimit ?? null,
                 seedboxSelectedPaths: selPaths,
                 torrentIsPrivate: Boolean(lt.isPrivate),
+                torrentTrackerTier: lt.trackerTier || (lt.isPrivate ? 'private' : 'public'),
               }
             : {}),
         };
@@ -1409,13 +1432,27 @@ export function ComposerView({
 
       {/* 0b. FROM SEEDBOX PICKER (strictly hidden whenever Seedbox is unconfigured or offline) */}
       {seedboxOk && seedboxHealth ? (
-        <SeedboxPicker
-          health={seedboxHealth}
-          loadedHashes={loadedSeedboxHashes}
-          onHealthUpdate={onSeedboxHealthChange}
-          onLoadTorrent={handleLoadFromSeedbox}
-          notify={notify}
-        />
+        <>
+          {seedboxHealth.cycleQuotaBytes &&
+          typeof seedboxHealth.cycleUpBytes === 'number' &&
+          seedboxHealth.cycleUpBytes / seedboxHealth.cycleQuotaBytes >= 0.88 ? (
+            <div className="alert warn" style={{ padding: '8px 12px', fontSize: 12 }}>
+              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>
+                <strong>{seedboxLabel} monthly upload at {Math.round((seedboxHealth.cycleUpBytes / seedboxHealth.cycleQuotaBytes) * 100)}%</strong>{' '}
+                ({fmtBytes(seedboxHealth.cycleUpBytes, 1)} / {fmtBytes(seedboxHealth.cycleQuotaBytes, 0)}).
+                Public torrents use No-Seed + upload caps automatically; lower seeding ratios or pause heavy seeds to avoid throttling.
+              </span>
+            </div>
+          ) : null}
+          <SeedboxPicker
+            health={seedboxHealth}
+            loadedHashes={loadedSeedboxHashes}
+            onHealthUpdate={onSeedboxHealthChange}
+            onLoadTorrent={handleLoadFromSeedbox}
+            notify={notify}
+          />
+        </>
       ) : null}
 
       {/* 1. SOURCE INPUT & PRE-FLIGHT PANEL */}
@@ -1507,6 +1544,34 @@ export function ComposerView({
                           <HelpCircle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
                         )}
                         <span className="badge">{sourceLabel(pf.sourceType)}</span>
+                        {(pf.sourceType === 'torrent' || pf.sourceType === 'magnet') ? (() => {
+                          const tTier = rem?.tracker_tier || pf.trackerTier || (rem?.is_private || pf.isPrivate ? 'private' : 'public');
+                          const tLbl = rem?.tracker_label ?? pf.trackerLabel ?? null;
+                          const sbD = seedboxDecisions[`url::${pf.normalizedUrl}`];
+                          const onB = Boolean(rem?.seedbox_match || pf.seedboxMatch);
+                          if (tTier === 'registered') {
+                            return (
+                              <span className="badge amber" title={`Passkey-registered tracker${tLbl ? ` (${tLbl})` : ''}: ratio protected`}>
+                                {tLbl ? `Registered (${tLbl})` : 'Registered'} · Ratio counts
+                              </span>
+                            );
+                          }
+                          if (tTier === 'private') {
+                            return (
+                              <span className="badge amber" title="Private tracker: ratio protected">
+                                {tLbl ? `Private (${tLbl})` : 'Private'} · Ratio counts
+                              </span>
+                            );
+                          }
+                          if (seedboxOk && sbD?.engine === 'seedbox' && !onB) {
+                            return (
+                              <span className="badge green" title="Public tracker: uploads auto-capped during DL and stops seeding at 100%">
+                                Public · No-Seed
+                              </span>
+                            );
+                          }
+                          return null;
+                        })() : null}
                         {!(pickerFiles && pickerFiles.length > 0) && editingNameKey === `url::${pf.normalizedUrl}` ? (
                           <div className="row" style={{ gap: 4, flex: '1 1 220px', maxWidth: 440 }}>
                             <input
@@ -1702,6 +1767,8 @@ export function ComposerView({
                           onEditingNameKeyChange={setEditingNameKey}
                           showTorrentControls={isTorPf}
                           isPrivate={Boolean(rem?.is_private || pf.isPrivate)}
+                          trackerTier={rem?.tracker_tier || pf.trackerTier || (rem?.is_private || pf.isPrivate ? 'private' : 'public')}
+                          trackerLabel={rem?.tracker_label ?? pf.trackerLabel ?? null}
                           noCompress={uo.noCompress}
                           onNoCompressChange={(v) =>
                             updateUrlTorrentOpts(pf.normalizedUrl, {
@@ -1733,6 +1800,9 @@ export function ComposerView({
                           onDownloadEngineChange={(e) => updateUrlTorrentOpts(pf.normalizedUrl, { engine: e, engineManual: true })}
                           seedboxCleanup={sbDec?.cleanup || 'keep_seeding'}
                           onSeedboxCleanupChange={(c) => updateUrlTorrentOpts(pf.normalizedUrl, { cleanup: c, cleanupManual: true })}
+                          seedboxRatioLimit={uo.ratioLimit ?? null}
+                          onSeedboxRatioLimitChange={(r) => updateUrlTorrentOpts(pf.normalizedUrl, { ratioLimit: r })}
+                          defaultPrivateRatio={appSettings.seedboxPrivateMaxRatio}
                         />
                       );
                     })() : null}
@@ -1769,12 +1839,26 @@ export function ComposerView({
                         On {seedboxLabel} ({Math.round(lt.seedboxMatch.progress * 100)}%)
                       </span>
                     ) : null}
-                    {lt.isPrivate ? (
+                    {lt.trackerTier === 'registered' ? (
                       <span
                         className="badge amber"
-                        title="Private tracker torrent: DHT/PEX/public trackers are disabled automatically."
+                        title={`Passkey-registered tracker${lt.trackerLabel ? ` (${lt.trackerLabel})` : ''}: treated as ratio-tracked (normal upload speed, Keep Seeding default).`}
                       >
-                        Private · Ratio counts
+                        {lt.trackerLabel ? `Registered (${lt.trackerLabel})` : 'Registered'} · Ratio counts
+                      </span>
+                    ) : lt.isPrivate || lt.trackerTier === 'private' ? (
+                      <span
+                        className="badge amber"
+                        title="Private tracker torrent: DHT/PEX/public trackers are disabled automatically and ratio is protected."
+                      >
+                        {lt.trackerLabel ? `Private (${lt.trackerLabel})` : 'Private'} · Ratio counts
+                      </span>
+                    ) : seedboxOk && sbDec?.engine === 'seedbox' && !onBox ? (
+                      <span
+                        className="badge green"
+                        title="Public tracker: uploads auto-capped during download, seeding stops immediately at 100%, and files auto-delete after upload."
+                      >
+                        Public · No-Seed
                       </span>
                     ) : null}
                     {lt.isV2Only ? (
@@ -1830,6 +1914,8 @@ export function ComposerView({
                   onEditingNameKeyChange={setEditingNameKey}
                   showTorrentControls
                   isPrivate={Boolean(lt.isPrivate)}
+                  trackerTier={lt.trackerTier || (lt.isPrivate ? 'private' : 'public')}
+                  trackerLabel={lt.trackerLabel ?? null}
                   noCompress={lt.noCompress}
                   onNoCompressChange={(v) =>
                     updateLocalTorrent(lt.id, {
@@ -1862,6 +1948,9 @@ export function ComposerView({
                   onDownloadEngineChange={(e) => updateLocalTorrent(lt.id, { engine: e, engineManual: true })}
                   seedboxCleanup={sbDec?.cleanup || 'keep_seeding'}
                   onSeedboxCleanupChange={(c) => updateLocalTorrent(lt.id, { cleanup: c, cleanupManual: true })}
+                  seedboxRatioLimit={lt.ratioLimit ?? null}
+                  onSeedboxRatioLimitChange={(r) => updateLocalTorrent(lt.id, { ratioLimit: r })}
+                  defaultPrivateRatio={appSettings.seedboxPrivateMaxRatio}
                 />
               </div>
             );

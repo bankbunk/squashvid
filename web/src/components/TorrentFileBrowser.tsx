@@ -17,7 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import { packFilesIntoRunners } from '@shared/presets.ts';
-import type { InspectedFileItem, SeedboxCleanupPolicy, TorrentDownloadEngine, TorrentPackMode } from '@shared/types.ts';
+import type {
+  InspectedFileItem,
+  SeedboxCleanupPolicy,
+  TorrentDownloadEngine,
+  TorrentPackMode,
+  TorrentTrackerTier,
+} from '@shared/types.ts';
 import { fmtBytes, fmtDuration } from '../lib/format.ts';
 
 type TypeFilter = 'all' | 'on_box' | 'videos' | 'other' | 'undownloaded';
@@ -45,6 +51,8 @@ export interface TorrentFileBrowserProps {
   onEditingNameKeyChange: (key: string | null) => void;
   showTorrentControls?: boolean;
   isPrivate?: boolean;
+  trackerTier?: TorrentTrackerTier;
+  trackerLabel?: string | null;
   noCompress?: boolean;
   onNoCompressChange?: (v: boolean) => void;
   bundleNonVideo?: boolean;
@@ -64,6 +72,9 @@ export interface TorrentFileBrowserProps {
   onDownloadEngineChange?: (e: TorrentDownloadEngine) => void;
   seedboxCleanup?: SeedboxCleanupPolicy;
   onSeedboxCleanupChange?: (c: SeedboxCleanupPolicy) => void;
+  seedboxRatioLimit?: number | null;
+  onSeedboxRatioLimitChange?: (r: number | null) => void;
+  defaultPrivateRatio?: number;
 }
 
 function defaultStemForRename(name: string): string {
@@ -117,6 +128,8 @@ export function TorrentFileBrowser({
   onEditingNameKeyChange,
   showTorrentControls = false,
   isPrivate = false,
+  trackerTier,
+  trackerLabel = null,
   noCompress = false,
   onNoCompressChange,
   bundleNonVideo = false,
@@ -136,6 +149,9 @@ export function TorrentFileBrowser({
   onDownloadEngineChange,
   seedboxCleanup = 'keep_seeding',
   onSeedboxCleanupChange,
+  seedboxRatioLimit = null,
+  onSeedboxRatioLimitChange,
+  defaultPrivateRatio = 1,
 }: TorrentFileBrowserProps) {
   const initialPartialOnBox = useMemo(() => {
     const hasProg = files.some((f) => typeof f.progress === 'number');
@@ -706,6 +722,55 @@ export function TorrentFileBrowser({
                 >
                   Keep Seeding
                 </button>
+              </div>
+              {(trackerTier === 'public' || (!trackerTier && !isPrivate)) ? (
+                <span
+                  className="badge green"
+                  title="Public tracker: upload speed auto-capped during download and seeding stops immediately at 100% (0× ratio)"
+                >
+                  No-Seed · 0×
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {seedboxAvailable &&
+          downloadEngine === 'seedbox' &&
+          !alreadyOnSeedbox &&
+          (isPrivate || trackerTier === 'private' || trackerTier === 'registered') &&
+          seedboxCleanup === 'keep_seeding' &&
+          onSeedboxRatioLimitChange ? (
+            <div className="torrent-opt-grp">
+              <span className="torrent-opt-lbl" title={trackerLabel ? `Ratio cap for ${trackerLabel}` : 'Seeding ratio cap'}>
+                Ratio
+              </span>
+              <div className="segmented">
+                {(
+                  [
+                    { label: defaultPrivateRatio > 0 ? `Def (${defaultPrivateRatio}×)` : 'Def', val: null },
+                    { label: '1×', val: 1 },
+                    { label: '2×', val: 2 },
+                    { label: '4×', val: 4 },
+                    { label: '∞', val: -1 },
+                  ] as Array<{ label: string; val: number | null }>
+                ).map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    className={`seg-btn accent ${seedboxRatioLimit === opt.val ? 'active' : ''}`}
+                    style={{ padding: '3px 7px', fontSize: 11 }}
+                    onClick={() => onSeedboxRatioLimitChange(opt.val)}
+                    title={
+                      opt.val === null
+                        ? `Use default Private Max Ratio from Settings (${defaultPrivateRatio > 0 ? `${defaultPrivateRatio}×` : 'qBt default'})`
+                        : opt.val === -1
+                          ? 'No ratio cap (seed until manually stopped)'
+                          : `Stop seeding automatically at ${opt.val}× ratio`
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
           ) : null}

@@ -202,6 +202,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   seedboxDefaultPublicCleanup: 'delete_after',
   seedboxDefaultPrivateCleanup: 'keep_seeding',
   seedboxPrivateMaxRatio: 1,
+  seedboxPublicUploadLimitKbps: -1,
+  seedboxPublicSequential: true,
 };
 
 export const VIDEO_EXTENSIONS = new Set([

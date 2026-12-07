@@ -98,6 +98,7 @@ export type TorrentPackMode = 'streaming' | 'balanced' | 'parallel';
 export type TorrentDownloadEngine = 'seedbox' | 'runner';
 export type SeedboxCleanupPolicy = 'keep_seeding' | 'delete_after';
 export type SeedboxStatusState = 'unconfigured' | 'offline' | 'ready';
+export type TorrentTrackerTier = 'private' | 'registered' | 'public';
 
 export interface SeedboxMatchInfo {
   hash: string;
@@ -106,6 +107,8 @@ export interface SeedboxMatchInfo {
   state: string;
   sizeBytes: number;
   isPrivate: boolean;
+  trackerTier?: TorrentTrackerTier;
+  trackerLabel?: string | null;
   isSquashOwned: boolean;
 }
 
@@ -152,6 +155,8 @@ export interface SeedboxTorrentSummary {
   category: string;
   tags: string[];
   isPrivate: boolean;
+  trackerTier?: TorrentTrackerTier;
+  trackerLabel?: string | null;
   isSquashOwned: boolean;
   savePath: string;
 }
@@ -229,6 +234,7 @@ export interface EncoderConfig {
   seedboxHash?: string; // Canonical lowercase infohash staged on remote seedbox
   seedboxOwned?: boolean; // True ONLY when Squash freshly added the torrent (safe for auto-cleanup)
   seedboxCleanup?: SeedboxCleanupPolicy; // Post-upload seedbox action for Squash-owned torrents
+  seedboxRatioLimit?: number | null; // Optional per-torrent ratio limit (>0 custom, -1 unlimited, null = default)
   seedboxSavePath?: string; // Remote save_path reported by qBittorrent
   seedboxSelectedPaths?: string[]; // Exact relative paths in torrent for path-first matching
   skipEncodeRequested?: boolean; // Mid-job signal to abort FFmpeg and upload raw downloaded file directly
@@ -279,6 +285,8 @@ export interface AppSettings {
   seedboxDefaultPublicCleanup: SeedboxCleanupPolicy;
   seedboxDefaultPrivateCleanup: SeedboxCleanupPolicy;
   seedboxPrivateMaxRatio: number;
+  seedboxPublicUploadLimitKbps: number;
+  seedboxPublicSequential: boolean;
 }
 
 export type JobStatus =
@@ -422,6 +430,8 @@ export interface PreflightItemResult {
   files?: InspectedFileItem[];
   infoHash?: string | null;
   isPrivate?: boolean;
+  trackerTier?: TorrentTrackerTier;
+  trackerLabel?: string | null;
   seedboxMatch?: SeedboxMatchInfo | null;
   duplicateJob?: {
     id: string;

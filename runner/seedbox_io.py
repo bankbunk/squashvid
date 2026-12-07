@@ -106,6 +106,123 @@ class RemoteQbtClient:
             raise RuntimeError(f"Seedbox API {path} HTTP {r.status_code}")
         return r.json()
 
+    def set_upload_limit(self, torrent_hash: str, limit_bytes: int, timeout: float = 10.0) -> bool:
+        """Strictly scoped helper for safe adaptive public-swarm upload capping."""
+        try:
+            self.login(False)
+            data = {"hashes": torrent_hash, "limit": str(max(0, int(limit_bytes)))}
+            r = self.sess.post(f"{self.base_url}/api/v2/torrents/setUploadLimit", data=data, timeout=timeout)
+            if r.status_code == 403:
+                self.login(True)
+                r = self.sess.post(f"{self.base_url}/api/v2/torrents/setUploadLimit", data=data, timeout=timeout)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+
+class _PublicAdaptiveUploadGuard:
+    """Safe adaptive tit-for-tat upload controller for Squash-owned PUBLIC torrents only.
+
+    - Starts at 50 KB/s (near-zero waste on healthy public swarms).
+    - Only raises (50 -> 200 -> 500 KB/s max) when a rare/leecher-heavy swarm (<=2 seeds, >=3 peers)
+      is genuinely choking downloads while saturating the current upload cap.
+    - Evaluates download speedup after 45s; if DL didn't materially improve, immediately rolls back
+      to 50 KB/s and stops boosting.
+    - Hard unbreakable upload ceiling per torrent: min(500 MB, max(150 MB, 15% of selected size)).
+    """
+
+    BASE_LIMIT = 51_200     # 50 KB/s
+    STEP1_LIMIT = 204_800   # 200 KB/s
+    STEP2_LIMIT = 512_000   # 500 KB/s (absolute ceiling)
+
+    def __init__(self, enabled: bool, initial_limit: int = BASE_LIMIT) -> None:
+        self.enabled = enabled
+        self.cur_limit = initial_limit if initial_limit > 0 else self.BASE_LIMIT
+        self.tier = 0  # 0=50KB/s, 1=200KB/s, 2=500KB/s
+        self.dl_samples: list[float] = []
+        self.up_samples: list[float] = []
+        self.last_change_at = time.monotonic()
+        self.boosted_at: float | None = None
+        self.pre_boost_dl = 0.0
+        self.locked = False
+
+    def step(
+        self,
+        now: float,
+        rate_dl: float,
+        rate_up: float,
+        seeds_conn: int,
+        peers_conn: int,
+        uploaded_bytes: int,
+        selected_bytes: int,
+    ) -> int | None:
+        if not self.enabled or self.locked:
+            return None
+
+        # Unbreakable hard byte ceiling so a public torrent can NEVER drain monthly quota
+        hard_budget = min(500 * 1024 * 1024, max(150 * 1024 * 1024, int(max(0, selected_bytes) * 0.15)))
+        if uploaded_bytes >= hard_budget:
+            self.locked = True
+            if self.cur_limit > self.BASE_LIMIT:
+                self.cur_limit = self.BASE_LIMIT
+                self.tier = 0
+                return self.BASE_LIMIT
+            return None
+
+        self.dl_samples.append(rate_dl)
+        self.up_samples.append(rate_up)
+        if len(self.dl_samples) > 10:
+            self.dl_samples.pop(0)
+            self.up_samples.pop(0)
+        if len(self.dl_samples) < 6:
+            return None
+
+        avg_dl = sum(self.dl_samples) / len(self.dl_samples)
+        avg_up = sum(self.up_samples) / len(self.up_samples)
+
+        # Verify whether a recent boost actually accelerated download; roll back if not!
+        if self.boosted_at is not None and (now - self.boosted_at) >= 45.0:
+            improved = (avg_dl >= self.pre_boost_dl * 1.35) and ((avg_dl - self.pre_boost_dl) >= 250_000.0)
+            self.boosted_at = None
+            if not improved:
+                self.locked = True
+                if self.cur_limit > self.BASE_LIMIT:
+                    self.cur_limit = self.BASE_LIMIT
+                    self.tier = 0
+                    return self.BASE_LIMIT
+                return None
+
+        if (now - self.last_change_at) < 45.0:
+            return None
+
+        # Only consider boosting on rare / leecher-heavy swarms that are actually saturating our upload cap
+        rare_swarm = seeds_conn <= 2 and peers_conn >= 3
+        saturating_up = avg_up >= (self.cur_limit * 0.70)
+        if not (rare_swarm and saturating_up):
+            return None
+
+        if self.tier == 0 and avg_dl < 600_000.0:
+            self.pre_boost_dl = avg_dl
+            self.tier = 1
+            self.cur_limit = self.STEP1_LIMIT
+            self.last_change_at = now
+            self.boosted_at = now
+            self.dl_samples.clear()
+            self.up_samples.clear()
+            return self.STEP1_LIMIT
+
+        if self.tier == 1 and avg_dl < 1_200_000.0 and uploaded_bytes < int(hard_budget * 0.65):
+            self.pre_boost_dl = avg_dl
+            self.tier = 2
+            self.cur_limit = self.STEP2_LIMIT
+            self.last_change_at = now
+            self.boosted_at = now
+            self.dl_samples.clear()
+            self.up_samples.clear()
+            return self.STEP2_LIMIT
+
+        return None
+
 
 def _match_assigned_files(
     q_files: list[dict[str, Any]],
@@ -165,6 +282,11 @@ def wait_for_seedbox_files(
     last_progress_at = started_at
     last_done_bytes = -1
     consec_net_err = 0
+    auto_up_enabled = bool(sb_cfg.get("public_auto_upload")) and str(sb_cfg.get("tracker_tier") or "") == "public"
+    up_guard = _PublicAdaptiveUploadGuard(
+        enabled=auto_up_enabled,
+        initial_limit=int(sb_cfg.get("initial_up_limit_bytes") or _PublicAdaptiveUploadGuard.BASE_LIMIT),
+    )
 
     while True:
         if cancel_check:
@@ -218,12 +340,13 @@ def wait_for_seedbox_files(
             last_progress_at = now
 
         if all_done and assigned:
-            is_priv = False
-            try:
-                props = qbt.get_json("/api/v2/torrents/properties", params={"hash": t_hash}, timeout=10.0)
-                is_priv = bool((props or {}).get("is_private"))
-            except Exception:
-                is_priv = bool(t.get("is_private"))
+            is_priv = str(sb_cfg.get("tracker_tier") or "") in ("private", "registered")
+            if not is_priv:
+                try:
+                    props = qbt.get_json("/api/v2/torrents/properties", params={"hash": t_hash}, timeout=10.0)
+                    is_priv = bool((props or {}).get("is_private"))
+                except Exception:
+                    is_priv = bool(t.get("is_private"))
 
             save_path = str(t.get("save_path") or "")
             up_b = int(t.get("uploaded") or 0)
@@ -240,6 +363,23 @@ def wait_for_seedbox_files(
             if progress_cb:
                 progress_cb(100.0, None, 0, f"{label}: Files ready on Seedbox")
             return assigned, save_path, stats
+
+        # Safe adaptive public upload tuning (strictly public + Squash-owned + hard byte budget)
+        if up_guard.enabled and state in ("downloading", "forcedDL", "stalledDL"):
+            tags_raw = str(t.get("tags") or "")
+            if "squash-auto" in [x.strip() for x in tags_raw.split(",")]:
+                sel_bytes_est = sum(int(f.get("size") or 0) for f in assigned) if assigned else int(t.get("size") or 0)
+                next_lim = up_guard.step(
+                    now=now,
+                    rate_dl=rate_dl,
+                    rate_up=rate_up,
+                    seeds_conn=seeds_conn,
+                    peers_conn=peers_conn,
+                    uploaded_bytes=int(t.get("uploaded") or 0),
+                    selected_bytes=sel_bytes_est,
+                )
+                if next_lim is not None:
+                    qbt.set_upload_limit(t_hash, next_lim)
 
         if progress_cb:
             if state == "metaDL":

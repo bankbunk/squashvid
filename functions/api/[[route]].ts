@@ -1776,6 +1776,17 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         seedboxDefaultPublicCleanup: pubClean,
         seedboxDefaultPrivateCleanup: privClean,
         seedboxPrivateMaxRatio: Math.max(0, Math.min(50, Number(incoming.seedboxPrivateMaxRatio ?? current.seedboxPrivateMaxRatio) || 0)),
+        seedboxPublicUploadLimitKbps: (() => {
+          const v = Number(incoming.seedboxPublicUploadLimitKbps ?? current.seedboxPublicUploadLimitKbps);
+          if (!Number.isFinite(v)) return -1;
+          if (v < 0) return -1;
+          if (v === 0) return 0;
+          return Math.max(10, Math.min(2000, Math.round(v)));
+        })(),
+        seedboxPublicSequential:
+          typeof incoming.seedboxPublicSequential === 'boolean'
+            ? incoming.seedboxPublicSequential
+            : current.seedboxPublicSequential !== false,
       };
       await saveSettingKey(env, 'app_settings', merged);
       return withCookie(json({ ok: true, settings: merged }), slidingCookie);
@@ -1935,7 +1946,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             total_size_bytes: parsed.totalSizeBytes,
             info_hash: infoHash,
             already_done_count: alreadyDoneCount,
-            is_private: parsed.isPrivate,
+            is_private: parsed.isRatioTracked,
+            tracker_tier: parsed.trackerTier,
+            tracker_label: parsed.trackerLabel,
             tracker_count: parsed.trackerCount,
             is_v2_only: parsed.isV2Only,
             seedbox_match: seedboxMatch,
@@ -2000,6 +2013,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
                 info_hash: sbRes.infoHash || null,
                 already_done_count: histRes.alreadyDoneCount,
                 is_private: Boolean(sbRes.isPrivate),
+                tracker_tier: sbRes.trackerTier || (sbRes.isPrivate ? 'private' : 'public'),
+                tracker_label: sbRes.trackerLabel ?? null,
                 seedbox_match: seedboxMatch,
                 files: histRes.files,
                 created_at: ts,
@@ -2151,6 +2166,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             total_size_bytes: row.total_size_bytes,
             info_hash: inspHash,
             already_done_count: histRes.alreadyDoneCount,
+            is_private: seedboxMatch?.isPrivate,
+            tracker_tier: seedboxMatch?.trackerTier,
+            tracker_label: seedboxMatch?.trackerLabel ?? null,
             seedbox_match: seedboxMatch,
             error_message: row.error_message,
             files: finalFiles,
@@ -2254,8 +2272,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           torrentEngine?: 'seedbox' | 'runner';
           seedboxHash?: string;
           seedboxCleanup?: 'keep_seeding' | 'delete_after';
+          seedboxRatioLimit?: number | null;
           seedboxSelectedPaths?: string[];
           torrentIsPrivate?: boolean;
+          torrentTrackerTier?: 'private' | 'registered' | 'public';
         }>;
         presetId?: string;
         presetName?: string;
@@ -2296,8 +2316,11 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           relPaths: Set<string>;
           totalBytes: number;
           isPrivateHint: boolean;
+          trackerTierHint?: 'private' | 'registered' | 'public';
+          ratioLimit?: number | null;
           cleanup: 'keep_seeding' | 'delete_after';
           isSeedboxOnly: boolean;
+          leaderIdx: number;
         }
       >();
       const itemGroupKey = new Map<number, string>();
@@ -2325,6 +2348,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           const defClean = it.torrentIsPrivate
             ? appSettings.seedboxDefaultPrivateCleanup
             : appSettings.seedboxDefaultPublicCleanup;
+          const cleanRatio =
+            typeof it.seedboxRatioLimit === 'number' && Number.isFinite(it.seedboxRatioLimit)
+              ? it.seedboxRatioLimit
+              : null;
           grp = {
             sourceUrl: srcUrl,
             infoHash: rawHash || null,
@@ -2334,8 +2361,11 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             relPaths: new Set<string>(),
             totalBytes: 0,
             isPrivateHint: Boolean(it.torrentIsPrivate),
+            trackerTierHint: it.torrentTrackerTier,
+            ratioLimit: cleanRatio,
             cleanup: it.seedboxCleanup === 'delete_after' || it.seedboxCleanup === 'keep_seeding' ? it.seedboxCleanup : defClean,
             isSeedboxOnly: isSbUri,
+            leaderIdx: idx,
           };
           sbGroupMap.set(gKey, grp);
         }
@@ -2378,6 +2408,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             wantedRelPaths: grp.wantsAll ? null : grp.relPaths.size > 0 ? grp.relPaths : null,
             selectedBytes: grp.totalBytes > 0 ? grp.totalBytes : null,
             isPrivateHint: grp.isPrivateHint,
+            trackerTierHint: grp.trackerTierHint,
+            ratioLimit: grp.ratioLimit,
+            isMultiFileHint: grp.ids.size > 1 || grp.relPaths.size > 1,
             cleanup: grp.cleanup,
             settings: appSettings,
           });
@@ -2534,7 +2567,18 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             delivery,
             tg_meta: itemConfig.tgMeta || null,
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
-            ...(staged && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
+            ...(staged && runnerSeedbox
+              ? {
+                  seedbox: {
+                    ...runnerSeedbox,
+                    tracker_tier: staged.trackerTier,
+                    public_auto_upload: Boolean(
+                      staged.publicAutoUpload && gKey && sbGroupMap.get(gKey)?.leaderIdx === itemIdx,
+                    ),
+                    initial_up_limit_bytes: staged.initialUpLimitBytes,
+                  },
+                }
+              : {}),
           },
           env.PAYLOAD_SECRET,
         );

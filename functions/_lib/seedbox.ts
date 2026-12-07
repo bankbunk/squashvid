@@ -3,6 +3,11 @@ import { safeJsonParse } from './env.ts';
 import { getAppSettings, saveSettingKey } from './db.ts';
 import { fromBase64, toBase64 } from './crypto.ts';
 import { VIDEO_EXTENSIONS } from '../../shared/presets.ts';
+import {
+  classifyTorrentTrackers,
+  extractMagnetTrackers,
+  type TorrentTrackerClassification,
+} from '../../shared/bencode.ts';
 import type {
   AppSettings,
   InspectedFileItem,
@@ -10,6 +15,7 @@ import type {
   SeedboxHealth,
   SeedboxMatchInfo,
   SeedboxTorrentSummary,
+  TorrentTrackerTier,
 } from '../../shared/types.ts';
 
 const GIB = 1024 ** 3;
@@ -65,6 +71,9 @@ export interface RunnerSeedboxPayload {
   ftp_user?: string;
   ftp_pass?: string;
   root_strip: string;
+  public_auto_upload?: boolean;
+  tracker_tier?: TorrentTrackerTier;
+  initial_up_limit_bytes?: number;
 }
 
 export function getSeedboxConfig(env: Env): SeedboxConfig | null {
@@ -318,6 +327,8 @@ interface QbtRawTorrent {
   completion_on?: number;
   category?: string;
   tags?: string;
+  tracker?: string;
+  seq_dl?: boolean;
   is_private?: boolean | null;
   save_path?: string;
 }
@@ -333,6 +344,7 @@ interface QbtRawFile {
 function mapRawTorrent(hashKey: string, t: QbtRawTorrent): SeedboxTorrentSummary {
   const hash = (t.hash || hashKey || '').trim().toLowerCase();
   const tags = parseTags(t.tags);
+  const cls = classifyTorrentTrackers(Boolean(t.is_private), t.tracker ? [String(t.tracker)] : []);
   return {
     hash,
     name: String(t.name || hash || 'Torrent'),
@@ -352,7 +364,9 @@ function mapRawTorrent(hashKey: string, t: QbtRawTorrent): SeedboxTorrentSummary
     completionOn: Number(t.completion_on || 0),
     category: String(t.category || ''),
     tags,
-    isPrivate: Boolean(t.is_private),
+    isPrivate: cls.isRatioTracked,
+    trackerTier: cls.tier,
+    trackerLabel: cls.trackerLabel,
     isSquashOwned: tags.includes(SQUASH_AUTO_TAG),
     savePath: String(t.save_path || ''),
   };
@@ -487,6 +501,8 @@ export async function findSeedboxTorrentByHash(
       state: mapped.state,
       sizeBytes: mapped.sizeBytes,
       isPrivate: mapped.isPrivate,
+      trackerTier: mapped.trackerTier,
+      trackerLabel: mapped.trackerLabel,
       isSquashOwned: mapped.isSquashOwned,
     };
   } catch {
@@ -528,40 +544,44 @@ function mapQbtFilesToInspected(
   return out;
 }
 
-async function detectQbtTorrentPrivate(
+async function detectQbtTorrentClassification(
   cfg: SeedboxConfig,
   hash: string,
   infoRaw: QbtRawTorrent,
   timeoutMs = 5000,
-): Promise<boolean> {
-  if (typeof infoRaw.is_private === 'boolean') return infoRaw.is_private;
-  try {
-    const props = await qbtJson<{ is_private?: boolean }>(
+): Promise<TorrentTrackerClassification> {
+  let isPrivateFlag = infoRaw.is_private === true;
+  let comment = '';
+  const trackerUrls: string[] = [];
+  if (infoRaw.tracker) trackerUrls.push(String(infoRaw.tracker));
+
+  const [props, trs] = await Promise.all([
+    qbtJson<{ is_private?: boolean; comment?: string }>(
       cfg,
       `/api/v2/torrents/properties?hash=${encodeURIComponent(hash)}`,
       {},
       timeoutMs,
-    );
-    if (typeof props?.is_private === 'boolean') return props.is_private;
-  } catch {
-    // fall through
-  }
-  try {
-    const trs = await qbtJson<Array<{ url?: string; status?: number; msg?: string }>>(
+    ).catch(() => null),
+    qbtJson<Array<{ url?: string; status?: number; msg?: string }>>(
       cfg,
       `/api/v2/torrents/trackers?hash=${encodeURIComponent(hash)}`,
       {},
       timeoutMs,
-    );
-    for (const tr of trs || []) {
-      const u = String(tr.url || '');
-      const m = String(tr.msg || '').toLowerCase();
-      if (u.startsWith('**') && m.includes('private')) return true;
+    ).catch(() => []),
+  ]);
+
+  if (typeof props?.is_private === 'boolean') isPrivateFlag = props.is_private;
+  if (props?.comment) comment = String(props.comment);
+  for (const tr of trs || []) {
+    const u = String(tr.url || '').trim();
+    const m = String(tr.msg || '').toLowerCase();
+    if (u.startsWith('**')) {
+      if (m.includes('private')) isPrivateFlag = true;
+    } else if (u) {
+      trackerUrls.push(u);
     }
-  } catch {
-    // ignore
   }
-  return false;
+  return classifyTorrentTrackers(isPrivateFlag, trackerUrls, { comment });
 }
 
 export async function getSeedboxTorrentFiles(
@@ -579,8 +599,13 @@ export async function getSeedboxTorrentFiles(
   ]);
   const raw = Array.isArray(infoArr) ? infoArr[0] : null;
   if (!raw) return null;
-  const isPrivate = await detectQbtTorrentPrivate(cfg, clean, raw, 5000);
-  const torrent = { ...mapRawTorrent(clean, raw), isPrivate };
+  const cls = await detectQbtTorrentClassification(cfg, clean, raw, 5000);
+  const torrent: SeedboxTorrentSummary = {
+    ...mapRawTorrent(clean, raw),
+    isPrivate: cls.isRatioTracked,
+    trackerTier: cls.tier,
+    trackerLabel: cls.trackerLabel,
+  };
   const files = mapQbtFilesToInspected(torrent.name, qFiles || []);
   return { torrent, files };
 }
@@ -708,6 +733,8 @@ export interface SeedboxMagnetInspectResult {
   totalSizeBytes?: number;
   torrentB64?: string | null;
   isPrivate?: boolean;
+  trackerTier?: TorrentTrackerTier;
+  trackerLabel?: string | null;
   alreadyOnSeedbox?: boolean;
 }
 
@@ -721,7 +748,7 @@ async function exportAndBuildMagnetResult(
   const title = String(infoRaw.name || 'Torrent');
   const files = mapQbtFilesToInspected(title, qFiles, isExisting);
   const totalSizeBytes = files.reduce((a, f) => a + (f.sizeBytes || 0), 0);
-  const isPrivate = await detectQbtTorrentPrivate(cfg, hash, infoRaw, 4000);
+  const cls = await detectQbtTorrentClassification(cfg, hash, infoRaw, 4000);
   let torrentB64: string | null = null;
   try {
     const exp = await qbtFetch(cfg, `/api/v2/torrents/export?hash=${encodeURIComponent(hash)}`, {}, 8000);
@@ -754,7 +781,9 @@ async function exportAndBuildMagnetResult(
     files,
     totalSizeBytes,
     torrentB64,
-    isPrivate,
+    isPrivate: cls.isRatioTracked,
+    trackerTier: cls.tier,
+    trackerLabel: cls.trackerLabel,
     alreadyOnSeedbox: isExisting,
   };
 }
@@ -892,6 +921,9 @@ export interface StageTorrentParams {
   wantedRelPaths?: Set<string> | null; // normalized relative paths for path-first matching
   selectedBytes?: number | null;
   isPrivateHint?: boolean;
+  trackerTierHint?: TorrentTrackerTier;
+  ratioLimit?: number | null; // >0 custom, -1 unlimited, null/undefined = Settings default
+  isMultiFileHint?: boolean;
   cleanup: SeedboxCleanupPolicy;
   settings: AppSettings;
 }
@@ -902,6 +934,91 @@ export interface StagedSeedboxResult {
   seedboxOwned: boolean;
   alreadyPresent: boolean;
   isPrivate: boolean;
+  trackerTier: TorrentTrackerTier;
+  trackerLabel: string | null;
+  publicAutoUpload: boolean;
+  initialUpLimitBytes: number;
+}
+
+function resolvePublicUploadPolicy(settings: AppSettings): { upLimitBytes: number; autoUpload: boolean } {
+  const raw = typeof settings.seedboxPublicUploadLimitKbps === 'number' ? settings.seedboxPublicUploadLimitKbps : -1;
+  if (raw < 0) return { upLimitBytes: 51_200, autoUpload: true }; // Auto: start at 50 KB/s + safe smart boost on rare swarms
+  if (raw === 0) return { upLimitBytes: 0, autoUpload: false }; // Normal qBt global cap
+  return { upLimitBytes: Math.max(5_120, Math.round(raw * 1024)), autoUpload: false };
+}
+
+function resolvePrivateRatioString(ratioOverride: number | null | undefined, settings: AppSettings): string {
+  if (typeof ratioOverride === 'number' && Number.isFinite(ratioOverride)) {
+    if (ratioOverride < 0) return '-1'; // Unlimited
+    if (ratioOverride > 0) return String(Math.min(50, Math.round(ratioOverride * 100) / 100));
+  }
+  return settings.seedboxPrivateMaxRatio > 0 ? String(settings.seedboxPrivateMaxRatio) : '-2';
+}
+
+async function applySeedboxTorrentPolicy(
+  cfg: SeedboxConfig,
+  hash: string,
+  infoRaw: QbtRawTorrent,
+  wantedCount: number,
+  cls: TorrentTrackerClassification,
+  ratioOverride: number | null | undefined,
+  settings: AppSettings,
+): Promise<{ publicAutoUpload: boolean; initialUpLimitBytes: number }> {
+  const isPublic = cls.tier === 'public';
+  const pubPol = resolvePublicUploadPolicy(settings);
+  const ratioLimit = isPublic ? '0' : resolvePrivateRatioString(ratioOverride, settings);
+  const seedingTimeLimit = isPublic ? '0' : '-2';
+  const shareLimitAction = isPublic ? 'Stop' : 'Default';
+  const upLimit = isPublic ? pubPol.upLimitBytes : 0;
+  const wantSeq = isPublic && settings.seedboxPublicSequential !== false && wantedCount > 1;
+  const curSeq = Boolean(infoRaw.seq_dl);
+  const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+
+  const tasks: Promise<unknown>[] = [
+    qbtFetch(
+      cfg,
+      '/api/v2/torrents/setShareLimits',
+      {
+        method: 'POST',
+        headers,
+        body: new URLSearchParams({
+          hashes: hash,
+          ratioLimit,
+          seedingTimeLimit,
+          inactiveSeedingTimeLimit: '-2',
+          shareLimitAction,
+        }).toString(),
+      },
+      6000,
+    ).catch(() => {}),
+    qbtFetch(
+      cfg,
+      '/api/v2/torrents/setUploadLimit',
+      {
+        method: 'POST',
+        headers,
+        body: new URLSearchParams({ hashes: hash, limit: String(upLimit) }).toString(),
+      },
+      6000,
+    ).catch(() => {}),
+  ];
+
+  if (wantSeq !== curSeq) {
+    tasks.push(
+      qbtFetch(
+        cfg,
+        '/api/v2/torrents/toggleSequentialDownload',
+        { method: 'POST', headers, body: new URLSearchParams({ hashes: hash }).toString() },
+        6000,
+      ).catch(() => {}),
+    );
+  }
+
+  await Promise.all(tasks);
+  return {
+    publicAutoUpload: isPublic && pubPol.autoUpload,
+    initialUpLimitBytes: upLimit,
+  };
 }
 
 export async function stageTorrentOnSeedbox(
@@ -1003,7 +1120,7 @@ export async function stageTorrentOnSeedbox(
   if (existing && knownHash) {
     const tags = parseTags(existing.tags);
     const seedboxOwned = tags.includes(SQUASH_AUTO_TAG);
-    const isPrivate = await detectQbtTorrentPrivate(cfg, knownHash, existing, 5000);
+    const cls = await detectQbtTorrentClassification(cfg, knownHash, existing, 5000);
     const qFiles = await qbtJson<QbtRawFile[]>(
       cfg,
       `/api/v2/torrents/files?hash=${encodeURIComponent(knownHash)}`,
@@ -1052,12 +1169,17 @@ export async function stageTorrentOnSeedbox(
       }
     }
 
+    const pubPol = resolvePublicUploadPolicy(params.settings);
     return {
       hash: knownHash,
       savePath: String(existing.save_path || ''),
       seedboxOwned,
       alreadyPresent: true,
-      isPrivate,
+      isPrivate: cls.isRatioTracked,
+      trackerTier: cls.tier,
+      trackerLabel: cls.trackerLabel,
+      publicAutoUpload: seedboxOwned && cls.tier === 'public' && pubPol.autoUpload,
+      initialUpLimitBytes: seedboxOwned && cls.tier === 'public' ? pubPol.upLimitBytes : 0,
     };
   }
 
@@ -1082,20 +1204,34 @@ export async function stageTorrentOnSeedbox(
 
   // Add torrent to qBittorrent (stopped=true for .torrent so unwanted files never download!)
   const fd = new FormData();
-  const isPrivateHint = Boolean(params.isPrivateHint);
-  const ratioLim = isPrivateHint
-    ? params.settings.seedboxPrivateMaxRatio > 0
-      ? String(params.settings.seedboxPrivateMaxRatio)
-      : '-2'
-    : params.cleanup === 'delete_after'
-      ? '0'
-      : '1';
+  const magCls = params.sourceUrl.toLowerCase().startsWith('magnet:')
+    ? classifyTorrentTrackers(Boolean(params.isPrivateHint), extractMagnetTrackers(params.sourceUrl))
+    : null;
+  const initialTier: TorrentTrackerTier =
+    params.trackerTierHint ||
+    (params.isPrivateHint ? 'private' : magCls ? magCls.tier : 'public');
+  const initialIsPublic = initialTier === 'public';
+  const pubPol = resolvePublicUploadPolicy(params.settings);
+  const ratioLim = initialIsPublic ? '0' : resolvePrivateRatioString(params.ratioLimit, params.settings);
+  const initWantMulti = Boolean(
+    params.isMultiFileHint ||
+      (params.wantedIds1Based && params.wantedIds1Based.size > 1) ||
+      (params.wantedRelPaths && params.wantedRelPaths.size > 1),
+  );
 
   fd.append('tags', SQUASH_AUTO_TAG);
   fd.append('category', SQUASH_CATEGORY);
   fd.append('autoTMM', 'false');
   fd.append('contentLayout', 'Original');
   fd.append('ratioLimit', ratioLim);
+  fd.append('seedingTimeLimit', initialIsPublic ? '0' : '-2');
+  fd.append('shareLimitAction', initialIsPublic ? 'Stop' : 'Default');
+  if (initialIsPublic && pubPol.upLimitBytes > 0) {
+    fd.append('upLimit', String(pubPol.upLimitBytes));
+  }
+  if (initialIsPublic && params.settings.seedboxPublicSequential !== false && initWantMulti) {
+    fd.append('sequentialDownload', 'true');
+  }
 
   const hasTorrentBytes = Boolean(params.torrentB64);
   if (hasTorrentBytes && params.torrentB64) {
@@ -1147,23 +1283,44 @@ export async function stageTorrentOnSeedbox(
     throw new Error('Torrent was added to Seedbox but hash did not appear in time.');
   }
 
+  let wantedCount = qFiles.length;
   if (qFiles.length > 1 && (params.wantedIds1Based || (params.wantedRelPaths && params.wantedRelPaths.size > 0))) {
     const { wanted, unwanted } = resolveWantedIndices(qFiles);
+    wantedCount = wanted.length || qFiles.length;
     if (unwanted.length > 0 && wanted.length > 0) {
       await setQbtFilePrio(cfg, knownHash, unwanted, 0);
       await setQbtFilePrio(cfg, knownHash, wanted, 1);
     }
   }
 
+  // Re-classify after metadata/trackers resolve (essential for magnets!) and enforce exact policy BEFORE starting!
+  const fallbackCls: TorrentTrackerClassification = {
+    tier: initialTier,
+    isRatioTracked: initialTier !== 'public',
+    trackerLabel: magCls?.trackerLabel ?? null,
+  };
+  const cls = await detectQbtTorrentClassification(cfg, knownHash, addedInfo, 4000).catch(() => fallbackCls);
+  const applied = await applySeedboxTorrentPolicy(
+    cfg,
+    knownHash,
+    addedInfo,
+    wantedCount,
+    cls,
+    params.ratioLimit,
+    params.settings,
+  );
   await startOrResumeQbt(cfg, knownHash);
-  const isPrivate = await detectQbtTorrentPrivate(cfg, knownHash, addedInfo, 4000).catch(() => isPrivateHint);
 
   return {
     hash: knownHash,
     savePath: String(addedInfo.save_path || ''),
     seedboxOwned: true,
     alreadyPresent: false,
-    isPrivate,
+    isPrivate: cls.isRatioTracked,
+    trackerTier: cls.tier,
+    trackerLabel: cls.trackerLabel,
+    publicAutoUpload: applied.publicAutoUpload,
+    initialUpLimitBytes: applied.initialUpLimitBytes,
   };
 }
 

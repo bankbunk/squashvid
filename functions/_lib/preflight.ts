@@ -1,7 +1,7 @@
 import type { Env } from './env.ts';
 import type { InspectedFileItem, PreflightItemResult, SourceType } from '../../shared/types.ts';
 import { ARCHIVE_EXTENSIONS, VIDEO_EXTENSIONS } from '../../shared/presets.ts';
-import { computeTorrentInfoHash, parseTorrentBytes } from '../../shared/bencode.ts';
+import { classifyTorrentTrackers, computeTorrentInfoHash, extractMagnetTrackers, parseTorrentBytes } from '../../shared/bencode.ts';
 import { isAllowedHttpUrl, nowIso, randomId } from './env.ts';
 import { sha256Hex, toBase64 } from './crypto.ts';
 
@@ -235,10 +235,14 @@ export async function runPreflightForUrl(
         status: 'error', message: 'Invalid magnet URI (missing btih info-hash)', duplicateJob,
       };
     }
+    const magCls = classifyTorrentTrackers(false, extractMagnetTrackers(trimmed));
     return {
       url: rawUrl, normalizedUrl: trimmed, sourceType: 'magnet',
       status: 'unverified',
       filename: dn,
+      isPrivate: magCls.isRatioTracked,
+      trackerTier: magCls.tier,
+      trackerLabel: magCls.trackerLabel,
       needsRemoteInspect: true,
       message: 'Valid magnet — use Remote Inspect to pick files (0 idle min) or dispatch full torrent.',
       duplicateJob,
@@ -317,7 +321,9 @@ export async function runPreflightForUrl(
         sizeBytes: parsed.totalSizeBytes,
         files: parsed.files,
         infoHash,
-        isPrivate: parsed.isPrivate,
+        isPrivate: parsed.isRatioTracked,
+        trackerTier: parsed.trackerTier,
+        trackerLabel: parsed.trackerLabel,
         inspectionId: inspId,
         ...df,
         message: df.exceedsRunnerDisk

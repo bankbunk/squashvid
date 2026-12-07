@@ -17,6 +17,7 @@ import type {
   TelegramAllowedUser,
   TelegramBotStatus,
   TelegramInboxItem,
+  TorrentTrackerTier,
 } from '@shared/types.ts';
 
 export class ApiError extends Error {
@@ -115,6 +116,8 @@ export interface InspectionResponse {
   info_hash?: string | null;
   already_done_count?: number;
   is_private?: boolean;
+  tracker_tier?: TorrentTrackerTier;
+  tracker_label?: string | null;
   tracker_count?: number;
   is_v2_only?: boolean;
   seedbox_match?: SeedboxMatchInfo | null;
@@ -224,8 +227,10 @@ export const api = {
       torrentEngine?: 'seedbox' | 'runner';
       seedboxHash?: string;
       seedboxCleanup?: 'keep_seeding' | 'delete_after';
+      seedboxRatioLimit?: number | null;
       seedboxSelectedPaths?: string[];
       torrentIsPrivate?: boolean;
+      torrentTrackerTier?: TorrentTrackerTier;
     }>;
     presetId: string;
     presetName: string;

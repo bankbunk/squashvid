@@ -972,6 +972,8 @@ export async function dispatchTelegramInbox(
         try {
           let tb64: string | null = null;
           let isPrivHint = false;
+          let tierHint: 'private' | 'registered' | 'public' | undefined;
+          let isMultiHint = false;
           if (item.inspection_id) {
             const iRow = await env.DB.prepare('SELECT torrent_b64 FROM inspections WHERE id = ?')
               .bind(item.inspection_id)
@@ -980,7 +982,10 @@ export async function dispatchTelegramInbox(
             if (tb64) {
               try {
                 const rawB = Uint8Array.from(atob(tb64), (c) => c.charCodeAt(0));
-                isPrivHint = parseTorrentBytes(rawB).isPrivate;
+                const parsedT = parseTorrentBytes(rawB);
+                isPrivHint = parsedT.isRatioTracked;
+                tierHint = parsedT.trackerTier;
+                isMultiHint = parsedT.files.length > 1;
               } catch { /* ignore */ }
             }
           }
@@ -993,6 +998,8 @@ export async function dispatchTelegramInbox(
             wantedIds1Based: null,
             selectedBytes: needBytes || null,
             isPrivateHint: isPrivHint,
+            trackerTierHint: tierHint,
+            isMultiFileHint: isMultiHint,
             cleanup: defClean,
             settings: appSettings,
           });
@@ -1082,7 +1089,16 @@ export async function dispatchTelegramInbox(
         delivery,
         tg_meta: tgMeta || null,
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
-        ...(stagedSb && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
+        ...(stagedSb && runnerSeedbox
+          ? {
+              seedbox: {
+                ...runnerSeedbox,
+                tracker_tier: stagedSb.trackerTier,
+                public_auto_upload: stagedSb.publicAutoUpload,
+                initial_up_limit_bytes: stagedSb.initialUpLimitBytes,
+              },
+            }
+          : {}),
       },
       env.PAYLOAD_SECRET,
     );

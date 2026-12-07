@@ -232,6 +232,18 @@ export function SeedboxPicker({
                           partial
                         </span>
                       ) : null}
+                      {t.trackerTier === 'registered' || t.trackerTier === 'private' ? (
+                        <span
+                          className="badge amber"
+                          title={
+                            t.trackerTier === 'registered'
+                              ? `Passkey-registered tracker${t.trackerLabel ? ` (${t.trackerLabel})` : ''} · ratio protected`
+                              : 'Private tracker · ratio protected'
+                          }
+                        >
+                          {t.trackerLabel || (t.trackerTier === 'private' ? 'private' : 'registered')}
+                        </span>
+                      ) : null}
                       {t.ratio > 0 ? (
                         <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
                           ratio {t.ratio.toFixed(2)}

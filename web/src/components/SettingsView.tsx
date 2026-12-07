@@ -442,6 +442,39 @@ export function SettingsView({
                   />
                 </div>
               </div>
+              <div className="form-grid-2">
+                <div className="field">
+                  <label htmlFor="set-sb-pub-ul" className="field-label">
+                    Public Torrent Upload Cap (During Download)
+                    <span className="field-hint">Stops at 0× after 100%</span>
+                  </label>
+                  <select
+                    id="set-sb-pub-ul"
+                    className="select"
+                    value={String(draft.seedboxPublicUploadLimitKbps ?? -1)}
+                    onChange={(e) => setDraft({ ...draft, seedboxPublicUploadLimitKbps: Number(e.target.value) })}
+                  >
+                    <option value="-1">Auto (50 KB/s · smart boost on rare swarms)</option>
+                    <option value="15">Strict (15 KB/s fixed)</option>
+                    <option value="50">Low (50 KB/s fixed)</option>
+                    <option value="150">Moderate (150 KB/s fixed)</option>
+                    <option value="0">Normal (qBittorrent default)</option>
+                  </select>
+                </div>
+                <div className="field" style={{ justifyContent: 'center' }}>
+                  <label className="check-row" style={{ marginTop: 14 }}>
+                    <input
+                      type="checkbox"
+                      checked={draft.seedboxPublicSequential !== false}
+                      onChange={(e) => setDraft({ ...draft, seedboxPublicSequential: e.target.checked })}
+                    />
+                    <span>
+                      Sequential download on multi-file public packs
+                      <span className="check-sub">Finishes Video #1 first so encoding starts right away (kept off on Private &amp; Registered trackers for best ratio)</span>
+                    </span>
+                  </label>
+                </div>
+              </div>
             </div>
           ) : null}
         </div>
