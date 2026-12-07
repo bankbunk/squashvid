@@ -23,7 +23,6 @@ import {
   X,
   RotateCcw,
   Send,
-  Shield,
 } from 'lucide-react';
 import {
   BUILTIN_PRESETS,
@@ -101,6 +100,58 @@ interface UrlTorrentOpts {
   ratioLimit?: number | null;
 }
 
+// Only the 4 FFmpeg encoding tabs define an Encoding Preset.
+// Delivery & Auth fields (destination, WARP, overLimitPolicy, cookies, referer, etc.)
+// are strictly independent so changing them never deselects a preset and switching presets never wipes them.
+const PRESET_ENCODING_KEYS: ReadonlyArray<keyof EncoderConfig> = [
+  'videoCodec',
+  'bitDepth',
+  'rateControl',
+  'crf',
+  'bitrateKbps',
+  'twoPass',
+  'targetSizeMb',
+  'encoderPreset',
+  'aqDarkBias',
+  'av1FilmGrain',
+  'encoderProfile',
+  'encoderLevel',
+  'container',
+  'faststart',
+  'extraVideoArgs',
+  'maxResolution',
+  'maxFps',
+  'fpsMode',
+  'denoise',
+  'deinterlace',
+  'trimStart',
+  'trimEnd',
+  'audioCodec',
+  'audioBitrateKbps',
+  'audioCopyIfSmaller',
+  'audioSampleRate',
+  'audioNormalize',
+  'keepSubtitles',
+  'embedYtdlpSubs',
+  'keepChapters',
+  'keepMetadata',
+  'sponsorBlock',
+];
+const PRESET_ENCODING_KEY_SET = new Set<string>(PRESET_ENCODING_KEYS);
+
+function encodingMatchesPreset(cfg: EncoderConfig, presetCfg: EncoderConfig): boolean {
+  for (const k of PRESET_ENCODING_KEYS) {
+    const a = cfg[k];
+    const b = presetCfg[k];
+    if (k === 'av1FilmGrain') {
+      if ((Number(a) || 0) !== (Number(b) || 0)) return false;
+      continue;
+    }
+    if (a !== b) return false;
+  }
+  return true;
+}
+
 function isDiscFolderTorrent(files: InspectedFileItem[]): boolean {
   return files.some((f) => /(?:^|\/)(?:VIDEO_TS|BDMV)(?:\/|$)/i.test(f.path || f.relPath || ''));
 }
@@ -170,6 +221,7 @@ export function ComposerView({
   const [tgEditId, setTgEditId] = useState<string | null>(null);
   const [tgEditDraft, setTgEditDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const autoInspectedMagnetsRef = useRef<Set<string>>(new Set());
 
   async function refreshTgInbox(silent = true) {
     if (!silent) setTgLoading(true);
@@ -311,6 +363,7 @@ export function ComposerView({
     if (!parsedUrls.length) {
       setPreflights([]);
       setLastCheckedKey('');
+      autoInspectedMagnetsRef.current.clear();
       return;
     }
     const key = parsedUrls.join('\n') + '|' + state.config.sourceOverride;
@@ -325,7 +378,7 @@ export function ComposerView({
   // Poll any active remote inspections (magnet DHT / yt-dlp playlist)
   useEffect(() => {
     const pending = Object.entries(remoteInspections).filter(
-      ([, v]) => v.status === 'queued' || v.status === 'running',
+      ([, v]) => Boolean(v.id) && (v.status === 'queued' || v.status === 'running'),
     );
     if (!pending.length) return;
     const timer = setInterval(async () => {
@@ -494,33 +547,48 @@ export function ComposerView({
     notify(`Loaded "${torrent.name}" from ${seedboxLabel} (${partNote}${doneSuffix})`, 'ok');
   }
 
+  // Auto-inspect pasted magnets via Giga-Rapid (0 GitHub Actions runs, 0 B downloaded) whenever Seedbox is online!
+  useEffect(() => {
+    if (!seedboxOk) return;
+    for (const pf of preflights) {
+      if (pf.sourceType !== 'magnet' || pf.status === 'error' || !pf.needsRemoteInspect) continue;
+      if (remoteInspections[pf.normalizedUrl] || autoInspectedMagnetsRef.current.has(pf.normalizedUrl)) continue;
+      autoInspectedMagnetsRef.current.add(pf.normalizedUrl);
+      void triggerRemoteInspect(pf.normalizedUrl, 'magnet', true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preflights, seedboxOk]);
+
   const allPresets = useMemo(() => [...BUILTIN_PRESETS, ...customPresets], [customPresets]);
   const activePreset = useMemo(() => allPresets.find((p) => p.id === state.presetId), [allPresets, state.presetId]);
 
   function updateConfig(patch: Partial<EncoderConfig>) {
+    const nextConfig: EncoderConfig = { ...state.config, ...patch };
+    const touchesEncoding = Object.keys(patch).some((k) => PRESET_ENCODING_KEY_SET.has(k));
+    if (!touchesEncoding) {
+      onStateChange({
+        ...state,
+        config: nextConfig,
+      });
+      return;
+    }
+    const matched = allPresets.find((p) => encodingMatchesPreset(nextConfig, p.config));
     onStateChange({
       ...state,
-      presetId: 'custom',
-      config: { ...state.config, ...patch },
+      presetId: matched ? matched.id : 'custom',
+      config: nextConfig,
     });
   }
 
   function applyPreset(p: PresetDefinition) {
+    const nextConfig: EncoderConfig = { ...state.config };
+    for (const k of PRESET_ENCODING_KEYS) {
+      (nextConfig as unknown as Record<string, unknown>)[k] = p.config[k];
+    }
     onStateChange({
       ...state,
       presetId: p.id,
-      config: {
-        ...p.config,
-        // Preserve per-session delivery preferences the user set
-        referer: state.config.referer,
-        userAgent: state.config.userAgent,
-        customName: state.config.customName,
-        fallbackToRelease: state.config.fallbackToRelease,
-        neverInflate: state.config.neverInflate,
-        autoFitTimeout: state.config.autoFitTimeout,
-        overLimitPolicy: state.config.overLimitPolicy,
-        torrentWarp: state.config.torrentWarp,
-      },
+      config: nextConfig,
     });
   }
 
@@ -608,7 +676,20 @@ export function ComposerView({
     }
   }
 
-  async function triggerRemoteInspect(url: string, sourceType: SourceType) {
+  async function triggerRemoteInspect(url: string, sourceType: SourceType, silentStart = false) {
+    const viaSb = seedboxOk && sourceType === 'magnet';
+    // Show immediate live spinner while Giga-Rapid resolves magnet metadata (~3-8s, 0 Actions runs)
+    setRemoteInspections((prev) => ({
+      ...prev,
+      [url]: {
+        id: '',
+        source_url: url,
+        source_type: sourceType,
+        title: viaSb ? `Fetching file list on ${seedboxLabel}…` : 'Resolving metadata…',
+        status: 'running',
+        files: [],
+      },
+    }));
     try {
       const res = await api.startRemoteInspect({
         url,
@@ -621,7 +702,7 @@ export function ComposerView({
         setRemoteInspections((prev) => ({ ...prev, [url]: res.inspection! }));
         applyReadyInspection(url, res.inspection);
         const doneNote = res.inspection.already_done_count ? ` · ${res.inspection.already_done_count} already done` : '';
-        notify(`Inspected "${res.inspection.title}" via ${seedboxLabel} · ${res.inspection.files.length} file(s)${doneNote} (0 Actions min)`, 'ok');
+        notify(`Loaded "${res.inspection.title}" via ${seedboxLabel} · ${res.inspection.files.length} file(s)${doneNote}`, 'ok');
         return;
       }
       setRemoteInspections((prev) => ({
@@ -630,19 +711,28 @@ export function ComposerView({
           id: res.id,
           source_url: url,
           source_type: sourceType,
-          title: res.via === 'seedbox' ? `Resolving metadata on ${seedboxLabel}…` : 'Resolving metadata…',
+          title: res.via === 'seedbox' ? `Fetching file list on ${seedboxLabel}…` : 'Resolving metadata…',
           status: res.status === 'running' ? 'running' : 'queued',
           files: [],
         },
       }));
-      notify(
-        res.via === 'seedbox'
-          ? `Fetching magnet metadata via ${seedboxLabel} (0 Actions min)…`
-          : 'Remote inspect started (~20–60s, exits immediately — 0 idle min)',
-        'info',
-      );
+      if (!silentStart) {
+        notify(
+          res.via === 'seedbox'
+            ? `Fetching magnet metadata on ${seedboxLabel} (0 GitHub Actions runs)…`
+            : 'Remote inspect started (~20–60s, exits immediately — 0 idle min)',
+          'info',
+        );
+      }
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to launch remote inspect', 'err');
+      setRemoteInspections((prev) => {
+        const next = { ...prev };
+        delete next[url];
+        return next;
+      });
+      if (!silentStart) {
+        notify(err instanceof Error ? err.message : 'Failed to inspect metadata', 'err');
+      }
     }
   }
 
@@ -1272,18 +1362,6 @@ export function ComposerView({
   const estBytes = estimateOutputSizeBytes(state.config, knownDur);
   const estMins = estimateEncodeMinutes(state.config, knownDur, runnerCores);
   const fitsBunkr = estBytes <= 1_950_000_000;
-  const hasTorrentSource =
-    localTorrents.length > 0 ||
-    state.config.sourceOverride === 'torrent' ||
-    state.config.sourceOverride === 'magnet' ||
-    parsedUrls.some((u) => /^magnet:/i.test(u) || /\.torrent(\?|$)/i.test(u)) ||
-    preflights.some((p) => p.sourceType === 'torrent' || p.sourceType === 'magnet');
-  const anyRunnerTorrent =
-    hasTorrentSource &&
-    (!seedboxOk ||
-      Object.values(seedboxDecisions).some((d) => d.engine === 'runner') ||
-      Object.keys(seedboxDecisions).length === 0);
-  const torrentWarpOn = state.config.torrentWarp !== false;
 
   return (
     <div className="stack-lg">
@@ -1683,18 +1761,31 @@ export function ComposerView({
                             ) : null}
                           </>
                         ) : null}
-                        {pf.needsRemoteInspect && rem?.status !== 'ready' ? (
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            disabled={Boolean(isInspecting)}
-                            onClick={() => void triggerRemoteInspect(pf.normalizedUrl, pf.sourceType)}
-                            title="Runs short inspect job (~30s) then exits with 0 idle minutes"
-                          >
-                            {isInspecting ? <Loader2 size={11} className="spin" /> : <Radar size={11} />}
-                            {isInspecting ? 'Inspecting…' : 'Remote Inspect'}
-                          </button>
-                        ) : null}
+                        {pf.needsRemoteInspect && rem?.status !== 'ready' ? (() => {
+                          const useSbInspect = seedboxOk && pf.sourceType === 'magnet';
+                          return (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              disabled={Boolean(isInspecting)}
+                              onClick={() => void triggerRemoteInspect(pf.normalizedUrl, pf.sourceType)}
+                              title={
+                                useSbInspect
+                                  ? `Fetches magnet file list directly via ${seedboxLabel} (0 GitHub Actions runs, 0 B downloaded)`
+                                  : 'Runs short inspect job (~30s) then exits with 0 idle minutes'
+                              }
+                            >
+                              {isInspecting ? <Loader2 size={11} className="spin" /> : <Radar size={11} />}
+                              {isInspecting
+                                ? useSbInspect
+                                  ? `Inspecting (${seedboxLabel})…`
+                                  : 'Inspecting…'
+                                : useSbInspect
+                                  ? `Inspect (${seedboxLabel})`
+                                  : 'Remote Inspect'}
+                            </button>
+                          );
+                        })() : null}
                         {pf.status === 'error' ? (
                           <label className="check-row" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
                             <input
@@ -1710,7 +1801,15 @@ export function ComposerView({
                       </div>
                     </div>
 
-                    <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{pf.message}</div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                      {pf.sourceType === 'magnet' && seedboxOk
+                        ? rem?.status === 'ready'
+                          ? `Loaded ${rem.files.length} file(s) via ${seedboxLabel} · 0 GitHub Actions runs used.`
+                          : isInspecting
+                            ? `Fetching magnet file list on ${seedboxLabel} (0 GitHub Actions runs, 0 B video downloaded)…`
+                            : `Valid magnet — inspect directly via ${seedboxLabel} (0 GitHub Actions runs) or dispatch full torrent.`
+                        : pf.message}
+                    </div>
 
                     {pf.duplicateJob ? (
                       <div className="alert warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
@@ -1955,47 +2054,6 @@ export function ComposerView({
               </div>
             );
           })}
-
-          {/* Contextual Cloudflare WARP toggle — shown only when at least one torrent downloads on GitHub Runner */}
-          {anyRunnerTorrent ? (
-            <div className={`warp-bar ${torrentWarpOn ? 'is-on' : ''}`}>
-              <label htmlFor="torrent-warp-switch" className="warp-bar-label">
-                <div className="row" style={{ gap: 9, minWidth: 0, flex: 1 }}>
-                  <Shield
-                    size={15}
-                    style={{ color: torrentWarpOn ? 'var(--accent-bright)' : 'var(--text-3)', flexShrink: 0 }}
-                  />
-                  <div style={{ minWidth: 0 }}>
-                    <div className="row-wrap" style={{ gap: 6 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-1)' }}>
-                        Cloudflare WARP Tunnel
-                      </span>
-                      <span className={`badge ${torrentWarpOn ? 'green' : ''}`}>
-                        {torrentWarpOn ? 'STRICT KILL-SWITCH' : 'Direct Azure'}
-                      </span>
-                    </div>
-                    <span className="check-sub">
-                      {torrentWarpOn
-                        ? 'Routes torrent traffic via Free Cloudflare WARP — auto-rotates keys on drop and never leaks to Direct Azure'
-                        : 'Direct GitHub Actions Azure network (no WARP tunnel — best only for clean public swarms)'}
-                    </span>
-                  </div>
-                </div>
-                <input
-                  id="torrent-warp-switch"
-                  type="checkbox"
-                  {...({ switch: '' } as Record<string, string>)}
-                  checked={torrentWarpOn}
-                  onChange={(e) =>
-                    onStateChange({
-                      ...state,
-                      config: { ...state.config, torrentWarp: e.target.checked },
-                    })
-                  }
-                />
-              </label>
-            </div>
-          ) : null}
         </div>
       </section>
 
@@ -2005,15 +2063,42 @@ export function ComposerView({
         if (allDirectLeech) {
           return (
             <section className="panel">
-              <div className="panel-head" style={{ borderBottom: 'none', flexWrap: 'wrap' }}>
+              <div className="panel-head" style={{ borderBottom: state.settingsExpanded ? undefined : 'none', flexWrap: 'wrap' }}>
                 <h2 className="panel-title">
                   Encoding Preset
                   <span className="badge amber">Skipped · Direct Leech (Raw)</span>
                 </h2>
-                <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                  Original files upload untouched — switch Mode back to Compress to adjust encoding
-                </span>
+                <div className="row-wrap" style={{ gap: 8 }}>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                    Original files upload untouched
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    aria-expanded={state.settingsExpanded}
+                    onClick={() =>
+                      onStateChange({
+                        ...state,
+                        activeSettingsTab: 'delivery',
+                        settingsExpanded: !state.settingsExpanded,
+                      })
+                    }
+                  >
+                    {state.settingsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    Delivery &amp; Auth
+                  </button>
+                </div>
               </div>
+              {state.settingsExpanded ? (
+                <EncoderTabs
+                  activeTab="delivery"
+                  onTabChange={(tab) => onStateChange({ ...state, activeSettingsTab: tab })}
+                  config={state.config}
+                  onChange={updateConfig}
+                  cookies={cookies}
+                  onCookiesChange={setCookies}
+                />
+              ) : null}
             </section>
           );
         }

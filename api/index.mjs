@@ -2563,7 +2563,7 @@ async function inspectMagnetViaSeedbox(env, magnetUri, timeoutMs = 15e3) {
     const existing = Array.isArray(existingArr) ? existingArr[0] : null;
     if (existing) {
       const isTemp = parseTags(existing.tags).includes(SQUASH_INSPECT_TAG);
-      if (existing.state !== "metaDL") {
+      if (!String(existing.state || "").toLowerCase().includes("metadl")) {
         const qFiles = await qbtJson(
           cfg,
           `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`,
@@ -2599,7 +2599,7 @@ async function inspectMagnetViaSeedbox(env, magnetUri, timeoutMs = 15e3) {
       ).catch(() => []);
       const cur = arr?.[0];
       if (!cur) continue;
-      if (cur.state !== "metaDL" && Number(cur.size || 0) > 0) {
+      if (!String(cur.state || "").toLowerCase().includes("metadl") && Number(cur.size || 0) > 0) {
         const qFiles = await qbtJson(
           cfg,
           `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`,
@@ -2632,7 +2632,7 @@ async function pollSeedboxMagnetInspection(env, magnetUri, cleanupIfPending = fa
     const cur = arr?.[0];
     if (!cur) return { status: "unavailable" };
     const isTemp = parseTags(cur.tags).includes(SQUASH_INSPECT_TAG);
-    if (cur.state !== "metaDL" && Number(cur.size || 0) > 0) {
+    if (!String(cur.state || "").toLowerCase().includes("metadl") && Number(cur.size || 0) > 0) {
       const qFiles = await qbtJson(
         cfg,
         `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`,

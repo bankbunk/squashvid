@@ -788,6 +788,9 @@ export function EncoderTabs({
           className="enc-panel"
         >
           <div className="enc-panel-inner stack-md">
+            <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+              Applies independently of your encoding preset — changing these keeps your active preset selected, and switching presets preserves these choices.
+            </div>
             <div className="form-grid-3">
               <div className="field">
                 <label htmlFor={`${baseId}-over`} className="field-label">If Output &gt; 1,950 MB (Bunkr / TG Limit)</label>
