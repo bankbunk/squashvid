@@ -667,10 +667,14 @@ function ghHeaders(env) {
 function repoBase(env) {
   return `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}`;
 }
+function isRunnerWorkflowName(name) {
+  const s = String(name || "").trim().toLowerCase();
+  return s === "runner" || s.includes("runner") || s.includes("compress");
+}
 async function dispatchCompressWorkflow(env, jobIds, maxParallel) {
   const clamped = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(maxParallel || MAX_PARALLEL_RUNNERS)));
   const matrix = { include: jobIds.map((job_id) => ({ job_id })) };
-  const res = await fetch(`${repoBase(env)}/actions/workflows/compress.yml/dispatches`, {
+  const res = await fetch(`${repoBase(env)}/actions/workflows/runner.yml/dispatches`, {
     method: "POST",
     headers: ghHeaders(env),
     body: JSON.stringify({
@@ -699,7 +703,7 @@ async function dispatchCompressWorkflow(env, jobIds, maxParallel) {
   return { runId: null, htmlUrl: null };
 }
 async function dispatchInspectWorkflow(env, inspectionId) {
-  const res = await fetch(`${repoBase(env)}/actions/workflows/inspect.yml/dispatches`, {
+  const res = await fetch(`${repoBase(env)}/actions/workflows/probe.yml/dispatches`, {
     method: "POST",
     headers: ghHeaders(env),
     body: JSON.stringify({
@@ -745,12 +749,13 @@ async function cancelWorkflowRun(env, runId) {
 }
 async function findWorkflowRunForOrphanJob(env, jobId, createdAtIso, claimedRunIds) {
   const runs = await listRecentRuns(env, 15).catch(() => []);
-  const compressRuns = runs.filter((r) => String(r.name || "").toLowerCase().includes("compress"));
-  const exactName = `Compress (${jobId})`;
+  const runnerRuns = runs.filter((r) => isRunnerWorkflowName(r.name));
+  const exactNew = `Runner (${jobId})`;
+  const exactOld = `Compress (${jobId})`;
   const jobMs = Date.parse(createdAtIso) || 0;
-  for (const run of compressRuns.slice(0, 8)) {
+  for (const run of runnerRuns.slice(0, 8)) {
     const ghJobs = await listWorkflowRunJobs(env, run.id).catch(() => []);
-    if (ghJobs.some((j) => j.name === exactName || j.name.includes(jobId))) {
+    if (ghJobs.some((j) => j.name === exactNew || j.name === exactOld || j.name.includes(jobId))) {
       return run;
     }
     if (ghJobs.length === 0 && !claimedRunIds.has(run.id) && jobMs > 0 && (run.status !== "completed" || run.conclusion === "startup_failure")) {
@@ -6611,7 +6616,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     );
     const recent = await listRecentRuns(env, 15).catch(() => []);
     for (const rr of recent) {
-      if (String(rr.name || "").toLowerCase().includes("compress") && ["queued", "in_progress", "waiting", "pending", "requested"].includes(rr.status)) {
+      if (isRunnerWorkflowName(rr.name) && ["queued", "in_progress", "waiting", "pending", "requested"].includes(rr.status)) {
         runIdSet.add(rr.id);
       }
     }
@@ -7364,8 +7369,9 @@ async function reconcileActiveJobs(env, opts) {
     return list;
   };
   const matchMatrixJob = (ghJobs, jobId) => {
-    const exact = `Compress (${jobId})`;
-    return ghJobs.find((j) => j.name === exact) || ghJobs.find((j) => j.name.includes(jobId)) || null;
+    const exactNew = `Runner (${jobId})`;
+    const exactOld = `Compress (${jobId})`;
+    return ghJobs.find((j) => j.name === exactNew || j.name === exactOld) || ghJobs.find((j) => j.name.includes(jobId)) || null;
   };
   const settleDeadJob = async (jobId, conclusion, durSec, directUrl, isMatrixJob) => {
     const finalStatus = conclusion === "cancelled" ? "cancelled" : "failed";

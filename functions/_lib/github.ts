@@ -20,6 +20,11 @@ export interface DispatchRunResult {
   htmlUrl: string | null;
 }
 
+export function isRunnerWorkflowName(name: string | null | undefined): boolean {
+  const s = String(name || '').trim().toLowerCase();
+  return s === 'runner' || s.includes('runner') || s.includes('compress');
+}
+
 export async function dispatchCompressWorkflow(
   env: Env,
   jobIds: string[],
@@ -27,7 +32,7 @@ export async function dispatchCompressWorkflow(
 ): Promise<DispatchRunResult> {
   const clamped = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(maxParallel || MAX_PARALLEL_RUNNERS)));
   const matrix = { include: jobIds.map((job_id) => ({ job_id })) };
-  const res = await fetch(`${repoBase(env)}/actions/workflows/compress.yml/dispatches`, {
+  const res = await fetch(`${repoBase(env)}/actions/workflows/runner.yml/dispatches`, {
     method: 'POST',
     headers: ghHeaders(env),
     body: JSON.stringify({
@@ -57,7 +62,7 @@ export async function dispatchCompressWorkflow(
 }
 
 export async function dispatchInspectWorkflow(env: Env, inspectionId: string): Promise<void> {
-  const res = await fetch(`${repoBase(env)}/actions/workflows/inspect.yml/dispatches`, {
+  const res = await fetch(`${repoBase(env)}/actions/workflows/probe.yml/dispatches`, {
     method: 'POST',
     headers: ghHeaders(env),
     body: JSON.stringify({
@@ -142,14 +147,15 @@ export async function findWorkflowRunForOrphanJob(
   claimedRunIds: Set<number>,
 ): Promise<WorkflowRunSummary | null> {
   const runs = await listRecentRuns(env, 15).catch(() => []);
-  const compressRuns = runs.filter((r) => String(r.name || '').toLowerCase().includes('compress'));
-  const exactName = `Compress (${jobId})`;
+  const runnerRuns = runs.filter((r) => isRunnerWorkflowName(r.name));
+  const exactNew = `Runner (${jobId})`;
+  const exactOld = `Compress (${jobId})`;
   const jobMs = Date.parse(createdAtIso) || 0;
 
   // Pass 1: exact matrix job match across recent runs
-  for (const run of compressRuns.slice(0, 8)) {
+  for (const run of runnerRuns.slice(0, 8)) {
     const ghJobs = await listWorkflowRunJobs(env, run.id).catch(() => []);
-    if (ghJobs.some((j) => j.name === exactName || j.name.includes(jobId))) {
+    if (ghJobs.some((j) => j.name === exactNew || j.name === exactOld || j.name.includes(jobId))) {
       return run;
     }
     // Pass 2 candidate: 0-job queued or startup_failure run matching creation timestamp closely

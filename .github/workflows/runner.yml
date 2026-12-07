@@ -1,4 +1,4 @@
-name: Compress Video
+name: Runner
 
 on:
   workflow_dispatch:
@@ -17,8 +17,8 @@ permissions:
   contents: write
 
 jobs:
-  compress:
-    name: Compress (${{ matrix.job_id }})
+  run:
+    name: Runner (${{ matrix.job_id }})
     runs-on: ubuntu-latest
     timeout-minutes: 345
     strategy:
@@ -26,7 +26,7 @@ jobs:
       fail-fast: false
       max-parallel: ${{ fromJson(inputs.max_parallel) }}
     steps:
-      - name: Checkout runner scripts
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           sparse-checkout: |
@@ -40,17 +40,17 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'runner/requirements.txt'
 
-      - name: Install Python dependencies
+      - name: Install dependencies
         run: python -m pip install --quiet --upgrade pip && pip install --quiet -r runner/requirements.txt
 
-      - name: Restore static FFmpeg (SVT-AV1-Essential v4 + x265 10-bit GPL)
+      - name: Restore toolchain cache
         id: cache-ffmpeg
         uses: actions/cache@v4
         with:
           path: ~/.local/ffmpeg-bin
           key: ffmpeg-svtav1-essential-linux64-v1
 
-      - name: Install static FFmpeg if cache miss
+      - name: Install toolchain
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/.local/ffmpeg-bin /tmp/ffdl
@@ -62,12 +62,12 @@ jobs:
             cp /tmp/ffdl/ffmpeg-*/bin/ffprobe ~/.local/ffmpeg-bin/
             chmod +x ~/.local/ffmpeg-bin/ffmpeg ~/.local/ffmpeg-bin/ffprobe
           else
-            echo "Static FFmpeg download failed; falling back to apt ffmpeg"
+            echo "Static toolchain download failed; falling back to apt package"
             sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           fi
           rm -rf /tmp/ffdl
 
-      - name: Add FFmpeg to PATH & install aria2/zip
+      - name: Prepare environment
         run: |
           if [ -x "$HOME/.local/ffmpeg-bin/ffmpeg" ]; then
             echo "$HOME/.local/ffmpeg-bin" >> "$GITHUB_PATH"
@@ -76,7 +76,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq aria2 zip
           fi
 
-      - name: Run compression job
+      - name: Run task
         env:
           BUNKR_TOKEN: ${{ secrets.BUNKR_TOKEN }}
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
@@ -90,5 +90,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO_IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
-          ffmpeg -version | head -n 1
-          python -u runner/main.py --mode compress --job-id "${{ matrix.job_id }}"
+          python -u runner/main.py --mode run --job-id "${{ matrix.job_id }}"

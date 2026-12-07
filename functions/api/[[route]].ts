@@ -320,8 +320,13 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
   };
 
   const matchMatrixJob = (ghJobs: WorkflowRunJob[], jobId: string): WorkflowRunJob | null => {
-    const exact = `Compress (${jobId})`;
-    return ghJobs.find((j) => j.name === exact) || ghJobs.find((j) => j.name.includes(jobId)) || null;
+    const exactNew = `Runner (${jobId})`;
+    const exactOld = `Compress (${jobId})`;
+    return (
+      ghJobs.find((j) => j.name === exactNew || j.name === exactOld) ||
+      ghJobs.find((j) => j.name.includes(jobId)) ||
+      null
+    );
   };
 
   const settleDeadJob = async (

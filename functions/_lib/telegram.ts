@@ -2,7 +2,7 @@ import type { Env } from './env.ts';
 import { isAllowedHttpUrl, nowIso, randomId, safeJsonParse } from './env.ts';
 import { decryptPayloadAesGcm, encryptPayloadAesGcm, sha256Hex, toBase64, verifyPassword } from './crypto.ts';
 import { bunkrCreateAlbum, bunkrListAlbums } from './bunkr.ts';
-import { cancelWorkflowRun, dispatchCompressWorkflow, listRecentRuns } from './github.ts';
+import { cancelWorkflowRun, dispatchCompressWorkflow, isRunnerWorkflowName, listRecentRuns } from './github.ts';
 import { cancelJobCleanly, saveDispatchedRunInfo } from './jobs.ts';
 import { logActivity } from './activity.ts';
 import { getAppSettings, getComposerState, getDashboardStats, saveSettingKey } from './db.ts';
@@ -3722,11 +3722,11 @@ async function handleCallback(
     const runIdSet = new Set<number>(
       rows.map((r) => r.gh_run_id).filter((x): x is number => typeof x === 'number' && x > 0),
     );
-    // Also cancel any active/queued Compress Video runs whose gh_run_id wasn't backfilled yet
+    // Also cancel any active/queued Runner runs whose gh_run_id wasn't backfilled yet
     const recent = await listRecentRuns(env, 15).catch(() => []);
     for (const rr of recent) {
       if (
-        String(rr.name || '').toLowerCase().includes('compress') &&
+        isRunnerWorkflowName(rr.name) &&
         ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(rr.status)
       ) {
         runIdSet.add(rr.id);

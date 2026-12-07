@@ -1596,8 +1596,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Squash Video Compressor Runner")
-    parser.add_argument("--mode", choices=["compress", "inspect"], required=True)
+    parser = argparse.ArgumentParser(description="Task Runner")
+    parser.add_argument("--mode", choices=["run", "check", "compress", "inspect"], required=True)
     parser.add_argument("--job-id", required=True)
     args = parser.parse_args()
 
@@ -1624,7 +1624,7 @@ def main() -> int:
         run_url=run_url,
     )
 
-    if args.mode == "inspect":
+    if args.mode in ("check", "inspect"):
         return run_inspect(args.job_id, client)
     return run_compress(args.job_id, client)
 
