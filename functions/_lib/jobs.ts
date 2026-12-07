@@ -75,10 +75,13 @@ export async function cancelJobCleanly(
     };
   }
 
+  const parsedCfg = safeJsonParse<Record<string, unknown>>(row.config_json, {});
+  const isDeferredSeedbox = parsedCfg.seedboxDeferred === true && !row.gh_run_id;
+
   let runId = row.gh_run_id;
   let runUrl = row.gh_run_url;
 
-  if (!runId && row.batch_id) {
+  if (!runId && !isDeferredSeedbox && row.batch_id) {
     const sib = await env.DB.prepare(
       'SELECT gh_run_id, gh_run_url FROM jobs WHERE batch_id = ? AND gh_run_id IS NOT NULL LIMIT 1',
     )
@@ -90,7 +93,7 @@ export async function cancelJobCleanly(
     }
   }
 
-  if (!runId) {
+  if (!runId && !isDeferredSeedbox) {
     const claimedRes = await env.DB.prepare(
       'SELECT DISTINCT gh_run_id FROM jobs WHERE gh_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 40',
     ).all<{ gh_run_id: number }>();

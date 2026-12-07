@@ -944,6 +944,8 @@ export async function dispatchTelegramInbox(
   const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(opts.maxParallel || MAX_PARALLEL_RUNNERS)));
   const ts = nowIso();
   const createdJobIds: string[] = [];
+  const immediateJobIds: string[] = [];
+  const deferredJobIds: string[] = [];
   const titles: string[] = [];
 
   for (const item of items) {
@@ -1040,6 +1042,21 @@ export async function dispatchTelegramInbox(
       throw new Error('Seedbox is offline or torrent is no longer present on Seedbox.');
     }
 
+    const isDeferredSb = Boolean(stagedSb && !stagedSb.readyNow);
+    const sbPctInit = stagedSb ? Math.max(0, Math.min(1, stagedSb.initialProgress)) : 0;
+    const sbLabelName = runnerSeedbox?.label || 'Seedbox';
+    const initStatus = isDeferredSb ? 'downloading' : 'queued';
+    const initProgress = stagedSb
+      ? isDeferredSb
+        ? Number((12 + sbPctInit * 9).toFixed(1))
+        : 21.0
+      : 0;
+    const initStage = stagedSb
+      ? isDeferredSb
+        ? `${sbLabelName}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : 'Connecting to peers...'}`
+        : `${sbLabelName}: Ready (100%) · waiting for GitHub runner...`
+      : 'Waiting for GitHub runner...';
+
     const itemConfig: EncoderConfig = {
       ...BASE_ENCODER_CONFIG,
       ...opts.config,
@@ -1056,6 +1073,14 @@ export async function dispatchTelegramInbox(
               ? (stagedSb.isPrivate ? appSettings.seedboxDefaultPrivateCleanup : appSettings.seedboxDefaultPublicCleanup)
               : 'keep_seeding',
             seedboxSavePath: stagedSb.savePath,
+            ...(isDeferredSb
+              ? {
+                  seedboxDeferred: true,
+                  seedboxDeferredMaxParallel: maxParallel,
+                  seedboxPublicAutoUpload: stagedSb.publicAutoUpload,
+                  seedboxInitialUpLimitBytes: stagedSb.initialUpLimitBytes,
+                }
+              : { seedboxDeferred: false }),
           }
         : {}),
     };
@@ -1069,7 +1094,7 @@ export async function dispatchTelegramInbox(
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
        progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
        selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
     )
       .bind(
         jobId,
@@ -1078,7 +1103,9 @@ export async function dispatchTelegramInbox(
         item.source_url,
         urlHash,
         item.source_type,
-        stagedSb ? 'Staged on Seedbox · waiting for runner...' : 'Waiting for GitHub runner...',
+        initStatus,
+        initStage,
+        initProgress,
         opts.presetId || 'custom',
         opts.presetName || 'Custom',
         JSON.stringify(itemConfig),
@@ -1134,38 +1161,54 @@ export async function dispatchTelegramInbox(
       .run();
 
     createdJobIds.push(jobId);
+    if (isDeferredSb) {
+      deferredJobIds.push(jobId);
+    } else {
+      immediateJobIds.push(jobId);
+    }
     titles.push(title);
   }
 
-  try {
-    const dispatched = await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
-    await saveDispatchedRunInfo(env, createdJobIds, dispatched);
-    await logActivity(env, {
-      level: 'ok',
-      category: 'telegram',
-      action: 'telegram.dispatch',
-      message: `Dispatched ${createdJobIds.length} Telegram inbox job${createdJobIds.length === 1 ? '' : 's'} (cap ${Math.min(maxParallel, createdJobIds.length)}×)`,
-      entityId: batchId || createdJobIds[0] || null,
-      details: { count: createdJobIds.length, maxParallel: Math.min(maxParallel, createdJobIds.length), runId: dispatched.runId },
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
-    for (const jid of createdJobIds) {
-      await env.DB.prepare(
-        "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
-      )
-        .bind(msg, nowIso(), nowIso(), jid)
-        .run();
-      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
+  if (immediateJobIds.length > 0) {
+    try {
+      const dispatched = await dispatchCompressWorkflow(env, immediateJobIds, Math.min(maxParallel, immediateJobIds.length));
+      await saveDispatchedRunInfo(env, immediateJobIds, dispatched);
+      await logActivity(env, {
+        level: 'ok',
+        category: 'telegram',
+        action: 'telegram.dispatch',
+        message: `Dispatched ${immediateJobIds.length} Telegram inbox job${immediateJobIds.length === 1 ? '' : 's'} (cap ${Math.min(maxParallel, immediateJobIds.length)}×)${deferredJobIds.length > 0 ? ` · ${deferredJobIds.length} waiting on Seedbox` : ''}`,
+        entityId: batchId || immediateJobIds[0] || null,
+        details: { count: immediateJobIds.length, deferred: deferredJobIds.length, maxParallel: Math.min(maxParallel, immediateJobIds.length), runId: dispatched.runId },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
+      for (const jid of immediateJobIds) {
+        await env.DB.prepare(
+          "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+        )
+          .bind(msg, nowIso(), nowIso(), jid)
+          .run();
+        await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
+      }
+      await logActivity(env, {
+        level: 'err',
+        category: 'github',
+        action: 'telegram.dispatch_failed',
+        message: `Telegram dispatch failed (${immediateJobIds.length} job(s)): ${msg}`,
+        entityId: batchId || immediateJobIds[0] || null,
+      });
+      throw new Error(msg);
     }
+  } else if (deferredJobIds.length > 0) {
     await logActivity(env, {
-      level: 'err',
-      category: 'github',
-      action: 'telegram.dispatch_failed',
-      message: `Telegram dispatch failed (${createdJobIds.length} job(s)): ${msg}`,
-      entityId: batchId || createdJobIds[0] || null,
+      level: 'info',
+      category: 'seedbox',
+      action: 'seedbox.deferred',
+      message: `Staged ${deferredJobIds.length} Telegram torrent${deferredJobIds.length === 1 ? '' : 's'} on Seedbox — GitHub runner will auto-start at 100%`,
+      entityId: batchId || deferredJobIds[0] || null,
+      details: { deferred: deferredJobIds.length },
     });
-    throw new Error(msg);
   }
 
   // Remember newly created album so the next batch defaults right into it (same UX as web app)

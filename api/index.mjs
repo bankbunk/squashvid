@@ -2289,6 +2289,101 @@ async function pollSeedboxMagnetInspection(env, magnetUri, cleanupIfPending = fa
     return { status: "unavailable" };
   }
 }
+function evaluateSeedboxFilesReadiness(qFiles, wantedIds1Based, wantedRelPaths, existingPartialDefault = true) {
+  if (!qFiles.length) return { ready: false, progress: 0, totalBytes: 0, matchedCount: 0 };
+  const normPaths = wantedRelPaths && wantedRelPaths.size > 0 ? wantedRelPaths : null;
+  const barePaths = normPaths ? new Set(Array.from(normPaths).filter((p) => !p.includes("/"))) : null;
+  const entries = qFiles.map((f, i) => {
+    const idx0 = typeof f.index === "number" ? f.index : i;
+    const fullNorm = normalizeRelPath(f.name);
+    const slash = fullNorm.indexOf("/");
+    const strippedNorm = slash > 0 ? fullNorm.slice(slash + 1) : fullNorm;
+    const baseNorm = fullNorm.split("/").pop() || fullNorm;
+    return { f, idx0, fullNorm, strippedNorm, baseNorm };
+  });
+  let matchedIdxSet = null;
+  if (normPaths) {
+    const byPath = /* @__PURE__ */ new Set();
+    for (const e of entries) {
+      if (normPaths.has(e.fullNorm) || normPaths.has(e.strippedNorm) || barePaths && barePaths.size > 0 && barePaths.has(e.baseNorm)) {
+        byPath.add(e.idx0);
+      }
+    }
+    if (byPath.size > 0) matchedIdxSet = byPath;
+  }
+  let matchedCount = 0;
+  let totalBytes = 0;
+  let doneBytes = 0;
+  let allComplete = true;
+  for (const e of entries) {
+    let isWanted = false;
+    if (!wantedIds1Based && !normPaths) {
+      isWanted = existingPartialDefault ? e.f.progress >= 0.9999 || e.f.priority > 0 : true;
+    } else if (matchedIdxSet) {
+      isWanted = matchedIdxSet.has(e.idx0);
+    } else if (wantedIds1Based) {
+      isWanted = wantedIds1Based.has(e.idx0 + 1);
+    }
+    if (!isWanted) continue;
+    matchedCount += 1;
+    const sz = Math.max(1, e.f.size || 0);
+    const pr = Math.max(0, Math.min(1, e.f.progress || 0));
+    totalBytes += sz;
+    doneBytes += sz * pr;
+    if (pr < 0.9999) allComplete = false;
+  }
+  if (matchedCount === 0) return { ready: false, progress: 0, totalBytes: 0, matchedCount: 0 };
+  return {
+    ready: allComplete,
+    progress: totalBytes > 0 ? Math.max(0, Math.min(1, doneBytes / totalBytes)) : allComplete ? 1 : 0,
+    totalBytes,
+    matchedCount
+  };
+}
+async function getSeedboxTorrentRawFiles(env, hash, timeoutMs = 6e3) {
+  const clean = String(hash || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return [];
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return [];
+  try {
+    const qFiles = await qbtJson(
+      cfg,
+      `/api/v2/torrents/files?hash=${encodeURIComponent(clean)}`,
+      {},
+      timeoutMs
+    );
+    return (qFiles || []).map((f, i) => ({
+      index: typeof f.index === "number" ? f.index : i,
+      name: String(f.name || ""),
+      size: Number(f.size || 0),
+      progress: Math.max(0, Math.min(1, Number(f.progress || 0))),
+      priority: Number(f.priority ?? 1)
+    }));
+  } catch {
+    return [];
+  }
+}
+async function setSeedboxTorrentUploadLimit(env, hash, limitBytes) {
+  const clean = String(hash || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return false;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return false;
+  try {
+    const res = await qbtFetch(
+      cfg,
+      "/api/v2/torrents/setUploadLimit",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ hashes: clean, limit: String(Math.max(0, Math.round(limitBytes))) }).toString()
+      },
+      6e3
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
 function resolvePublicUploadPolicy(settings) {
   const raw = typeof settings.seedboxPublicUploadLimitKbps === "number" ? settings.seedboxPublicUploadLimitKbps : -1;
   if (raw < 0) return { upLimitBytes: 51200, autoUpload: true };
@@ -2442,8 +2537,28 @@ async function stageTorrentOnSeedbox(env, params) {
       {},
       8e3
     ).catch(() => []);
+    let existingReadyNow = Number(existing.progress || 0) >= 0.9999 && !DL_STATES.has(String(existing.state || ""));
+    let existingProg = Math.max(0, Math.min(1, Number(existing.progress || 0)));
+    const fileSnapshot = qFiles2.map((f, i) => ({
+      index: typeof f.index === "number" ? f.index : i,
+      name: String(f.name || ""),
+      size: Number(f.size || 0),
+      progress: Math.max(0, Math.min(1, Number(f.progress || 0))),
+      priority: Number(f.priority ?? 1)
+    }));
     if (qFiles2.length > 0) {
       const { wanted, needsDownload } = resolveWantedIndices(qFiles2, true);
+      existingReadyNow = !needsDownload && wanted.length > 0;
+      const evalRes = evaluateSeedboxFilesReadiness(
+        fileSnapshot,
+        params.wantedIds1Based,
+        params.wantedRelPaths || null,
+        true
+      );
+      if (evalRes.matchedCount > 0) {
+        existingProg = evalRes.progress;
+        existingReadyNow = evalRes.ready;
+      }
       const qByIdx = /* @__PURE__ */ new Map();
       for (let i = 0; i < qFiles2.length; i++) {
         const idx0 = typeof qFiles2[i].index === "number" ? qFiles2[i].index : i;
@@ -2490,7 +2605,10 @@ async function stageTorrentOnSeedbox(env, params) {
       trackerTier: cls2.tier,
       trackerLabel: cls2.trackerLabel,
       publicAutoUpload: seedboxOwned && cls2.tier === "public" && pubPol2.autoUpload,
-      initialUpLimitBytes: seedboxOwned && cls2.tier === "public" ? pubPol2.upLimitBytes : 0
+      initialUpLimitBytes: seedboxOwned && cls2.tier === "public" ? pubPol2.upLimitBytes : 0,
+      readyNow: existingReadyNow,
+      initialProgress: existingProg,
+      ...fileSnapshot.length > 0 ? { fileSnapshot } : {}
     };
   }
   if (params.sourceUrl.toLowerCase().startsWith("seedbox://")) {
@@ -2634,6 +2752,14 @@ async function stageTorrentOnSeedbox(env, params) {
     params.settings
   );
   await startOrResumeQbt(cfg, knownHash);
+  const addedProg = Math.max(0, Math.min(1, Number(addedInfo.progress || 0)));
+  const addedSnapshot = qFiles.map((f, i) => ({
+    index: typeof f.index === "number" ? f.index : i,
+    name: String(f.name || ""),
+    size: Number(f.size || 0),
+    progress: Math.max(0, Math.min(1, Number(f.progress || 0))),
+    priority: Number(f.priority ?? 1)
+  }));
   return {
     hash: knownHash,
     savePath: String(addedInfo.save_path || ""),
@@ -2643,7 +2769,10 @@ async function stageTorrentOnSeedbox(env, params) {
     trackerTier: cls.tier,
     trackerLabel: cls.trackerLabel,
     publicAutoUpload: applied.publicAutoUpload,
-    initialUpLimitBytes: applied.initialUpLimitBytes
+    initialUpLimitBytes: applied.initialUpLimitBytes,
+    readyNow: addedProg >= 0.9999 && !DL_STATES.has(String(addedInfo.state || "")),
+    initialProgress: addedProg,
+    ...addedSnapshot.length > 0 ? { fileSnapshot: addedSnapshot } : {}
   };
 }
 async function maybeAutoCleanupSeedboxHash(env, hash) {
@@ -2758,9 +2887,11 @@ async function cancelJobCleanly(env, jobId, source = "web") {
       runId: row.gh_run_id
     };
   }
+  const parsedCfg = safeJsonParse(row.config_json, {});
+  const isDeferredSeedbox = parsedCfg.seedboxDeferred === true && !row.gh_run_id;
   let runId = row.gh_run_id;
   let runUrl = row.gh_run_url;
-  if (!runId && row.batch_id) {
+  if (!runId && !isDeferredSeedbox && row.batch_id) {
     const sib = await env.DB.prepare(
       "SELECT gh_run_id, gh_run_url FROM jobs WHERE batch_id = ? AND gh_run_id IS NOT NULL LIMIT 1"
     ).bind(row.batch_id).first();
@@ -2769,7 +2900,7 @@ async function cancelJobCleanly(env, jobId, source = "web") {
       runUrl = runUrl || sib.gh_run_url;
     }
   }
-  if (!runId) {
+  if (!runId && !isDeferredSeedbox) {
     const claimedRes = await env.DB.prepare(
       "SELECT DISTINCT gh_run_id FROM jobs WHERE gh_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 40"
     ).all();
@@ -4121,6 +4252,8 @@ async function dispatchTelegramInbox(env, opts) {
   const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(opts.maxParallel || MAX_PARALLEL_RUNNERS)));
   const ts = nowIso();
   const createdJobIds = [];
+  const immediateJobIds = [];
+  const deferredJobIds = [];
   const titles = [];
   for (const item of items) {
     const cleanCustom = (item.custom_name || "").trim().slice(0, 180);
@@ -4208,6 +4341,12 @@ async function dispatchTelegramInbox(env, opts) {
     if (isSbUri && !stagedSb) {
       throw new Error("Seedbox is offline or torrent is no longer present on Seedbox.");
     }
+    const isDeferredSb = Boolean(stagedSb && !stagedSb.readyNow);
+    const sbPctInit = stagedSb ? Math.max(0, Math.min(1, stagedSb.initialProgress)) : 0;
+    const sbLabelName = runnerSeedbox?.label || "Seedbox";
+    const initStatus = isDeferredSb ? "downloading" : "queued";
+    const initProgress = stagedSb ? isDeferredSb ? Number((12 + sbPctInit * 9).toFixed(1)) : 21 : 0;
+    const initStage = stagedSb ? isDeferredSb ? `${sbLabelName}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLabelName}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
     const itemConfig = {
       ...BASE_ENCODER_CONFIG,
       ...opts.config,
@@ -4220,7 +4359,13 @@ async function dispatchTelegramInbox(env, opts) {
         seedboxHash: stagedSb.hash,
         seedboxOwned: stagedSb.seedboxOwned,
         seedboxCleanup: stagedSb.seedboxOwned ? stagedSb.isPrivate ? appSettings.seedboxDefaultPrivateCleanup : appSettings.seedboxDefaultPublicCleanup : "keep_seeding",
-        seedboxSavePath: stagedSb.savePath
+        seedboxSavePath: stagedSb.savePath,
+        ...isDeferredSb ? {
+          seedboxDeferred: true,
+          seedboxDeferredMaxParallel: maxParallel,
+          seedboxPublicAutoUpload: stagedSb.publicAutoUpload,
+          seedboxInitialUpLimitBytes: stagedSb.initialUpLimitBytes
+        } : { seedboxDeferred: false }
       } : {}
     };
     const title = (cleanCustom || item.title || filenameFromUrl(item.source_url)).trim().slice(0, 160);
@@ -4231,7 +4376,7 @@ async function dispatchTelegramInbox(env, opts) {
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
        progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
        selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
     ).bind(
       jobId,
       batchId,
@@ -4239,7 +4384,9 @@ async function dispatchTelegramInbox(env, opts) {
       item.source_url,
       urlHash,
       item.source_type,
-      stagedSb ? "Staged on Seedbox \xB7 waiting for runner..." : "Waiting for GitHub runner...",
+      initStatus,
+      initStage,
+      initProgress,
       opts.presetId || "custom",
       opts.presetName || "Custom",
       JSON.stringify(itemConfig),
@@ -4284,35 +4431,51 @@ async function dispatchTelegramInbox(env, opts) {
     await env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(jobId, "job", enc, ts).run();
     await env.DB.prepare("UPDATE telegram_inbox SET status = 'dispatched', job_id = ? WHERE id = ?").bind(jobId, item.id).run();
     createdJobIds.push(jobId);
+    if (isDeferredSb) {
+      deferredJobIds.push(jobId);
+    } else {
+      immediateJobIds.push(jobId);
+    }
     titles.push(title);
   }
-  try {
-    const dispatched = await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
-    await saveDispatchedRunInfo(env, createdJobIds, dispatched);
-    await logActivity(env, {
-      level: "ok",
-      category: "telegram",
-      action: "telegram.dispatch",
-      message: `Dispatched ${createdJobIds.length} Telegram inbox job${createdJobIds.length === 1 ? "" : "s"} (cap ${Math.min(maxParallel, createdJobIds.length)}\xD7)`,
-      entityId: batchId || createdJobIds[0] || null,
-      details: { count: createdJobIds.length, maxParallel: Math.min(maxParallel, createdJobIds.length), runId: dispatched.runId }
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
-    for (const jid of createdJobIds) {
-      await env.DB.prepare(
-        "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
-      ).bind(msg, nowIso(), nowIso(), jid).run();
-      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
+  if (immediateJobIds.length > 0) {
+    try {
+      const dispatched = await dispatchCompressWorkflow(env, immediateJobIds, Math.min(maxParallel, immediateJobIds.length));
+      await saveDispatchedRunInfo(env, immediateJobIds, dispatched);
+      await logActivity(env, {
+        level: "ok",
+        category: "telegram",
+        action: "telegram.dispatch",
+        message: `Dispatched ${immediateJobIds.length} Telegram inbox job${immediateJobIds.length === 1 ? "" : "s"} (cap ${Math.min(maxParallel, immediateJobIds.length)}\xD7)${deferredJobIds.length > 0 ? ` \xB7 ${deferredJobIds.length} waiting on Seedbox` : ""}`,
+        entityId: batchId || immediateJobIds[0] || null,
+        details: { count: immediateJobIds.length, deferred: deferredJobIds.length, maxParallel: Math.min(maxParallel, immediateJobIds.length), runId: dispatched.runId }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
+      for (const jid of immediateJobIds) {
+        await env.DB.prepare(
+          "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
+        ).bind(msg, nowIso(), nowIso(), jid).run();
+        await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
+      }
+      await logActivity(env, {
+        level: "err",
+        category: "github",
+        action: "telegram.dispatch_failed",
+        message: `Telegram dispatch failed (${immediateJobIds.length} job(s)): ${msg}`,
+        entityId: batchId || immediateJobIds[0] || null
+      });
+      throw new Error(msg);
     }
+  } else if (deferredJobIds.length > 0) {
     await logActivity(env, {
-      level: "err",
-      category: "github",
-      action: "telegram.dispatch_failed",
-      message: `Telegram dispatch failed (${createdJobIds.length} job(s)): ${msg}`,
-      entityId: batchId || createdJobIds[0] || null
+      level: "info",
+      category: "seedbox",
+      action: "seedbox.deferred",
+      message: `Staged ${deferredJobIds.length} Telegram torrent${deferredJobIds.length === 1 ? "" : "s"} on Seedbox \u2014 GitHub runner will auto-start at 100%`,
+      entityId: batchId || deferredJobIds[0] || null,
+      details: { deferred: deferredJobIds.length }
     });
-    throw new Error(msg);
   }
   if (createdAlbum && opts.rememberCreatedAlbumInBot && opts.albumMode === "create_new") {
     const st = await getBotState(env, opts.chatId, opts.isOwner !== false);
@@ -6690,6 +6853,342 @@ async function reassignSingleJobAlbum(env, jobId, album) {
   return { ok: true, status: row.status };
 }
 
+// functions/_lib/seedbox-watcher.ts
+var POLL_MIN_INTERVAL_MS = 8e3;
+var lastPollRunMs = 0;
+function expandSelectionToNums(expr) {
+  if (!expr || expr === "all") return null;
+  const out = /* @__PURE__ */ new Set();
+  for (const part of String(expr).split(",")) {
+    const t = part.trim();
+    if (!t) continue;
+    if (t.includes("-")) {
+      const [a, b] = t.split("-", 2).map((s) => Number(s.trim()));
+      if (Number.isInteger(a) && Number.isInteger(b) && a > 0 && b >= a && b - a <= 5e3) {
+        for (let i = a; i <= b; i++) out.add(i);
+      }
+    } else if (/^\d+$/.test(t)) {
+      const n = Number(t);
+      if (n > 0) out.add(n);
+    }
+  }
+  return out.size > 0 ? out : null;
+}
+function fmtSpeed(bytesPerSec) {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec < 1024) return null;
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  return `${Math.round(bytesPerSec / 1024)} KB/s`;
+}
+var PUB_STEPS = [51200, 204800, 512e3];
+var MB = 1024 * 1024;
+async function runPublicUploadGuardTick(env, hash, tor, selectedBytes, initialLimit) {
+  const key = `sb_up_guard:${hash}`;
+  const now = Date.now();
+  const maxUploadCeiling = Math.min(500 * MB, Math.max(150 * MB, Math.round(Math.max(1, selectedBytes) * 0.15)));
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(key).first().catch(() => null);
+  const st = row ? {
+    stepIdx: 0,
+    chokedSinceMs: 0,
+    probeStartedMs: 0,
+    probeBaselineDl: 0,
+    cooldownUntilMs: 0,
+    ceilingHit: false,
+    ...safeJsonParse(row.value_json, {})
+  } : {
+    stepIdx: 0,
+    chokedSinceMs: 0,
+    probeStartedMs: 0,
+    probeBaselineDl: 0,
+    cooldownUntilMs: 0,
+    ceilingHit: false
+  };
+  const curCap = PUB_STEPS[Math.max(0, Math.min(PUB_STEPS.length - 1, st.stepIdx))] || initialLimit || 51200;
+  if (tor.uploadedBytes >= maxUploadCeiling) {
+    if (!st.ceilingHit || st.stepIdx > 0) {
+      await setSeedboxTorrentUploadLimit(env, hash, PUB_STEPS[0]);
+      st.stepIdx = 0;
+      st.probeStartedMs = 0;
+      st.ceilingHit = true;
+      await saveSettingKey(env, key, st).catch(() => {
+      });
+    }
+    return;
+  }
+  if (st.probeStartedMs > 0) {
+    if (now - st.probeStartedMs >= 45e3) {
+      const improved = tor.dlspeed >= Math.max(st.probeBaselineDl * 1.4, st.probeBaselineDl + 250 * 1024);
+      st.probeStartedMs = 0;
+      if (!improved && st.stepIdx > 0) {
+        st.stepIdx -= 1;
+        st.cooldownUntilMs = now + 5 * 6e4;
+        await setSeedboxTorrentUploadLimit(env, hash, PUB_STEPS[st.stepIdx]);
+      }
+      await saveSettingKey(env, key, st).catch(() => {
+      });
+    }
+    return;
+  }
+  if (now < st.cooldownUntilMs) return;
+  const isRareChoked = tor.numSeeds <= 2 && tor.numLeechs >= 3 && tor.dlspeed < 500 * 1024 && tor.upspeed >= curCap * 0.7;
+  if (isRareChoked && st.stepIdx < PUB_STEPS.length - 1) {
+    if (!st.chokedSinceMs) {
+      st.chokedSinceMs = now;
+      await saveSettingKey(env, key, st).catch(() => {
+      });
+      return;
+    }
+    if (now - st.chokedSinceMs >= 5e4) {
+      st.stepIdx += 1;
+      st.chokedSinceMs = 0;
+      st.probeStartedMs = now;
+      st.probeBaselineDl = tor.dlspeed;
+      await setSeedboxTorrentUploadLimit(env, hash, PUB_STEPS[st.stepIdx]);
+      await saveSettingKey(env, key, st).catch(() => {
+      });
+    }
+  } else if (st.chokedSinceMs) {
+    st.chokedSinceMs = 0;
+    await saveSettingKey(env, key, st).catch(() => {
+    });
+  }
+}
+async function checkDeferredSeedboxJobs(env, opts = {}) {
+  const nowMs = Date.now();
+  if (!opts.force && nowMs - lastPollRunMs < POLL_MIN_INTERVAL_MS) {
+    return { checked: 0, readyClaimed: 0, dispatched: 0, failed: 0, skippedThrottle: true };
+  }
+  lastPollRunMs = nowMs;
+  const appSettings = await getAppSettings(env).catch(() => null);
+  if (appSettings && appSettings.seedboxEnabled === false) {
+    return { checked: 0, readyClaimed: 0, dispatched: 0, failed: 0 };
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT id, batch_id, title, selected_files, config_json, input_size_bytes,
+            stage_label, progress_pct, speed_text, created_at, updated_at
+     FROM jobs
+     WHERE status = 'downloading'
+       AND gh_run_id IS NULL
+       AND INSTR(config_json, '"seedboxDeferred":true') > 0
+     ORDER BY created_at ASC
+     LIMIT 60`
+  ).all();
+  const rows = results || [];
+  if (!rows.length) {
+    return { checked: 0, readyClaimed: 0, dispatched: 0, failed: 0 };
+  }
+  const parsed = rows.map((r) => ({
+    row: r,
+    cfg: safeJsonParse(r.config_json, {}),
+    hash: ""
+  }));
+  for (const item of parsed) {
+    item.hash = String(item.cfg.seedboxHash || "").trim().toLowerCase();
+  }
+  const uniqueHashes = Array.from(new Set(parsed.map((p) => p.hash).filter((h) => /^[a-f0-9]{32,64}$/.test(h))));
+  if (!uniqueHashes.length) {
+    return { checked: rows.length, readyClaimed: 0, dispatched: 0, failed: 0 };
+  }
+  const { label: sbLabel, byHash } = await getSeedboxTorrentsByHashes(env, uniqueHashes, 5e3);
+  const anyFound = byHash.size > 0;
+  const filesByHash = /* @__PURE__ */ new Map();
+  const guardDoneHashes = /* @__PURE__ */ new Set();
+  const readyItems = [];
+  let failedCount = 0;
+  for (const item of parsed) {
+    const { row, cfg, hash } = item;
+    const tor = byHash.get(hash);
+    if (!tor) {
+      const ageMs = nowMs - (Date.parse(row.created_at) || nowMs);
+      if (anyFound && ageMs > 9e4) {
+        const ts = nowIso();
+        await env.DB.prepare(
+          `UPDATE jobs SET status = 'failed', stage_label = 'Failed', speed_text = NULL, eta_sec = NULL,
+           error_message = 'Torrent was removed from Seedbox before download finished.',
+           updated_at = ?, completed_at = ?
+           WHERE id = ? AND status = 'downloading' AND gh_run_id IS NULL`
+        ).bind(ts, ts, row.id).run();
+        await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(row.id).run();
+        await logActivity(env, {
+          level: "err",
+          category: "seedbox",
+          action: "seedbox.missing",
+          message: `Torrent removed from ${sbLabel} before "${row.title.slice(0, 70)}" completed`,
+          entityId: row.id,
+          details: { hash }
+        });
+        failedCount += 1;
+      }
+      continue;
+    }
+    const st = String(tor.state || "");
+    if (st === "error" || st === "missingFiles") {
+      const ts = nowIso();
+      await env.DB.prepare(
+        `UPDATE jobs SET status = 'failed', stage_label = 'Failed', speed_text = NULL, eta_sec = NULL,
+         error_message = ?, updated_at = ?, completed_at = ?
+         WHERE id = ? AND status = 'downloading' AND gh_run_id IS NULL`
+      ).bind(`${sbLabel} reported torrent error (${st}).`, ts, ts, row.id).run();
+      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(row.id).run();
+      await logActivity(env, {
+        level: "err",
+        category: "seedbox",
+        action: "seedbox.torrent_error",
+        message: `${sbLabel} torrent error (${st}) for "${row.title.slice(0, 70)}"`,
+        entityId: row.id,
+        details: { hash, state: st }
+      });
+      failedCount += 1;
+      continue;
+    }
+    const isMetaOrChecking = st === "metaDL" || st === "checkingDL" || st === "allocating";
+    const hasFileFilter = Boolean(
+      row.selected_files && row.selected_files !== "all" || Array.isArray(cfg.seedboxSelectedPaths) && cfg.seedboxSelectedPaths.length > 0
+    );
+    let isReady = false;
+    let pct = Math.max(0, Math.min(100, tor.progress * 100));
+    if (!isMetaOrChecking && tor.progress >= 0.9999) {
+      isReady = true;
+      pct = 100;
+    } else if (!isMetaOrChecking && hasFileFilter) {
+      let qFiles = filesByHash.get(hash);
+      if (!qFiles) {
+        qFiles = await getSeedboxTorrentRawFiles(env, hash, 6e3);
+        filesByHash.set(hash, qFiles);
+      }
+      if (qFiles.length > 0) {
+        const selIds = expandSelectionToNums(row.selected_files);
+        const selPaths = Array.isArray(cfg.seedboxSelectedPaths) && cfg.seedboxSelectedPaths.length > 0 ? new Set(cfg.seedboxSelectedPaths.map(normalizeRelPath).filter(Boolean)) : null;
+        const ev = evaluateSeedboxFilesReadiness(qFiles, selIds, selPaths, true);
+        if (ev.matchedCount > 0) {
+          isReady = ev.ready;
+          pct = Math.max(0, Math.min(100, ev.progress * 100));
+        }
+      }
+    }
+    if (isReady) {
+      if (tor.progress >= 0.9999 && cfg.seedboxPublicAutoUpload) {
+        await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(`sb_up_guard:${hash}`).run().catch(() => {
+        });
+      }
+      readyItems.push({ row, cfg, hash });
+      continue;
+    }
+    if (cfg.seedboxPublicAutoUpload && !guardDoneHashes.has(hash)) {
+      guardDoneHashes.add(hash);
+      await runPublicUploadGuardTick(
+        env,
+        hash,
+        tor,
+        Number(row.input_size_bytes || tor.sizeBytes || 0),
+        Number(cfg.seedboxInitialUpLimitBytes || 51200)
+      ).catch(() => {
+      });
+    }
+    const mappedPct = Number((12 + pct / 100 * 9).toFixed(1));
+    const spd = fmtSpeed(tor.dlspeed);
+    const eta = tor.dlspeed > 0 && tor.eta > 0 && tor.eta < 86400 * 7 ? tor.eta : null;
+    const nextLabel = isMetaOrChecking ? `${sbLabel}: ${st === "metaDL" ? "Fetching metadata" : "Checking files"} (${pct.toFixed(1)}%)` : tor.dlspeed > 0 ? `${sbLabel}: Downloading ${pct.toFixed(1)}% (${tor.numSeeds}s/${tor.numLeechs}p)` : `${sbLabel}: ${pct > 0 ? `Stalled at ${pct.toFixed(1)}%` : "Waiting for peers"} (${tor.numSeeds} seeds, ${tor.numLeechs} peers)`;
+    const lastUpdMs = Date.parse(row.updated_at) || 0;
+    const changed = row.stage_label !== nextLabel || Math.abs(Number(row.progress_pct || 0) - mappedPct) >= 0.1 || (row.speed_text || null) !== spd || nowMs - lastUpdMs >= 45e3;
+    if (changed) {
+      await env.DB.prepare(
+        `UPDATE jobs SET progress_pct = ?, stage_label = ?, speed_text = ?, eta_sec = ?, updated_at = ?
+         WHERE id = ? AND status = 'downloading' AND gh_run_id IS NULL`
+      ).bind(mappedPct, nextLabel, spd, eta, nowIso(), row.id).run().catch(() => {
+      });
+    }
+  }
+  if (!readyItems.length) {
+    return { checked: rows.length, readyClaimed: 0, dispatched: 0, failed: failedCount };
+  }
+  const claimed = [];
+  for (const item of readyItems) {
+    const nextCfg = { ...item.cfg, seedboxDeferred: false };
+    const ts = nowIso();
+    const res = await env.DB.prepare(
+      `UPDATE jobs
+       SET status = 'queued',
+           stage_label = ?,
+           progress_pct = 21.0,
+           speed_text = NULL,
+           eta_sec = NULL,
+           config_json = ?,
+           updated_at = ?
+       WHERE id = ?
+         AND status = 'downloading'
+         AND gh_run_id IS NULL
+         AND INSTR(config_json, '"seedboxDeferred":true') > 0`
+    ).bind(`${sbLabel}: Ready (100%) \xB7 starting GitHub runner...`, JSON.stringify(nextCfg), ts, item.row.id).run();
+    const changes = Number(res.meta?.changes || 0);
+    if (changes === 1) {
+      claimed.push({ row: item.row, prevCfg: item.cfg, nextCfg });
+    }
+  }
+  if (!claimed.length) {
+    return { checked: rows.length, readyClaimed: 0, dispatched: 0, failed: failedCount };
+  }
+  const groups = /* @__PURE__ */ new Map();
+  for (const c of claimed) {
+    const gKey = c.row.batch_id || c.row.id;
+    const list = groups.get(gKey) || [];
+    list.push(c);
+    groups.set(gKey, list);
+  }
+  let dispatchedCount = 0;
+  for (const [, grp] of groups.entries()) {
+    const ids = grp.map((g) => g.row.id);
+    const maxPar = Math.max(
+      1,
+      Math.min(
+        MAX_PARALLEL_RUNNERS,
+        Number(grp[0].prevCfg.seedboxDeferredMaxParallel || MAX_PARALLEL_RUNNERS),
+        ids.length
+      )
+    );
+    try {
+      const dispatched = await dispatchCompressWorkflow(env, ids, maxPar);
+      await saveDispatchedRunInfo(env, ids, dispatched);
+      dispatchedCount += ids.length;
+      await logActivity(env, {
+        level: "ok",
+        category: "seedbox",
+        action: "seedbox.ready_dispatch",
+        message: `${sbLabel} reached 100% \u2014 auto-started ${ids.length} GitHub runner${ids.length === 1 ? "" : "s"} (${opts.source || "watcher"})`,
+        entityId: grp[0].row.batch_id || ids[0],
+        details: { count: ids.length, runId: dispatched.runId, source: opts.source || "watcher" }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "GitHub dispatch failed";
+      const ts = nowIso();
+      for (const g of grp) {
+        await env.DB.prepare(
+          `UPDATE jobs
+           SET status = 'downloading',
+               stage_label = ?,
+               progress_pct = 21.0,
+               config_json = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL`
+        ).bind(`${sbLabel}: Ready (100%) \xB7 GitHub busy, auto-retrying...`, JSON.stringify(g.prevCfg), ts, g.row.id).run().catch(() => {
+        });
+      }
+      await logActivity(env, {
+        level: "warn",
+        category: "github",
+        action: "seedbox.dispatch_retry_later",
+        message: `${sbLabel} ready (100%) but GitHub dispatch failed (${msg.slice(0, 140)}) \u2014 will auto-retry on next tick`,
+        entityId: grp[0].row.batch_id || ids[0]
+      });
+    }
+  }
+  return {
+    checked: rows.length,
+    readyClaimed: claimed.length,
+    dispatched: dispatchedCount,
+    failed: failedCount
+  };
+}
+
 // functions/api/[[route]].ts
 function expandSelectedIndexSet(expr) {
   if (!expr || expr === "all") return null;
@@ -6845,7 +7344,9 @@ async function reconcileActiveJobs(env, opts) {
   const { results } = await env.DB.prepare(
     `SELECT id, batch_id, status, gh_run_id, created_at, updated_at
      FROM jobs
-     WHERE status NOT IN ('completed','failed','cancelled') AND updated_at < ?
+     WHERE status NOT IN ('completed','failed','cancelled')
+       AND updated_at < ?
+       AND NOT (gh_run_id IS NULL AND INSTR(config_json, '"seedboxDeferred":true') > 0)
      ORDER BY created_at DESC LIMIT 100`
   ).bind(staleCutoff).all();
   if (!results?.length) return;
@@ -7050,10 +7551,12 @@ async function retryJobsBatch(env, opts = {}) {
     };
   }
   const appSettings = await getAppSettings(env);
-  const runnerSeedbox = buildRunnerSeedboxPayload(env);
+  const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
   const batchId = toRetry.length > 1 ? randomId("batch") : null;
   const ts = nowIso();
   const newIds = [];
+  const immediateIds = [];
+  const deferredIds = [];
   for (const orig of toRetry) {
     const nextCfg = {
       ...BASE_ENCODER_CONFIG,
@@ -7061,7 +7564,9 @@ async function retryJobsBatch(env, opts = {}) {
     };
     delete nextCfg.skipEncodeRequested;
     delete nextCfg.skipEncodeDelivery;
+    delete nextCfg.seedboxDeferred;
     let includeSeedbox = false;
+    let stagedRetry = null;
     if (nextCfg.torrentEngine === "seedbox" && runnerSeedbox) {
       try {
         let tb64 = null;
@@ -7082,6 +7587,7 @@ async function retryJobsBatch(env, opts = {}) {
           cleanup: nextCfg.seedboxCleanup || appSettings.seedboxDefaultPrivateCleanup,
           settings: appSettings
         });
+        stagedRetry = staged;
         nextCfg.seedboxHash = staged.hash;
         nextCfg.seedboxOwned = staged.seedboxOwned;
         nextCfg.seedboxSavePath = staged.savePath;
@@ -7106,13 +7612,27 @@ async function retryJobsBatch(env, opts = {}) {
     } else if (nextCfg.torrentEngine === "seedbox" && !runnerSeedbox && !String(orig.source_url || "").toLowerCase().startsWith("seedbox://")) {
       nextCfg.torrentEngine = "runner";
     }
+    const isDeferredSb = Boolean(stagedRetry && !stagedRetry.readyNow);
+    const sbPctInit = stagedRetry ? Math.max(0, Math.min(1, stagedRetry.initialProgress)) : 0;
+    const sbLbl = runnerSeedbox?.label || "Seedbox";
+    if (isDeferredSb && stagedRetry) {
+      nextCfg.seedboxDeferred = true;
+      nextCfg.seedboxDeferredMaxParallel = MAX_PARALLEL_RUNNERS;
+      nextCfg.seedboxPublicAutoUpload = stagedRetry.publicAutoUpload;
+      nextCfg.seedboxInitialUpLimitBytes = stagedRetry.initialUpLimitBytes;
+    } else {
+      nextCfg.seedboxDeferred = false;
+    }
+    const initStatus = isDeferredSb ? "downloading" : "queued";
+    const initPct = stagedRetry ? isDeferredSb ? Number((12 + sbPctInit * 9).toFixed(1)) : 21 : 0;
+    const initStage = stagedRetry ? isDeferredSb ? `${sbLbl}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLbl}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
     const delivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
     const newId = randomId("j");
     await env.DB.prepare(
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
        progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
        selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       newId,
       batchId,
@@ -7120,6 +7640,9 @@ async function retryJobsBatch(env, opts = {}) {
       String(orig.source_url),
       String(orig.source_url_hash),
       String(orig.source_type),
+      initStatus,
+      initStage,
+      initPct,
       String(orig.preset_id),
       String(orig.preset_name),
       JSON.stringify(nextCfg),
@@ -7157,27 +7680,40 @@ async function retryJobsBatch(env, opts = {}) {
     );
     await env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(newId, "job", enc, ts).run();
     newIds.push(newId);
+    if (isDeferredSb) deferredIds.push(newId);
+    else immediateIds.push(newId);
   }
-  try {
-    const dispatched = await dispatchCompressWorkflow(env, newIds, Math.min(MAX_PARALLEL_RUNNERS, newIds.length));
-    await saveDispatchedRunInfo(env, newIds, dispatched);
-    await logActivity(env, {
-      level: "ok",
-      category: "job",
-      action: "job.retry_batch",
-      message: `Retried ${newIds.length} job${newIds.length === 1 ? "" : "s"} in 1 batch`,
-      entityId: batchId || newIds[0] || null,
-      details: { count: newIds.length, skipped, runId: dispatched.runId }
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
-    for (const jid of newIds) {
-      await env.DB.prepare(
-        "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
-      ).bind(msg, nowIso(), nowIso(), jid).run();
-      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
+  if (immediateIds.length > 0) {
+    try {
+      const dispatched = await dispatchCompressWorkflow(env, immediateIds, Math.min(MAX_PARALLEL_RUNNERS, immediateIds.length));
+      await saveDispatchedRunInfo(env, immediateIds, dispatched);
+      await logActivity(env, {
+        level: "ok",
+        category: "job",
+        action: "job.retry_batch",
+        message: `Retried ${immediateIds.length} job${immediateIds.length === 1 ? "" : "s"} in 1 batch${deferredIds.length > 0 ? ` \xB7 ${deferredIds.length} waiting on Seedbox` : ""}`,
+        entityId: batchId || immediateIds[0] || null,
+        details: { count: immediateIds.length, deferred: deferredIds.length, skipped, runId: dispatched.runId }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
+      for (const jid of immediateIds) {
+        await env.DB.prepare(
+          "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
+        ).bind(msg, nowIso(), nowIso(), jid).run();
+        await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
+      }
+      return { ok: false, jobIds: [], batchId: null, skipped, error: msg };
     }
-    return { ok: false, jobIds: [], batchId: null, skipped, error: msg };
+  } else if (deferredIds.length > 0) {
+    await logActivity(env, {
+      level: "info",
+      category: "seedbox",
+      action: "seedbox.deferred",
+      message: `Retried ${deferredIds.length} job${deferredIds.length === 1 ? "" : "s"} on Seedbox \u2014 GitHub runner will auto-start at 100%`,
+      entityId: batchId || deferredIds[0] || null,
+      details: { deferred: deferredIds.length }
+    });
   }
   const replaceableOldIds = toRetry.filter((r) => (r.status === "failed" || r.status === "cancelled") && !r.release_tag).map((r) => String(r.id));
   if (replaceableOldIds.length > 0) {
@@ -7906,6 +8442,10 @@ async function handleWebhook(ctx, path) {
     await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(inspId).run();
     return json({ ok: true });
   }
+  if (request.method === "POST" && path === "/api/webhook/seedbox-tick") {
+    const summary = await checkDeferredSeedboxJobs(env, { force: true, source: "cron" });
+    return json({ ok: true, ...summary });
+  }
   return errorJson("Unknown webhook route", 404);
 }
 var onRequest = async (ctx) => {
@@ -7938,9 +8478,11 @@ var onRequest = async (ctx) => {
             ...BASE_ENCODER_CONFIG,
             ...safeJsonParse(orig.config_json, {})
           };
+          delete nextCfg.seedboxDeferred;
           const appSettings = await getAppSettings(e);
           const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(e) : null;
           let includeSeedbox = false;
+          let stagedTgRetry = null;
           const isSbUri = String(orig.source_url || "").toLowerCase().startsWith("seedbox://");
           if ((nextCfg.torrentEngine === "seedbox" || isSbUri) && runnerSeedbox) {
             try {
@@ -7962,6 +8504,7 @@ var onRequest = async (ctx) => {
                 cleanup: nextCfg.seedboxCleanup || appSettings.seedboxDefaultPrivateCleanup,
                 settings: appSettings
               });
+              stagedTgRetry = staged;
               nextCfg.torrentEngine = "seedbox";
               nextCfg.seedboxHash = staged.hash;
               nextCfg.seedboxOwned = staged.seedboxOwned;
@@ -7983,6 +8526,20 @@ var onRequest = async (ctx) => {
           } else if (nextCfg.torrentEngine === "seedbox") {
             nextCfg.torrentEngine = "runner";
           }
+          const isDeferredSb = Boolean(stagedTgRetry && !stagedTgRetry.readyNow);
+          const sbPctInit = stagedTgRetry ? Math.max(0, Math.min(1, stagedTgRetry.initialProgress)) : 0;
+          const sbLbl = runnerSeedbox?.label || "Seedbox";
+          if (isDeferredSb && stagedTgRetry) {
+            nextCfg.seedboxDeferred = true;
+            nextCfg.seedboxDeferredMaxParallel = 1;
+            nextCfg.seedboxPublicAutoUpload = stagedTgRetry.publicAutoUpload;
+            nextCfg.seedboxInitialUpLimitBytes = stagedTgRetry.initialUpLimitBytes;
+          } else {
+            nextCfg.seedboxDeferred = false;
+          }
+          const initStatus = isDeferredSb ? "downloading" : "queued";
+          const initPct = stagedTgRetry ? isDeferredSb ? Number((12 + sbPctInit * 9).toFixed(1)) : 21 : 0;
+          const initStage = stagedTgRetry ? isDeferredSb ? `${sbLbl}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLbl}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
           const newId = randomId("j");
           const ts = nowIso();
           const delivery = nextCfg.delivery || (orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr");
@@ -7990,14 +8547,16 @@ var onRequest = async (ctx) => {
             `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
              progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
              selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             newId,
             String(orig.title),
             String(orig.source_url),
             String(orig.source_url_hash),
             String(orig.source_type),
-            includeSeedbox ? "Staged on Seedbox \xB7 waiting for runner..." : "Waiting for GitHub runner...",
+            initStatus,
+            initStage,
+            initPct,
             String(orig.preset_id),
             String(orig.preset_name),
             JSON.stringify(nextCfg),
@@ -8034,16 +8593,26 @@ var onRequest = async (ctx) => {
             e.PAYLOAD_SECRET
           );
           await e.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(newId, "job", enc, ts).run();
-          const dispatched = await dispatchCompressWorkflow(e, [newId], 1);
-          await saveDispatchedRunInfo(e, [newId], dispatched);
-          await logActivity(e, {
-            level: "ok",
-            category: "telegram",
-            action: "job.retry",
-            message: `Retried "${String(orig.title).slice(0, 80)}" via Telegram${includeSeedbox ? " (Seedbox)" : ""}`,
-            entityId: newId,
-            details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
-          });
+          if (!isDeferredSb) {
+            const dispatched = await dispatchCompressWorkflow(e, [newId], 1);
+            await saveDispatchedRunInfo(e, [newId], dispatched);
+            await logActivity(e, {
+              level: "ok",
+              category: "telegram",
+              action: "job.retry",
+              message: `Retried "${String(orig.title).slice(0, 80)}" via Telegram${includeSeedbox ? " (Seedbox)" : ""}`,
+              entityId: newId,
+              details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
+            });
+          } else {
+            await logActivity(e, {
+              level: "info",
+              category: "seedbox",
+              action: "seedbox.deferred",
+              message: `Retried "${String(orig.title).slice(0, 80)}" on ${sbLbl} \u2014 GitHub runner will auto-start at 100%`,
+              entityId: newId
+            });
+          }
           if ((orig.status === "failed" || orig.status === "cancelled") && !orig.release_tag) {
             await e.DB.batch([
               e.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(origId),
@@ -8531,6 +9100,8 @@ var onRequest = async (ctx) => {
         await maybeAutoPurgeOldRuns(env).catch(() => {
         });
       }
+      await checkDeferredSeedboxJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
+      });
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
       const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || 80)));
@@ -8786,6 +9357,9 @@ var onRequest = async (ctx) => {
       const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(body.maxParallel || MAX_PARALLEL_RUNNERS)));
       const ts = nowIso();
       const createdJobIds = [];
+      const immediateDispatchIds = [];
+      const deferredJobIds = [];
+      const sbLabelName = runnerSeedbox?.label || "Seedbox";
       for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
         const item = items[itemIdx];
         const srcUrl = String(item.url).trim();
@@ -8806,6 +9380,30 @@ var onRequest = async (ctx) => {
         const cleanSelNames = Array.isArray(item.torrentSelectedNames) ? item.torrentSelectedNames.map((n) => String(n || "").trim().slice(0, 240)).filter(Boolean).slice(0, 200) : void 0;
         const cleanSelPaths = Array.isArray(item.seedboxSelectedPaths) ? item.seedboxSelectedPaths.map((p) => String(p || "").trim().slice(0, 400)).filter(Boolean).slice(0, 400) : void 0;
         const sbCleanup = item.seedboxCleanup === "delete_after" || item.seedboxCleanup === "keep_seeding" ? item.seedboxCleanup : staged?.isPrivate ? appSettings.seedboxDefaultPrivateCleanup : appSettings.seedboxDefaultPublicCleanup;
+        let itemReadyNow = true;
+        let itemInitialProg = 1;
+        if (staged) {
+          itemReadyNow = staged.readyNow;
+          itemInitialProg = Math.max(0, Math.min(1, staged.initialProgress));
+          const hasFilter = Boolean(
+            item.selectedFiles && item.selectedFiles !== "all" || cleanSelPaths && cleanSelPaths.length > 0
+          );
+          if (staged.fileSnapshot && staged.fileSnapshot.length > 0 && hasFilter) {
+            const selStr = expandSelectedIndexSet(item.selectedFiles);
+            const selIds = selStr ? new Set(Array.from(selStr, (s) => Number(s)).filter((n) => n > 0)) : null;
+            const selPaths = cleanSelPaths?.length ? new Set(cleanSelPaths.map(normalizeRelPath).filter(Boolean)) : null;
+            const ev = evaluateSeedboxFilesReadiness(staged.fileSnapshot, selIds, selPaths, true);
+            if (ev.matchedCount > 0) {
+              itemReadyNow = ev.ready;
+              itemInitialProg = ev.progress;
+            }
+          }
+        }
+        const isDeferredSb = Boolean(staged && !itemReadyNow);
+        const isGroupLeader = Boolean(staged && gKey && sbGroupMap.get(gKey)?.leaderIdx === itemIdx);
+        const initStatus = isDeferredSb ? "downloading" : "queued";
+        const initPct = staged ? isDeferredSb ? Number((12 + itemInitialProg * 9).toFixed(1)) : 21 : 0;
+        const initStage = staged ? isDeferredSb ? `${sbLabelName}: ${itemInitialProg > 0 ? `Downloading ${(itemInitialProg * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLabelName}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
         const itemConfig = {
           ...config,
           ...itemCustomName ? { customName: itemCustomName } : {},
@@ -8821,7 +9419,13 @@ var onRequest = async (ctx) => {
             seedboxOwned: staged.seedboxOwned,
             seedboxCleanup: staged.seedboxOwned ? sbCleanup : "keep_seeding",
             seedboxSavePath: staged.savePath,
-            ...cleanSelPaths?.length ? { seedboxSelectedPaths: cleanSelPaths } : {}
+            ...cleanSelPaths?.length ? { seedboxSelectedPaths: cleanSelPaths } : {},
+            ...isDeferredSb ? {
+              seedboxDeferred: true,
+              seedboxDeferredMaxParallel: maxParallel,
+              seedboxPublicAutoUpload: Boolean(staged.publicAutoUpload && isGroupLeader),
+              seedboxInitialUpLimitBytes: staged.initialUpLimitBytes
+            } : { seedboxDeferred: false }
           } : stype === "torrent" || stype === "magnet" ? { torrentEngine: "runner" } : {}
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
@@ -8831,7 +9435,7 @@ var onRequest = async (ctx) => {
           `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
            progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
            selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           jobId,
           batchId,
@@ -8839,7 +9443,9 @@ var onRequest = async (ctx) => {
           srcUrl,
           urlHash,
           stype,
-          staged ? "Staged on Seedbox \xB7 waiting for runner..." : "Waiting for GitHub runner...",
+          initStatus,
+          initStage,
+          initPct,
           presetId,
           presetName,
           JSON.stringify(itemConfig),
@@ -8875,9 +9481,7 @@ var onRequest = async (ctx) => {
               seedbox: {
                 ...runnerSeedbox,
                 tracker_tier: staged.trackerTier,
-                public_auto_upload: Boolean(
-                  staged.publicAutoUpload && gKey && sbGroupMap.get(gKey)?.leaderIdx === itemIdx
-                ),
+                public_auto_upload: Boolean(staged.publicAutoUpload && isGroupLeader),
                 initial_up_limit_bytes: staged.initialUpLimitBytes
               }
             } : {}
@@ -8886,41 +9490,68 @@ var onRequest = async (ctx) => {
         );
         await env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(jobId, "job", enc, ts).run();
         createdJobIds.push(jobId);
-      }
-      try {
-        const dispatched = await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
-        await saveDispatchedRunInfo(env, createdJobIds, dispatched);
-        const sbCount = createdJobIds.length > 0 ? stagedByGroup.size : 0;
-        await logActivity(env, {
-          level: "ok",
-          category: "job",
-          action: "job.dispatch",
-          message: `Dispatched ${createdJobIds.length} job${createdJobIds.length === 1 ? "" : "s"} (${sbCount > 0 ? "Seedbox" : "Runner"}, cap ${Math.min(maxParallel, createdJobIds.length)}\xD7)`,
-          entityId: batchId || createdJobIds[0] || null,
-          details: { count: createdJobIds.length, maxParallel: Math.min(maxParallel, createdJobIds.length), runId: dispatched.runId, seedboxGroups: sbCount }
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
-        for (const jid of createdJobIds) {
-          await env.DB.prepare(
-            "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
-          ).bind(msg, nowIso(), nowIso(), jid).run();
-          await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
+        if (isDeferredSb) {
+          deferredJobIds.push(jobId);
+        } else {
+          immediateDispatchIds.push(jobId);
         }
+      }
+      if (immediateDispatchIds.length > 0) {
+        try {
+          const dispatched = await dispatchCompressWorkflow(
+            env,
+            immediateDispatchIds,
+            Math.min(maxParallel, immediateDispatchIds.length)
+          );
+          await saveDispatchedRunInfo(env, immediateDispatchIds, dispatched);
+          const sbCount = stagedByGroup.size;
+          await logActivity(env, {
+            level: "ok",
+            category: "job",
+            action: "job.dispatch",
+            message: `Dispatched ${immediateDispatchIds.length} job${immediateDispatchIds.length === 1 ? "" : "s"} (${sbCount > 0 ? "Seedbox" : "Runner"}, cap ${Math.min(maxParallel, immediateDispatchIds.length)}\xD7)${deferredJobIds.length > 0 ? ` \xB7 ${deferredJobIds.length} waiting on ${sbLabelName}` : ""}`,
+            entityId: batchId || immediateDispatchIds[0] || null,
+            details: {
+              count: immediateDispatchIds.length,
+              deferred: deferredJobIds.length,
+              maxParallel: Math.min(maxParallel, immediateDispatchIds.length),
+              runId: dispatched.runId,
+              seedboxGroups: sbCount
+            }
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
+          for (const jid of immediateDispatchIds) {
+            await env.DB.prepare(
+              "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
+            ).bind(msg, nowIso(), nowIso(), jid).run();
+            await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
+          }
+          await logActivity(env, {
+            level: "err",
+            category: "github",
+            action: "job.dispatch_failed",
+            message: `GitHub dispatch failed (${immediateDispatchIds.length} job(s)): ${msg}`,
+            entityId: batchId || immediateDispatchIds[0] || null
+          });
+          return errorJson(msg, 502);
+        }
+      } else if (deferredJobIds.length > 0) {
         await logActivity(env, {
-          level: "err",
-          category: "github",
-          action: "job.dispatch_failed",
-          message: `GitHub dispatch failed (${createdJobIds.length} job(s)): ${msg}`,
-          entityId: batchId || createdJobIds[0] || null
+          level: "info",
+          category: "seedbox",
+          action: "seedbox.deferred",
+          message: `Staged ${deferredJobIds.length} job${deferredJobIds.length === 1 ? "" : "s"} on ${sbLabelName} \u2014 GitHub runner will auto-start at 100%`,
+          entityId: batchId || deferredJobIds[0] || null,
+          details: { deferred: deferredJobIds.length, maxParallel }
         });
-        return errorJson(msg, 502);
       }
       return withCookie(
         json({
           ok: true,
           batchId,
           jobIds: createdJobIds,
+          deferredCount: deferredJobIds.length,
           album: albumId ? { id: albumId, name: albumName, url: albumUrl } : null,
           createdAlbum,
           ...fallbackWarnings.length ? { warnings: fallbackWarnings } : {}
@@ -9127,9 +9758,11 @@ var onRequest = async (ctx) => {
       const nextCfg = { ...origCfg, ...body.config || {} };
       delete nextCfg.skipEncodeRequested;
       delete nextCfg.skipEncodeDelivery;
+      delete nextCfg.seedboxDeferred;
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
       let includeSeedbox = false;
+      let stagedSingle = null;
       const isSbUri = String(orig.source_url || "").toLowerCase().startsWith("seedbox://");
       if ((nextCfg.torrentEngine === "seedbox" || isSbUri) && runnerSeedbox) {
         try {
@@ -9151,6 +9784,7 @@ var onRequest = async (ctx) => {
             cleanup: nextCfg.seedboxCleanup || appSettings.seedboxDefaultPrivateCleanup,
             settings: appSettings
           });
+          stagedSingle = staged;
           nextCfg.torrentEngine = "seedbox";
           nextCfg.seedboxHash = staged.hash;
           nextCfg.seedboxOwned = staged.seedboxOwned;
@@ -9175,6 +9809,20 @@ var onRequest = async (ctx) => {
       } else if (nextCfg.torrentEngine === "seedbox") {
         nextCfg.torrentEngine = "runner";
       }
+      const isDeferredSb = Boolean(stagedSingle && !stagedSingle.readyNow);
+      const sbPctInit = stagedSingle ? Math.max(0, Math.min(1, stagedSingle.initialProgress)) : 0;
+      const sbLbl = runnerSeedbox?.label || "Seedbox";
+      if (isDeferredSb && stagedSingle) {
+        nextCfg.seedboxDeferred = true;
+        nextCfg.seedboxDeferredMaxParallel = 1;
+        nextCfg.seedboxPublicAutoUpload = stagedSingle.publicAutoUpload;
+        nextCfg.seedboxInitialUpLimitBytes = stagedSingle.initialUpLimitBytes;
+      } else {
+        nextCfg.seedboxDeferred = false;
+      }
+      const initStatus = isDeferredSb ? "downloading" : "queued";
+      const initPct = stagedSingle ? isDeferredSb ? Number((12 + sbPctInit * 9).toFixed(1)) : 21 : 0;
+      const initStage = stagedSingle ? isDeferredSb ? `${sbLbl}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLbl}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
       const newId = randomId("j");
       const ts = nowIso();
       const retryDelivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
@@ -9182,14 +9830,16 @@ var onRequest = async (ctx) => {
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
          selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         newId,
         String(orig.title),
         String(orig.source_url),
         String(orig.source_url_hash),
         String(orig.source_type),
-        includeSeedbox ? "Staged on Seedbox \xB7 waiting for runner..." : "Waiting for GitHub runner...",
+        initStatus,
+        initStage,
+        initPct,
         body.presetId || String(orig.preset_id),
         body.presetName || String(orig.preset_name),
         JSON.stringify(nextCfg),
@@ -9226,16 +9876,26 @@ var onRequest = async (ctx) => {
         env.PAYLOAD_SECRET
       );
       await env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(newId, "job", enc, ts).run();
-      const dispatched = await dispatchCompressWorkflow(env, [newId], 1);
-      await saveDispatchedRunInfo(env, [newId], dispatched);
-      await logActivity(env, {
-        level: "ok",
-        category: "job",
-        action: "job.retry",
-        message: `Retried "${String(orig.title).slice(0, 80)}"${includeSeedbox ? " (Seedbox)" : ""}`,
-        entityId: newId,
-        details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
-      });
+      if (!isDeferredSb) {
+        const dispatched = await dispatchCompressWorkflow(env, [newId], 1);
+        await saveDispatchedRunInfo(env, [newId], dispatched);
+        await logActivity(env, {
+          level: "ok",
+          category: "job",
+          action: "job.retry",
+          message: `Retried "${String(orig.title).slice(0, 80)}"${includeSeedbox ? " (Seedbox)" : ""}`,
+          entityId: newId,
+          details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
+        });
+      } else {
+        await logActivity(env, {
+          level: "info",
+          category: "seedbox",
+          action: "seedbox.deferred",
+          message: `Retried "${String(orig.title).slice(0, 80)}" on ${sbLbl} \u2014 GitHub runner will auto-start at 100%`,
+          entityId: newId
+        });
+      }
       if ((orig.status === "failed" || orig.status === "cancelled") && !orig.release_tag) {
         await ensurePreviewTable(env).catch(() => {
         });
@@ -9246,7 +9906,7 @@ var onRequest = async (ctx) => {
           env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(mRetry[1])
         ]);
       }
-      return withCookie(json({ ok: true, jobId: newId }), slidingCookie);
+      return withCookie(json({ ok: true, jobId: newId, deferred: isDeferredSb }), slidingCookie);
     }
     const mDelRel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/release$/);
     if (mDelRel && request.method === "DELETE") {

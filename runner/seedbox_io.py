@@ -71,6 +71,14 @@ def scrub_seedbox_secrets(text: str, secrets: list[str]) -> str:
     return out
 
 
+class _PermanentSeedboxError(RuntimeError):
+    """Non-retryable Seedbox condition (torrent deleted, qBt error state, or invalid credentials)."""
+    pass
+
+
+_RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504}
+
+
 class RemoteQbtClient:
     """Strictly read-only qBittorrent v5 WebUI monitor for waiting on staged files."""
 
@@ -86,25 +94,58 @@ class RemoteQbtClient:
     def login(self, force: bool = False) -> None:
         if self._logged_in and not force:
             return
-        r = self.sess.post(
-            f"{self.base_url}/api/v2/auth/login",
-            data={"username": self.username, "password": self.password},
-            timeout=20.0,
-        )
-        ok = r.status_code == 204 or (r.status_code == 200 and r.text.strip().lower().startswith("ok"))
-        if not ok:
-            raise RuntimeError(f"Seedbox login failed (HTTP {r.status_code})")
-        self._logged_in = True
+        last_err: Exception | None = None
+        for attempt in range(1, 5):
+            try:
+                r = self.sess.post(
+                    f"{self.base_url}/api/v2/auth/login",
+                    data={"username": self.username, "password": self.password},
+                    timeout=20.0,
+                )
+                ok = r.status_code == 204 or (r.status_code == 200 and r.text.strip().lower().startswith("ok"))
+                if ok:
+                    self._logged_in = True
+                    return
+                if r.status_code == 403:
+                    raise _PermanentSeedboxError("Seedbox login rejected (HTTP 403)")
+                if r.status_code in _RETRYABLE_HTTP and attempt < 4:
+                    time.sleep(min(6.0, 1.2 * attempt))
+                    continue
+                raise ConnectionError(f"Seedbox login HTTP {r.status_code}")
+            except _PermanentSeedboxError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                if attempt < 4:
+                    time.sleep(min(6.0, 1.2 * attempt))
+                    continue
+                raise ConnectionError(f"Seedbox login failed: {exc}") from exc
+        raise ConnectionError(f"Seedbox login failed: {last_err}")
 
     def get_json(self, path: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> Any:
-        self.login(False)
-        r = self.sess.get(f"{self.base_url}{path}", params=params, timeout=timeout)
-        if r.status_code == 403:
-            self.login(True)
-            r = self.sess.get(f"{self.base_url}{path}", params=params, timeout=timeout)
-        if r.status_code != 200:
-            raise RuntimeError(f"Seedbox API {path} HTTP {r.status_code}")
-        return r.json()
+        last_err: Exception | None = None
+        for attempt in range(1, 5):
+            try:
+                self.login(False)
+                r = self.sess.get(f"{self.base_url}{path}", params=params, timeout=timeout)
+                if r.status_code in (401, 403):
+                    self.login(True)
+                    r = self.sess.get(f"{self.base_url}{path}", params=params, timeout=timeout)
+                if r.status_code == 200:
+                    return r.json()
+                if r.status_code in _RETRYABLE_HTTP and attempt < 4:
+                    time.sleep(min(6.0, 1.2 * attempt))
+                    continue
+                raise ConnectionError(f"Seedbox API {path} HTTP {r.status_code}")
+            except _PermanentSeedboxError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                if attempt < 4:
+                    time.sleep(min(6.0, 1.2 * attempt))
+                    continue
+                raise ConnectionError(f"Seedbox API {path} error: {exc}") from exc
+        raise ConnectionError(f"Seedbox API {path} failed: {last_err}")
 
     def set_upload_limit(self, torrent_hash: str, limit_bytes: int, timeout: float = 10.0) -> bool:
         """Strictly scoped helper for safe adaptive public-swarm upload capping."""
@@ -294,25 +335,25 @@ def wait_for_seedbox_files(
         try:
             arr = qbt.get_json("/api/v2/torrents/info", params={"hashes": t_hash}, timeout=15.0)
             if not arr:
-                raise RuntimeError("Torrent was removed from Seedbox before transfer completed.")
+                raise _PermanentSeedboxError("Torrent was removed from Seedbox before transfer completed.")
             t = arr[0]
             state = str(t.get("state") or "")
             if state in ("error", "missingFiles"):
-                raise RuntimeError(f"Seedbox torrent error (state={state}).")
+                raise _PermanentSeedboxError(f"Seedbox torrent error (state={state}).")
 
             q_files: list[dict[str, Any]] = []
             if state != "metaDL":
                 q_files = qbt.get_json("/api/v2/torrents/files", params={"hash": t_hash}, timeout=15.0) or []
             consec_net_err = 0
-        except RuntimeError:
+        except _PermanentSeedboxError:
             raise
         except Exception as exc:
             consec_net_err += 1
-            if consec_net_err >= 8:
+            if consec_net_err >= 12:
                 raise RuntimeError(
-                    f"Lost connection to Seedbox API: {scrub_seedbox_secrets(str(exc), secrets)[:200]}"
+                    f"Lost connection to Seedbox API after retries: {scrub_seedbox_secrets(str(exc), secrets)[:180]}"
                 ) from exc
-            time.sleep(min(10.0, 2.0 * consec_net_err))
+            time.sleep(min(15.0, 2.5 * consec_net_err))
             continue
 
         assigned = _match_assigned_files(q_files, selected_files, selected_paths) if q_files else []

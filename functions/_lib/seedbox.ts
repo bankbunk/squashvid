@@ -1045,6 +1045,14 @@ export interface StageTorrentParams {
   settings: AppSettings;
 }
 
+export interface SeedboxRawFileSnapshot {
+  index: number;
+  name: string;
+  size: number;
+  progress: number;
+  priority: number;
+}
+
 export interface StagedSeedboxResult {
   hash: string;
   savePath: string;
@@ -1055,6 +1063,129 @@ export interface StagedSeedboxResult {
   trackerLabel: string | null;
   publicAutoUpload: boolean;
   initialUpLimitBytes: number;
+  readyNow: boolean;
+  initialProgress: number;
+  fileSnapshot?: SeedboxRawFileSnapshot[];
+}
+
+export function evaluateSeedboxFilesReadiness(
+  qFiles: SeedboxRawFileSnapshot[],
+  wantedIds1Based: Set<number> | null,
+  wantedRelPaths: Set<string> | null,
+  existingPartialDefault = true,
+): { ready: boolean; progress: number; totalBytes: number; matchedCount: number } {
+  if (!qFiles.length) return { ready: false, progress: 0, totalBytes: 0, matchedCount: 0 };
+  const normPaths = wantedRelPaths && wantedRelPaths.size > 0 ? wantedRelPaths : null;
+  const barePaths = normPaths ? new Set(Array.from(normPaths).filter((p) => !p.includes('/'))) : null;
+
+  const entries = qFiles.map((f, i) => {
+    const idx0 = typeof f.index === 'number' ? f.index : i;
+    const fullNorm = normalizeRelPath(f.name);
+    const slash = fullNorm.indexOf('/');
+    const strippedNorm = slash > 0 ? fullNorm.slice(slash + 1) : fullNorm;
+    const baseNorm = fullNorm.split('/').pop() || fullNorm;
+    return { f, idx0, fullNorm, strippedNorm, baseNorm };
+  });
+
+  let matchedIdxSet: Set<number> | null = null;
+  if (normPaths) {
+    const byPath = new Set<number>();
+    for (const e of entries) {
+      if (
+        normPaths.has(e.fullNorm) ||
+        normPaths.has(e.strippedNorm) ||
+        (barePaths && barePaths.size > 0 && barePaths.has(e.baseNorm))
+      ) {
+        byPath.add(e.idx0);
+      }
+    }
+    if (byPath.size > 0) matchedIdxSet = byPath;
+  }
+
+  let matchedCount = 0;
+  let totalBytes = 0;
+  let doneBytes = 0;
+  let allComplete = true;
+
+  for (const e of entries) {
+    let isWanted = false;
+    if (!wantedIds1Based && !normPaths) {
+      isWanted = existingPartialDefault ? e.f.progress >= 0.9999 || e.f.priority > 0 : true;
+    } else if (matchedIdxSet) {
+      isWanted = matchedIdxSet.has(e.idx0);
+    } else if (wantedIds1Based) {
+      isWanted = wantedIds1Based.has(e.idx0 + 1);
+    }
+    if (!isWanted) continue;
+    matchedCount += 1;
+    const sz = Math.max(1, e.f.size || 0);
+    const pr = Math.max(0, Math.min(1, e.f.progress || 0));
+    totalBytes += sz;
+    doneBytes += sz * pr;
+    if (pr < 0.9999) allComplete = false;
+  }
+
+  if (matchedCount === 0) return { ready: false, progress: 0, totalBytes: 0, matchedCount: 0 };
+  return {
+    ready: allComplete,
+    progress: totalBytes > 0 ? Math.max(0, Math.min(1, doneBytes / totalBytes)) : allComplete ? 1 : 0,
+    totalBytes,
+    matchedCount,
+  };
+}
+
+export async function getSeedboxTorrentRawFiles(
+  env: Env,
+  hash: string,
+  timeoutMs = 6000,
+): Promise<SeedboxRawFileSnapshot[]> {
+  const clean = String(hash || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return [];
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return [];
+  try {
+    const qFiles = await qbtJson<QbtRawFile[]>(
+      cfg,
+      `/api/v2/torrents/files?hash=${encodeURIComponent(clean)}`,
+      {},
+      timeoutMs,
+    );
+    return (qFiles || []).map((f, i) => ({
+      index: typeof f.index === 'number' ? f.index : i,
+      name: String(f.name || ''),
+      size: Number(f.size || 0),
+      progress: Math.max(0, Math.min(1, Number(f.progress || 0))),
+      priority: Number(f.priority ?? 1),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function setSeedboxTorrentUploadLimit(
+  env: Env,
+  hash: string,
+  limitBytes: number,
+): Promise<boolean> {
+  const clean = String(hash || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return false;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return false;
+  try {
+    const res = await qbtFetch(
+      cfg,
+      '/api/v2/torrents/setUploadLimit',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ hashes: clean, limit: String(Math.max(0, Math.round(limitBytes))) }).toString(),
+      },
+      6000,
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 function resolvePublicUploadPolicy(settings: AppSettings): { upLimitBytes: number; autoUpload: boolean } {
@@ -1245,8 +1376,29 @@ export async function stageTorrentOnSeedbox(
       8000,
     ).catch(() => []);
 
+    let existingReadyNow = Number(existing.progress || 0) >= 0.9999 && !DL_STATES.has(String(existing.state || ''));
+    let existingProg = Math.max(0, Math.min(1, Number(existing.progress || 0)));
+    const fileSnapshot: SeedboxRawFileSnapshot[] = qFiles.map((f, i) => ({
+      index: typeof f.index === 'number' ? f.index : i,
+      name: String(f.name || ''),
+      size: Number(f.size || 0),
+      progress: Math.max(0, Math.min(1, Number(f.progress || 0))),
+      priority: Number(f.priority ?? 1),
+    }));
+
     if (qFiles.length > 0) {
       const { wanted, needsDownload } = resolveWantedIndices(qFiles, true);
+      existingReadyNow = !needsDownload && wanted.length > 0;
+      const evalRes = evaluateSeedboxFilesReadiness(
+        fileSnapshot,
+        params.wantedIds1Based,
+        params.wantedRelPaths || null,
+        true,
+      );
+      if (evalRes.matchedCount > 0) {
+        existingProg = evalRes.progress;
+        existingReadyNow = evalRes.ready;
+      }
       const qByIdx = new Map<number, QbtRawFile>();
       for (let i = 0; i < qFiles.length; i++) {
         const idx0 = typeof qFiles[i].index === 'number' ? qFiles[i].index! : i;
@@ -1297,6 +1449,9 @@ export async function stageTorrentOnSeedbox(
       trackerLabel: cls.trackerLabel,
       publicAutoUpload: seedboxOwned && cls.tier === 'public' && pubPol.autoUpload,
       initialUpLimitBytes: seedboxOwned && cls.tier === 'public' ? pubPol.upLimitBytes : 0,
+      readyNow: existingReadyNow,
+      initialProgress: existingProg,
+      ...(fileSnapshot.length > 0 ? { fileSnapshot } : {}),
     };
   }
 
@@ -1467,6 +1622,14 @@ export async function stageTorrentOnSeedbox(
   );
   await startOrResumeQbt(cfg, knownHash);
 
+  const addedProg = Math.max(0, Math.min(1, Number(addedInfo.progress || 0)));
+  const addedSnapshot: SeedboxRawFileSnapshot[] = qFiles.map((f, i) => ({
+    index: typeof f.index === 'number' ? f.index : i,
+    name: String(f.name || ''),
+    size: Number(f.size || 0),
+    progress: Math.max(0, Math.min(1, Number(f.progress || 0))),
+    priority: Number(f.priority ?? 1),
+  }));
   return {
     hash: knownHash,
     savePath: String(addedInfo.save_path || ''),
@@ -1477,6 +1640,9 @@ export async function stageTorrentOnSeedbox(
     trackerLabel: cls.trackerLabel,
     publicAutoUpload: applied.publicAutoUpload,
     initialUpLimitBytes: applied.initialUpLimitBytes,
+    readyNow: addedProg >= 0.9999 && !DL_STATES.has(String(addedInfo.state || '')),
+    initialProgress: addedProg,
+    ...(addedSnapshot.length > 0 ? { fileSnapshot: addedSnapshot } : {}),
   };
 }
 

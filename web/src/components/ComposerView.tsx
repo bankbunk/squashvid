@@ -1360,7 +1360,21 @@ export function ComposerView({
       if (res.warnings?.length) {
         notify(res.warnings[0], 'warn');
       }
-      notify(`Dispatched ${res.jobIds.length} compression job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
+      const defCnt = Number(res.deferredCount || 0);
+      const immCnt = Math.max(0, res.jobIds.length - defCnt);
+      if (defCnt > 0 && immCnt === 0) {
+        notify(
+          `Downloading ${defCnt} job${defCnt === 1 ? '' : 's'} on ${seedboxLabel} — GitHub runner will auto-start at 100%`,
+          'ok',
+        );
+      } else if (defCnt > 0) {
+        notify(
+          `Started ${immCnt} runner${immCnt === 1 ? '' : 's'} · ${defCnt} downloading on ${seedboxLabel} first`,
+          'ok',
+        );
+      } else {
+        notify(`Dispatched ${res.jobIds.length} compression job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
+      }
       onDispatched(res.jobIds.length);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to dispatch job', 'err');

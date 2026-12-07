@@ -237,6 +237,10 @@ export interface EncoderConfig {
   seedboxRatioLimit?: number | null; // Optional per-torrent ratio limit (>0 custom, -1 unlimited, null = default)
   seedboxSavePath?: string; // Remote save_path reported by qBittorrent
   seedboxSelectedPaths?: string[]; // Exact relative paths in torrent for path-first matching
+  seedboxDeferred?: boolean; // True while waiting on Seedbox to reach 100% before launching GitHub Actions
+  seedboxDeferredMaxParallel?: number; // Preserved maxParallel cap for deferred Seedbox batch dispatch
+  seedboxPublicAutoUpload?: boolean; // Safe adaptive upload guard for Squash-owned public torrents while downloading
+  seedboxInitialUpLimitBytes?: number; // Initial upload limit bytes set at staging
   skipEncodeRequested?: boolean; // Mid-job signal to abort FFmpeg and upload raw downloaded file directly
   skipEncodeDelivery?: DeliveryMode; // Optional destination override when skipping encode mid-job
   delivery?: DeliveryMode;

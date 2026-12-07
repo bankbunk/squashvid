@@ -1,0 +1,6 @@
+name = "squash-seedbox-cron"
+main = "seedbox-cron.js"
+compatibility_date = "2025-11-01"
+
+[triggers]
+crons = ["* * * * *"]

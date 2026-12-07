@@ -279,8 +279,13 @@ export function JobsView({
   async function handleRetry(id: string) {
     setBusyId(id);
     try {
-      await api.retryJob(id);
-      notify('Re-dispatched job to GitHub Actions', 'ok');
+      const res = await api.retryJob(id);
+      notify(
+        res.deferred
+          ? 'Downloading on Seedbox — GitHub runner will auto-start at 100%'
+          : 'Re-dispatched job to GitHub Actions',
+        'ok',
+      );
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Retry failed', 'err');
@@ -741,6 +746,14 @@ export function JobsView({
                         >
                           {job.output_info?.torrentRoute ||
                             (job.config?.torrentEngine === 'seedbox' ? 'Seedbox' : 'WARP')}
+                        </span>
+                      ) : null}
+                      {active && job.config?.seedboxDeferred && !job.gh_run_id ? (
+                        <span
+                          className="badge"
+                          title="Downloading on Seedbox first — 0 GitHub Actions runners used until selected files reach 100%"
+                        >
+                          Runner auto-starts at 100%
                         </span>
                       ) : null}
                       {typeof job.output_info?.torrentUploadedBytes === 'number' ? (() => {

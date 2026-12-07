@@ -249,6 +249,7 @@ export const api = {
       ok: boolean;
       batchId: string | null;
       jobIds: string[];
+      deferredCount?: number;
       album: { id: string; name: string; url: string } | null;
       createdAlbum?: BunkrAlbum | null;
       warnings?: string[];
@@ -288,7 +289,7 @@ export const api = {
     `/api/jobs/${encodeURIComponent(id)}/preview?size=${size}`,
 
   retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string }) =>
-    req<{ ok: boolean; jobId: string }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
+    req<{ ok: boolean; jobId: string; deferred?: boolean }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
@@ -397,6 +398,7 @@ export const api = {
       ok: boolean;
       batchId: string | null;
       jobIds: string[];
+      deferredCount?: number;
       album: { id: string; name: string; url: string } | null;
       createdAlbum?: BunkrAlbum | null;
     }>('/api/telegram/inbox/start', { method: 'POST', body: JSON.stringify(payload) }),
