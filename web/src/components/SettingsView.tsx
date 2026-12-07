@@ -470,7 +470,7 @@ export function SettingsView({
                     onChange={(e) => setDraft({ ...draft, seedboxDefaultPublicCleanup: e.target.value as SeedboxCleanupPolicy })}
                   >
                     <option value="delete_after">Delete from Seedbox</option>
-                    <option value="keep_seeding">Keep Seeding</option>
+                    <option value="keep_seeding">Keep on Seedbox (auto-stopped)</option>
                   </select>
                 </div>
                 <div className="field">

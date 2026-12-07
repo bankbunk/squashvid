@@ -735,9 +735,13 @@ export function TorrentFileBrowser({
                   className={`seg-btn accent ${seedboxCleanup === 'keep_seeding' ? 'active' : ''}`}
                   style={{ padding: '3px 8px', fontSize: 11 }}
                   onClick={() => onSeedboxCleanupChange('keep_seeding')}
-                  title="Keep seeding on Seedbox to build tracker ratio (respects qBittorrent ratio limits)"
+                  title={
+                    (trackerTier === 'public' || (!trackerTier && !isPrivate))
+                      ? 'Keep the files on Seedbox after the job. Public torrents are stopped automatically at 100% (no upload, no bandwidth); delete them later whenever you want'
+                      : 'Keep seeding on Seedbox to build tracker ratio (respects qBittorrent ratio limits)'
+                  }
                 >
-                  Keep Seeding
+                  {(trackerTier === 'public' || (!trackerTier && !isPrivate)) ? 'Keep (stopped)' : 'Keep Seeding'}
                 </button>
               </div>
               {(trackerTier === 'public' || (!trackerTier && !isPrivate)) ? (
