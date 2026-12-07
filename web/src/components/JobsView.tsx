@@ -849,7 +849,30 @@ export function JobsView({
                   {/* Action Buttons */}
                   <div className="row-wrap" style={{ gap: 5 }}>
                     {active ? (
-                      <>
+                      job.album_url ? (
+                        <div className="btn-split" role="group" aria-label="Album">
+                          <a
+                            href={job.album_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="btn btn-xs"
+                            title={`Open ${job.album_name || 'album'} on Bunkr`}
+                          >
+                            <FolderOpen size={11} />
+                            {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Album')}
+                          </a>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={isBusy}
+                            onClick={() => openAlbumPicker([job.id], job)}
+                            title="Change Bunkr album destination for this running job"
+                            aria-label="Change album"
+                          >
+                            <FolderInput size={11} />
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
                           className="btn btn-xs"
@@ -860,19 +883,7 @@ export function JobsView({
                           <FolderInput size={11} />
                           {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Set Album')}
                         </button>
-                        {job.album_url ? (
-                          <a
-                            href={job.album_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="btn btn-xs btn-ghost"
-                            title={`Open ${job.album_name || 'album'} on Bunkr`}
-                            aria-label="Open Bunkr album"
-                          >
-                            <ExternalLink size={10} />
-                          </a>
-                        ) : null}
-                      </>
+                      )
                     ) : job.album_url ? (
                       <a href={job.album_url} target="_blank" rel="noreferrer" className="btn btn-xs">
                         <FolderOpen size={11} />
