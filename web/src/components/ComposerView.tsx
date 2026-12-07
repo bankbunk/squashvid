@@ -719,8 +719,8 @@ export function ComposerView({
       if (!silentStart) {
         notify(
           res.via === 'seedbox'
-            ? `Fetching magnet metadata on ${seedboxLabel} (0 GitHub Actions runs)…`
-            : 'Remote inspect started (~20–60s, exits immediately — 0 idle min)',
+            ? `Fetching magnet metadata via ${seedboxLabel}…`
+            : 'Remote inspect started (~20–60s)',
           'info',
         );
       }
@@ -1608,16 +1608,20 @@ export function ComposerView({
                 const rem = remoteInspections[pf.normalizedUrl];
                 const pickerFiles = rem?.status === 'ready' ? rem.files : pf.files;
                 const selSet = selectedByUrl[pf.normalizedUrl];
-                const isInspecting = rem && (rem.status === 'queued' || rem.status === 'running');
+                const isInspecting = Boolean(rem && (rem.status === 'queued' || rem.status === 'running'));
+                const effectiveStatus =
+                  rem?.status === 'ready' ? 'ready' : rem?.status === 'failed' ? 'error' : pf.status;
 
                 return (
-                  <div key={pf.normalizedUrl} className={`pf-item ${pf.status}`}>
+                  <div key={pf.normalizedUrl} className={`pf-item ${effectiveStatus}`}>
                     <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                       <div className="row-wrap" style={{ minWidth: 0, flex: 1 }}>
-                        {pf.status === 'ready' ? (
+                        {effectiveStatus === 'ready' ? (
                           <CheckCircle2 size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                        ) : pf.status === 'error' ? (
+                        ) : effectiveStatus === 'error' ? (
                           <XCircle size={14} style={{ color: 'var(--rose)', flexShrink: 0 }} />
+                        ) : isInspecting ? (
+                          <Loader2 size={14} className="spin" style={{ color: 'var(--cyan)', flexShrink: 0 }} />
                         ) : (
                           <HelpCircle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
                         )}
@@ -1771,8 +1775,8 @@ export function ComposerView({
                               onClick={() => void triggerRemoteInspect(pf.normalizedUrl, pf.sourceType)}
                               title={
                                 useSbInspect
-                                  ? `Fetches magnet file list directly via ${seedboxLabel} (0 GitHub Actions runs, 0 B downloaded)`
-                                  : 'Runs short inspect job (~30s) then exits with 0 idle minutes'
+                                  ? `Fetch magnet file list via ${seedboxLabel}`
+                                  : 'Inspect remote file list before downloading'
                               }
                             >
                               {isInspecting ? <Loader2 size={11} className="spin" /> : <Radar size={11} />}
@@ -1804,10 +1808,10 @@ export function ComposerView({
                     <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
                       {pf.sourceType === 'magnet' && seedboxOk
                         ? rem?.status === 'ready'
-                          ? `Loaded ${rem.files.length} file(s) via ${seedboxLabel} · 0 GitHub Actions runs used.`
+                          ? `Loaded ${rem.files.length} file${rem.files.length === 1 ? '' : 's'} via ${seedboxLabel}.`
                           : isInspecting
-                            ? `Fetching magnet file list on ${seedboxLabel} (0 GitHub Actions runs, 0 B video downloaded)…`
-                            : `Valid magnet — inspect directly via ${seedboxLabel} (0 GitHub Actions runs) or dispatch full torrent.`
+                            ? `Fetching file list on ${seedboxLabel}…`
+                            : `Valid magnet — inspect via ${seedboxLabel} or dispatch directly.`
                         : pf.message}
                     </div>
 
