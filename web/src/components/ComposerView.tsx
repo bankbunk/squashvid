@@ -261,7 +261,7 @@ export function ComposerView({
         albumUrl: state.albumMode === 'existing' ? selAlbum?.url : undefined,
         newAlbumName: state.albumMode === 'create_new' ? state.newAlbumName.trim() : undefined,
         newAlbumPublic: state.newAlbumPublic,
-        maxParallel: state.maxParallel,
+        maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS))),
         cookies: cookies.trim() || undefined,
       });
       if (res.createdAlbum) onAlbumCreated?.(res.createdAlbum);
@@ -1297,7 +1297,7 @@ export function ComposerView({
         albumUrl: chosenAlbum?.url,
         newAlbumName: state.newAlbumName.trim() || undefined,
         newAlbumPublic: state.newAlbumPublic,
-        maxParallel: state.maxParallel,
+        maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS))),
       });
       if (res.createdAlbum) {
         onAlbumCreated?.(res.createdAlbum);
@@ -1393,6 +1393,21 @@ export function ComposerView({
               <Send size={14} />
               Telegram Bot Inbox
               <span className="badge cyan">{tgInbox.length} queued</span>
+              {tgInbox.length > 1 ? (() => {
+                const savedCap = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS)));
+                const effRunners = Math.min(savedCap, tgInbox.length);
+                const isCappedBelowMax = savedCap < Math.min(MAX_PARALLEL_RUNNERS, tgInbox.length);
+                return (
+                  <span
+                    className={`badge ${isCappedBelowMax ? 'amber' : 'muted'}`}
+                    style={{ cursor: 'pointer' }}
+                    title={`Will launch up to ${effRunners} parallel runners (saved cap: ${savedCap}/${MAX_PARALLEL_RUNNERS}). Click to adjust Parallel Runners below.`}
+                    onClick={() => document.getElementById('max-parallel')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                  >
+                    {effRunners}× runners
+                  </span>
+                );
+              })() : null}
             </h2>
             <div className="row-wrap" style={{ gap: 6 }}>
               <button
@@ -1417,7 +1432,7 @@ export function ComposerView({
                 className="btn btn-xs btn-primary"
                 disabled={tgStarting}
                 onClick={() => void handleStartTgInbox()}
-                title="Dispatch all queued Telegram items using the preset, encoder tabs & Bunkr album selected below"
+                title={`Dispatch all queued Telegram items using the preset, encoder tabs, Bunkr album & Parallel Runners cap (${Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS)))}×) selected below`}
               >
                 {tgStarting ? <Loader2 size={11} className="spin" /> : <Zap size={11} />}
                 Start {tgInbox.length} with below settings
@@ -2383,21 +2398,22 @@ export function ComposerView({
               </div>
             </div>
 
-            {dispatchItems.length > 1 ? (() => {
-              const sliderMax = Math.min(MAX_PARALLEL_RUNNERS, Math.max(2, dispatchItems.length));
-              const activeParallel = Math.max(1, Math.min(state.maxParallel, sliderMax));
+            {dispatchItems.length > 1 || tgInbox.length > 1 ? (() => {
+              const savedCap = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS)));
+              const batchCount = dispatchItems.length > 1 ? dispatchItems.length : tgInbox.length;
+              const effectiveRunners = Math.min(savedCap, batchCount);
               return (
                 <div
                   className="field"
-                  style={{ width: 170 }}
-                  title={`Up to ${MAX_PARALLEL_RUNNERS} concurrent Linux runners (GitHub Free limit)${state.maxParallel > sliderMax ? ` · Saved cap: ${state.maxParallel}×` : ''}`}
+                  style={{ width: 180 }}
+                  title={`Max concurrent Linux runners: ${savedCap}× (this batch of ${batchCount} uses ${effectiveRunners} runner${effectiveRunners === 1 ? '' : 's'} · GitHub Free limit: ${MAX_PARALLEL_RUNNERS})`}
                 >
                   <label htmlFor="max-parallel" className="field-label">
                     Parallel Runners
                     <span className="mono" style={{ color: 'var(--accent-bright)' }}>
-                      {activeParallel}×
-                      {sliderMax < MAX_PARALLEL_RUNNERS && state.maxParallel > sliderMax ? (
-                        <span style={{ color: 'var(--text-3)', fontWeight: 400 }}> / {state.maxParallel}</span>
+                      {savedCap}×
+                      {effectiveRunners < savedCap ? (
+                        <span style={{ color: 'var(--text-3)', fontWeight: 400 }}> ({effectiveRunners})</span>
                       ) : null}
                     </span>
                   </label>
@@ -2405,8 +2421,8 @@ export function ComposerView({
                     id="max-parallel"
                     type="range"
                     min={1}
-                    max={sliderMax}
-                    value={activeParallel}
+                    max={MAX_PARALLEL_RUNNERS}
+                    value={savedCap}
                     onChange={(e) => onStateChange({ ...state, maxParallel: Number(e.target.value) })}
                   />
                 </div>

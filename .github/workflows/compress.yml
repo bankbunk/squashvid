@@ -10,7 +10,7 @@ on:
       max_parallel:
         description: 'Maximum concurrent runner jobs (1-20)'
         required: false
-        default: '3'
+        default: '20'
         type: string
 
 permissions:

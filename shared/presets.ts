@@ -177,7 +177,7 @@ export const DEFAULT_COMPOSER_STATE: ComposerSavedState = {
   albumId: '',
   newAlbumName: '',
   newAlbumPublic: false,
-  maxParallel: 3,
+  maxParallel: MAX_PARALLEL_RUNNERS,
   activeSettingsTab: 'video',
   settingsExpanded: false,
 };

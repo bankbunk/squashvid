@@ -1802,7 +1802,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         ...DEFAULT_COMPOSER_STATE,
         ...current,
         ...incoming,
-        maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(incoming.maxParallel ?? current.maxParallel) || 3)),
+        maxParallel: Math.max(
+          1,
+          Math.min(MAX_PARALLEL_RUNNERS, Number(incoming.maxParallel ?? current.maxParallel) || MAX_PARALLEL_RUNNERS),
+        ),
         config: {
           ...BASE_ENCODER_CONFIG,
           ...current.config,
@@ -2455,7 +2458,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       }
 
       const batchId = items.length > 1 ? randomId('batch') : null;
-      const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(body.maxParallel || 3)));
+      const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Number(body.maxParallel || MAX_PARALLEL_RUNNERS)));
       const ts = nowIso();
       const createdJobIds: string[] = [];
 
@@ -3154,7 +3157,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         albumUrl: body.albumUrl || null,
         newAlbumName: body.newAlbumName || null,
         newAlbumPublic: Boolean(body.newAlbumPublic),
-        maxParallel: Number(body.maxParallel || 4),
+        maxParallel: Number(body.maxParallel || MAX_PARALLEL_RUNNERS),
         cookies: body.cookies,
         rememberCreatedAlbumInBot: false,
       });
