@@ -665,7 +665,7 @@ export function JobsView({
             ].filter(Boolean);
             const showSourceLine = /^https?:\/\//i.test(job.source_url || '');
             const isSeedboxStage = /^Giga-Rapid:/i.test(job.stage_label || '');
-            const stageText = fileCount > 1 ? job.stage_label || '' : (job.stage_label || '').replace(/^Encoding\s+1\/1\b/, 'Encoding');
+            const stageText = fileCount > 1 ? job.stage_label || '' : (job.stage_label || '').replace(/\s+1\/1\b/g, '');
             const speedText = (job.speed_text || '').replace(isSeedboxStage ? /\s*·\s*Giga-Rapid\s*$/i : /$^/, '');
             const etaClock =
               job.eta_sec && job.eta_sec > 0
