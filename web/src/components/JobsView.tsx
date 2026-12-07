@@ -1064,7 +1064,7 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                 ) : null}
 
                 {/* Output Files (collapsed cleanly when > 4 files so multi-file packs never stretch the list) */}
-                {job.files.length > 0 ? (() => {
+                {job.files.length > 1 || (job.files.length === 1 && !/^https?:\/\//i.test(job.files[0].url)) ? (() => {
                   const hasManyFiles = job.files.length > 4;
                   const isFilesExpanded = expandedFileJobIds.has(job.id);
                   const visibleFiles = hasManyFiles && !isFilesExpanded ? job.files.slice(0, 3) : job.files;
@@ -1094,14 +1094,6 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                             <div className="row" style={{ gap: 5, flexShrink: 0 }}>
                               {/^https?:\/\//i.test(f.url) ? (
                                 <>
-                                  <button
-                                    type="button"
-                                    className="btn btn-xs"
-                                    onClick={() => void doCopy(f.id, f.url, 'Copied link')}
-                                  >
-                                    {copiedKey === f.id ? <Check size={11} /> : <Copy size={11} />}
-                                    Copy
-                                  </button>
                                   <a href={f.url} target="_blank" rel="noreferrer" className="btn btn-xs btn-primary">
                                     Open <ExternalLink size={10} />
                                   </a>
