@@ -41,6 +41,7 @@ import type {
   PreflightItemResult,
   PresetDefinition,
   SeedboxCleanupPolicy,
+  DeliveryMode,
   SeedboxHealth,
   SeedboxMatchInfo,
   SeedboxTorrentSummary,
@@ -1293,7 +1294,9 @@ export function ComposerView({
     return out;
   }, [parsedUrls, preflights, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames, seedboxDecisions]);
 
-  async function handleDispatch() {
+  async function handleDispatch(deliveryOverride?: DeliveryMode) {
+    const dispatchConfig: EncoderConfig = deliveryOverride ? { ...state.config, delivery: deliveryOverride } : state.config;
+    const effDelivery: DeliveryMode = dispatchConfig.delivery || 'bunkr';
     if (!dispatchItems.length) {
       notify('Add at least one valid URL or .torrent file (with ≥1 selected file).', 'err');
       return;
@@ -1303,7 +1306,7 @@ export function ComposerView({
       notify(sbErrEntry.spaceError, 'err');
       return;
     }
-    if (state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
+    if (effDelivery !== 'telegram' && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
       notify('Enter a name for the new Bunkr album.', 'err');
       return;
     }
@@ -1314,7 +1317,7 @@ export function ComposerView({
         items: dispatchItems,
         presetId: state.presetId,
         presetName: activePreset?.name || 'Custom',
-        config: state.config,
+        config: dispatchConfig,
         cookies: cookies.trim() || undefined,
         albumMode: state.albumMode,
         albumId: chosenAlbum ? String(chosenAlbum.id) : state.albumId || undefined,
@@ -2486,25 +2489,51 @@ export function ComposerView({
               );
             })() : null}
 
-            <button
-              type="button"
-              className="btn btn-primary btn-lg"
-              style={{ minWidth: 215 }}
-              disabled={submitting || dispatchItems.length === 0}
-              onClick={() => void handleDispatch()}
-            >
-              {submitting ? <Loader2 size={16} className="spin" /> : <Zap size={16} />}
-              {submitting
-                ? 'Dispatching…'
-                : dispatchItems.length > 0 && dispatchItems.every((it) => it.torrentNoCompress)
-                  ? dispatchItems.length > 1
-                    ? `Leech ${dispatchItems.length} Batches`
-                    : 'Start Direct Leech'
-                  : dispatchItems.length > 1
-                    ? `Start ${dispatchItems.length} Runners`
-                    : 'Start Compression'}
-              {!submitting && dispatchItems.length > 0 ? <span className="kbd hide-sm">Ctrl↵</span> : null}
-            </button>
+            {(() => {
+              const allLeech = dispatchItems.length > 0 && dispatchItems.every((it) => it.torrentNoCompress);
+              const actionLabel = allLeech
+                ? dispatchItems.length > 1
+                  ? `Leech ${dispatchItems.length} Batches`
+                  : 'Start Direct Leech'
+                : dispatchItems.length > 1
+                  ? `Start ${dispatchItems.length} Runners`
+                  : 'Start Compression';
+              const defDelivery: DeliveryMode = state.config.delivery || 'bunkr';
+              const opts: Array<{ mode: DeliveryMode; label: string; hint: string }> = [
+                { mode: 'bunkr', label: 'Bunkr', hint: 'Upload to Bunkr only' },
+                { mode: 'both', label: 'Bunkr + Telegram', hint: 'Upload to Bunkr and send to Telegram' },
+                { mode: 'telegram', label: 'Telegram', hint: 'Send to Telegram only (no Bunkr upload)' },
+              ];
+              return (
+                <div className="start-wrap">
+                  <span className="start-cap mono">{submitting ? 'Dispatching…' : actionLabel}</span>
+                  <div className="btn-split" role="group" aria-label={`${actionLabel} - choose destination`}>
+                    {opts.map((o) => (
+                      <button
+                        key={o.mode}
+                        type="button"
+                        className="btn btn-primary btn-lg"
+                        disabled={submitting || dispatchItems.length === 0}
+                        onClick={() => void handleDispatch(o.mode)}
+                        title={`${actionLabel}: ${o.hint}${defDelivery === o.mode ? ' (Ctrl+Enter default)' : ''}`}
+                      >
+                        {submitting ? (
+                          <Loader2 size={15} className="spin" />
+                        ) : o.mode === 'telegram' ? (
+                          <Send size={15} />
+                        ) : (
+                          <Zap size={15} />
+                        )}
+                        {o.label}
+                        {!submitting && dispatchItems.length > 0 && defDelivery === o.mode ? (
+                          <span className="kbd hide-sm">Ctrl↵</span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       </section>
