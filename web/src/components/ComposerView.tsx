@@ -173,7 +173,7 @@ interface ComposerViewProps {
   prefillUrl?: string | null;
   onPrefillConsumed?: () => void;
   onDispatched: (count: number) => void;
-  notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
+  notify: (msg: string, type?: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
 export function ComposerView({
@@ -207,6 +207,28 @@ export function ComposerView({
   const [customFileNames, setCustomFileNames] = useState<Record<string, Record<string, string>>>({});
   const [editingNameKey, setEditingNameKey] = useState<string | null>(null);
   const [remoteInspections, setRemoteInspections] = useState<Record<string, InspectionResponse>>({});
+  const [recheckingSeedbox, setRecheckingSeedbox] = useState(false);
+
+  async function handleRecheckSeedbox() {
+    if (recheckingSeedbox) return;
+    setRecheckingSeedbox(true);
+    try {
+      const res = await api.seedboxStatus();
+      if (res.health) {
+        onSeedboxHealthChange?.(res.health);
+        notify(
+          res.health.ok
+            ? `${res.health.label || 'Seedbox'} is back online`
+            : `${res.health.label || 'Seedbox'} still unreachable (${res.health.error || 'offline'})`,
+          res.health.ok ? 'ok' : 'warn',
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not reach Seedbox', 'err');
+    } finally {
+      setRecheckingSeedbox(false);
+    }
+  }
   const [urlTorrentOpts, setUrlTorrentOpts] = useState<Record<string, UrlTorrentOpts>>({});
   const [localTorrents, setLocalTorrents] = useState<LocalTorrentEntry[]>([]);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -668,9 +690,12 @@ export function ComposerView({
             cleanup: isPriv ? appSettings.seedboxDefaultPrivateCleanup : appSettings.seedboxDefaultPublicCleanup,
           },
         ]);
-        const doneSuffix = doneCount > 0 ? ` · ${doneCount} already done (auto-skipped)` : '';
-        const sbNote = insp.seedbox_match ? ` · Already on ${seedboxLabel}!` : '';
-        notify(`Parsed "${insp.title}" (${insp.files.length} files${doneSuffix}${sbNote}) · 0 Actions min used`, 'ok');
+        const doneSuffix = doneCount > 0 ? ` · ${doneCount} already done` : '';
+        const sbNote = insp.seedbox_match ? ` · On ${seedboxLabel}` : '';
+        notify(
+          `Loaded "${insp.title}" (${insp.files.length} ${insp.files.length === 1 ? 'file' : 'files'}${doneSuffix}${sbNote})`,
+          'ok',
+        );
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Could not parse .torrent file', 'err');
       }
@@ -1333,7 +1358,7 @@ export function ComposerView({
       setOverrideErrors({});
       setCookies('');
       if (res.warnings?.length) {
-        notify(res.warnings[0], 'info');
+        notify(res.warnings[0], 'warn');
       }
       notify(`Dispatched ${res.jobIds.length} compression job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
       onDispatched(res.jobIds.length);
@@ -1385,7 +1410,25 @@ export function ComposerView({
         </div>
       ) : null}
 
-      {/* 0. TELEGRAM BOT INBOX (shown when files/links are forwarded to @squashvidbot) */}
+      {seedboxHealth?.configured && !seedboxHealth.ok && appSettings.seedboxEnabled !== false && (localTorrents.length > 0 || parsedUrls.some((u) => u.toLowerCase().startsWith('magnet:') || u.toLowerCase().endsWith('.torrent'))) ? (
+        <div className="alert warn" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+            <span>
+              <strong>{seedboxLabel} check failed:</strong> {seedboxHealth.error || 'Temporarily unreachable'}. Re-check before starting so your torrent uses {seedboxLabel} instead of GitHub Runner.
+            </span>
+          </span>
+          <button
+            type="button"
+            className="btn btn-xs"
+            disabled={recheckingSeedbox}
+            onClick={() => void handleRecheckSeedbox()}
+          >
+            <RefreshCw size={11} className={recheckingSeedbox ? 'spin' : ''} />
+            {recheckingSeedbox ? 'Checking…' : `Re-check ${seedboxLabel}`}
+          </button>
+        </div>
+      ) : null}
       {tgInbox.length > 0 ? (
         <section className="panel">
           <div className="panel-head">

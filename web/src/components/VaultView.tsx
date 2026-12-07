@@ -21,7 +21,7 @@ interface VaultViewProps {
   albums: BunkrAlbum[];
   albumsLoading?: boolean;
   onRefreshAlbums: () => Promise<void>;
-  notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
+  notify: (msg: string, type?: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
 export function VaultView({ albums, albumsLoading = false, onRefreshAlbums, notify }: VaultViewProps) {

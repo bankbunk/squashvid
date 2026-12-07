@@ -13,7 +13,7 @@ interface SeedboxPickerProps {
     files: InspectedFileItem[];
     alreadyDoneCount: number;
   }) => void;
-  notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
+  notify: (msg: string, type?: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
 function fmtSpeedShort(bps: number): string {

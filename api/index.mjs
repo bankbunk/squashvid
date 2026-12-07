@@ -675,6 +675,7 @@ async function dispatchCompressWorkflow(env, jobIds, maxParallel) {
     headers: ghHeaders(env),
     body: JSON.stringify({
       ref: env.GITHUB_BRANCH || "main",
+      return_run_details: true,
       inputs: {
         jobs_json: JSON.stringify(matrix),
         max_parallel: String(clamped)
@@ -685,6 +686,17 @@ async function dispatchCompressWorkflow(env, jobIds, maxParallel) {
     const text = await res.text().catch(() => "");
     throw new Error(`GitHub dispatch failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
   }
+  if (res.status === 200) {
+    try {
+      const data = await res.json();
+      const runId = typeof data.workflow_run_id === "number" && data.workflow_run_id > 0 ? data.workflow_run_id : null;
+      const htmlUrl = typeof data.html_url === "string" && data.html_url.startsWith("http") ? data.html_url : null;
+      return { runId, htmlUrl };
+    } catch {
+      return { runId: null, htmlUrl: null };
+    }
+  }
+  return { runId: null, htmlUrl: null };
 }
 async function dispatchInspectWorkflow(env, inspectionId) {
   const res = await fetch(`${repoBase(env)}/actions/workflows/inspect.yml/dispatches`, {
@@ -724,7 +736,32 @@ async function cancelWorkflowRun(env, runId) {
     method: "POST",
     headers: ghHeaders(env)
   });
-  return res.status === 202 || res.ok;
+  if (res.status === 202 || res.ok) return true;
+  const forced = await fetch(`${repoBase(env)}/actions/runs/${runId}/force-cancel`, {
+    method: "POST",
+    headers: ghHeaders(env)
+  }).catch(() => null);
+  return Boolean(forced && (forced.status === 202 || forced.ok));
+}
+async function findWorkflowRunForOrphanJob(env, jobId, createdAtIso, claimedRunIds) {
+  const runs = await listRecentRuns(env, 15).catch(() => []);
+  const compressRuns = runs.filter((r) => String(r.name || "").toLowerCase().includes("compress"));
+  const exactName = `Compress (${jobId})`;
+  const jobMs = Date.parse(createdAtIso) || 0;
+  for (const run of compressRuns.slice(0, 8)) {
+    const ghJobs = await listWorkflowRunJobs(env, run.id).catch(() => []);
+    if (ghJobs.some((j) => j.name === exactName || j.name.includes(jobId))) {
+      return run;
+    }
+    if (ghJobs.length === 0 && !claimedRunIds.has(run.id) && jobMs > 0 && (run.status !== "completed" || run.conclusion === "startup_failure")) {
+      const runMs = Date.parse(run.created_at) || 0;
+      const delta = runMs - jobMs;
+      if (delta >= -5e3 && delta <= 45e3) {
+        return run;
+      }
+    }
+  }
+  return null;
 }
 async function deleteWorkflowRun(env, runId) {
   const res = await fetch(`${repoBase(env)}/actions/runs/${runId}`, {
@@ -789,6 +826,155 @@ async function listRecentRuns(env, perPage = 10, status) {
   if (!res.ok) return [];
   const data = await res.json();
   return data.workflow_runs || [];
+}
+
+// functions/_lib/activity.ts
+var ACTIVITY_LOG_RETENTION_DAYS = 14;
+var ACTIVITY_LOG_MAX_ROWS = 5e3;
+var PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1e3;
+var tableReady = false;
+var lastPruneMs = 0;
+function cutoffIso() {
+  return new Date(Date.now() - ACTIVITY_LOG_RETENTION_DAYS * 864e5).toISOString();
+}
+async function ensureActivityLogTable(env) {
+  if (tableReady) return;
+  await env.DB.batch([
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS activity_logs (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        level TEXT NOT NULL DEFAULT 'info',
+        category TEXT NOT NULL DEFAULT 'system',
+        action TEXT NOT NULL,
+        message TEXT NOT NULL,
+        entity_id TEXT,
+        details_json TEXT
+      )`
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(created_at DESC)"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_activity_logs_cat_created ON activity_logs(category, created_at DESC)")
+  ]);
+  tableReady = true;
+}
+var SECRET_KEY_RE = /(pass|token|secret|cookie|auth|key|sid)/i;
+function sanitizeDetails(details) {
+  if (!details || typeof details !== "object") return null;
+  const clean = {};
+  for (const [k, v] of Object.entries(details)) {
+    if (v === void 0 || SECRET_KEY_RE.test(k)) continue;
+    if (typeof v === "string") {
+      clean[k] = v.slice(0, 240);
+    } else if (typeof v === "number" || typeof v === "boolean" || v === null) {
+      clean[k] = v;
+    } else if (Array.isArray(v)) {
+      clean[k] = v.slice(0, 12).map((x) => typeof x === "string" ? x.slice(0, 120) : x);
+    }
+  }
+  const keys = Object.keys(clean);
+  if (!keys.length) return null;
+  const serialized = JSON.stringify(clean);
+  return serialized.length > 1200 ? serialized.slice(0, 1200) : serialized;
+}
+async function pruneActivityLogs(env, force = false) {
+  const now = Date.now();
+  if (!force && now - lastPruneMs < PRUNE_INTERVAL_MS) return 0;
+  lastPruneMs = now;
+  try {
+    await ensureActivityLogTable(env);
+    const cutoff = cutoffIso();
+    const delOld = await env.DB.prepare("DELETE FROM activity_logs WHERE created_at < ?").bind(cutoff).run();
+    const countRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM activity_logs").first();
+    const total = Number(countRow?.n || 0);
+    let trimmed = 0;
+    if (total > ACTIVITY_LOG_MAX_ROWS) {
+      const overflow = total - ACTIVITY_LOG_MAX_ROWS;
+      const delExtra = await env.DB.prepare(
+        `DELETE FROM activity_logs WHERE id IN (
+          SELECT id FROM activity_logs ORDER BY created_at ASC LIMIT ?
+        )`
+      ).bind(overflow).run();
+      trimmed = Number(delExtra.meta?.changes || 0);
+    }
+    return Number(delOld.meta?.changes || 0) + trimmed;
+  } catch {
+    return 0;
+  }
+}
+async function logActivity(env, entry) {
+  try {
+    await ensureActivityLogTable(env);
+    const id = randomId("log");
+    const ts = nowIso();
+    const level = entry.level === "ok" || entry.level === "warn" || entry.level === "err" ? entry.level : "info";
+    const category = entry.category || "system";
+    const action = String(entry.action || "event").trim().slice(0, 64);
+    const message = String(entry.message || "").replace(/\s+/g, " ").trim().slice(0, 420);
+    const entityId = entry.entityId ? String(entry.entityId).trim().slice(0, 96) : null;
+    const detailsJson = sanitizeDetails(entry.details);
+    await env.DB.prepare(
+      `INSERT INTO activity_logs (id, created_at, level, category, action, message, entity_id, details_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(id, ts, level, category, action, message, entityId, detailsJson).run();
+    if (Date.now() - lastPruneMs >= PRUNE_INTERVAL_MS) {
+      await pruneActivityLogs(env, false);
+    }
+  } catch {
+  }
+}
+async function listActivityLogs(env, opts = {}) {
+  await ensureActivityLogTable(env);
+  await pruneActivityLogs(env, false);
+  const clauses = ["created_at >= ?"];
+  const binds = [cutoffIso()];
+  const cat = String(opts.category || "").trim().toLowerCase();
+  if (cat && cat !== "all") {
+    clauses.push("category = ?");
+    binds.push(cat);
+  }
+  const lvl = String(opts.level || "").trim().toLowerCase();
+  if (lvl === "issues") {
+    clauses.push("level IN ('warn', 'err')");
+  } else if (lvl && lvl !== "all") {
+    clauses.push("level = ?");
+    binds.push(lvl);
+  }
+  const q = String(opts.q || "").trim();
+  if (q) {
+    const like = `%${q.slice(0, 80)}%`;
+    clauses.push("(message LIKE ? OR action LIKE ? OR COALESCE(entity_id, '') LIKE ? OR COALESCE(details_json, '') LIKE ?)");
+    binds.push(like, like, like, like);
+  }
+  const limit = Math.max(10, Math.min(300, Math.round(Number(opts.limit || 120))));
+  const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const [rowsRes, countRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, created_at, level, category, action, message, entity_id, details_json
+       FROM activity_logs ${whereSql}
+       ORDER BY created_at DESC LIMIT ?`
+    ).bind(...binds, limit).all(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM activity_logs ${whereSql}`).bind(...binds).first()
+  ]);
+  const logs = (rowsRes.results || []).map((r) => ({
+    id: String(r.id),
+    created_at: String(r.created_at),
+    level: r.level || "info",
+    category: r.category || "system",
+    action: String(r.action || "event"),
+    message: String(r.message || ""),
+    entity_id: r.entity_id ? String(r.entity_id) : null,
+    details: r.details_json ? safeJsonParse(String(r.details_json), null) : null
+  }));
+  return {
+    logs,
+    retentionDays: ACTIVITY_LOG_RETENTION_DAYS,
+    totalCount: Number(countRow?.n || logs.length)
+  };
+}
+async function clearActivityLogs(env) {
+  await ensureActivityLogTable(env);
+  const res = await env.DB.prepare("DELETE FROM activity_logs").run();
+  return Number(res.meta?.changes || 0);
 }
 
 // functions/_lib/db.ts
@@ -1344,644 +1530,9 @@ function parseTorrentBytes(bytes) {
   };
 }
 
-// functions/_lib/preflight.ts
-var GIB = 1024 ** 3;
-var DEFAULT_FREE_BYTES = 14 * GIB;
-var MAX_RUNNER_INPUT_BYTES = 58 * GIB;
-var DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-var YTDLP_HOSTS = [
-  "youtube.com",
-  "youtu.be",
-  "vimeo.com",
-  "dailymotion.com",
-  "twitch.tv",
-  "twitter.com",
-  "x.com",
-  "reddit.com",
-  "v.redd.it",
-  "tiktok.com",
-  "instagram.com",
-  "facebook.com",
-  "fb.watch",
-  "bilibili.com",
-  "nicovideo.jp",
-  "soundcloud.com",
-  "bandcamp.com",
-  "rumble.com",
-  "odysee.com",
-  "kick.com",
-  "streamable.com",
-  "patreon.com",
-  "loom.com",
-  "vk.com",
-  "ok.ru"
-];
-function getExt2(pathStr) {
-  const clean = pathStr.split("?")[0].split("#")[0];
-  const base = clean.split("/").pop() || "";
-  const dot = base.lastIndexOf(".");
-  return dot >= 0 ? base.slice(dot).toLowerCase() : "";
-}
-function classifySourceUrl(rawUrl, override = "auto") {
-  if (override && override !== "auto") return override;
-  const trimmed = rawUrl.trim();
-  const low = trimmed.toLowerCase();
-  if (low.startsWith("magnet:")) return "magnet";
-  if (low.startsWith("telegram://")) return "telegram";
-  if (low.startsWith("torrent://") || low.startsWith("seedbox://")) return "torrent";
-  let u;
-  try {
-    u = new URL(trimmed);
-  } catch {
-    return "direct";
-  }
-  const host = u.hostname.toLowerCase();
-  const path = u.pathname.toLowerCase();
-  if (path.endsWith(".torrent")) return "torrent";
-  if (path.endsWith(".m3u8") || path.endsWith(".mpd")) return "hls";
-  if (host.includes("pixeldrain.com") || host.includes("pixeldrain.net")) return "pixeldrain";
-  if ((host === "gofile.io" || host === "www.gofile.io") && path.startsWith("/d/")) return "gofile";
-  if ((host === "gofile.io" || host.endsWith(".gofile.io")) && path.startsWith("/download/")) return "direct";
-  if (host.includes("drive.google.com") || host.includes("drive.usercontent.google.com")) return "gdrive";
-  if (host.includes("dropbox.com") || host.includes("dropboxusercontent.com")) return "dropbox";
-  if (host.includes("mediafire.com")) return "mediafire";
-  if (host === "mega.nz" || host.endsWith(".mega.nz") || host === "mega.co.nz") return "mega";
-  if (/(^|\.)bunkr[a-z]*\.[a-z]{2,}$/.test(host)) return "bunkr";
-  if (path.endsWith(".tar.gz") || path.endsWith(".tar.xz") || path.endsWith(".tar.bz2") || ARCHIVE_EXTENSIONS.has(getExt2(path))) {
-    return "archive";
-  }
-  if (VIDEO_EXTENSIONS.has(getExt2(path))) return "direct";
-  if (YTDLP_HOSTS.some((d) => host.includes(d))) return "ytdlp";
-  return "direct";
-}
-function extractMagnetName(uri) {
-  const m = uri.match(/[?&]dn=([^&]+)/i);
-  if (!m) return void 0;
-  try {
-    return decodeURIComponent(m[1].replace(/\+/g, " "));
-  } catch {
-    return m[1];
-  }
-}
-function filenameFromUrl(url) {
-  if (url.toLowerCase().startsWith("magnet:")) {
-    return extractMagnetName(url) || "Magnet Torrent";
-  }
-  if (url.toLowerCase().startsWith("telegram://")) {
-    try {
-      const u = new URL(url);
-      const nm = u.searchParams.get("name");
-      if (nm) return decodeURIComponent(nm).slice(0, 140);
-      const seg = u.pathname.split("/").filter(Boolean).pop();
-      return seg ? `telegram_${seg}.mp4` : "Telegram Video";
-    } catch {
-      return "Telegram Video";
-    }
-  }
-  if (url.toLowerCase().startsWith("torrent://") || url.toLowerCase().startsWith("seedbox://")) {
-    const rest = url.slice(url.indexOf("://") + 3);
-    const seg = rest.split("/").filter(Boolean).pop() || rest;
-    try {
-      return decodeURIComponent(seg).slice(0, 140) || "Torrent";
-    } catch {
-      return seg.slice(0, 140) || "Torrent";
-    }
-  }
-  try {
-    const u = new URL(url);
-    const seg = u.pathname.split("/").filter(Boolean).pop();
-    if (seg) return decodeURIComponent(seg).slice(0, 140);
-    return u.hostname;
-  } catch {
-    return "Video";
-  }
-}
-function parseContentDisposition(cd) {
-  if (!cd) return void 0;
-  const utf = cd.match(/filename\*=UTF-8''([^;]+)/i);
-  if (utf) {
-    try {
-      return decodeURIComponent(utf[1].trim());
-    } catch {
-      return utf[1].trim();
-    }
-  }
-  const std = cd.match(/filename="?([^";]+)"?/i);
-  return std ? std[1].trim() : void 0;
-}
-async function fetchWithTimeout(url, init, timeoutMs = 6500) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: ctrl.signal, redirect: "follow" });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-function diskFlags(sizeBytes, isArchive = false) {
-  if (!sizeBytes || sizeBytes <= 0) {
-    return { needsDiskCleanup: void 0, exceedsRunnerDisk: false };
-  }
-  const req = isArchive ? sizeBytes * 2.4 + 2.5 * GIB : sizeBytes + Math.min(sizeBytes, 2.5 * GIB) + 2.5 * GIB;
-  return {
-    needsDiskCleanup: req > DEFAULT_FREE_BYTES,
-    exceedsRunnerDisk: sizeBytes > MAX_RUNNER_INPUT_BYTES
-  };
-}
-async function findDuplicate(env, normalizedUrl) {
-  const hash = await sha256Hex(normalizedUrl);
-  const row = await env.DB.prepare(
-    `SELECT j.id, j.title, j.completed_at, j.preset_name, j.album_url,
-            (SELECT f.url FROM job_files f WHERE f.job_id = j.id ORDER BY f.part_index ASC LIMIT 1) AS first_url
-     FROM jobs j
-     WHERE j.source_url_hash = ? AND j.status = 'completed'
-     ORDER BY j.completed_at DESC LIMIT 1`
-  ).bind(hash).first();
-  if (!row) return null;
-  return {
-    id: row.id,
-    title: row.title,
-    completedAt: row.completed_at,
-    presetName: row.preset_name,
-    firstUrl: row.first_url || void 0,
-    albumUrl: row.album_url
-  };
-}
-function parseHlsManifest(text) {
-  const variants = [];
-  const lines = text.split(/\r?\n/);
-  let durSum = 0;
-  let hasInf = false;
-  for (const line of lines) {
-    if (line.startsWith("#EXT-X-STREAM-INF:")) {
-      const bw = line.match(/BANDWIDTH=(\d+)/i);
-      const res = line.match(/RESOLUTION=(\d+x\d+)/i);
-      variants.push({
-        resolution: res ? res[1] : "adaptive",
-        bandwidthKbps: bw ? Math.round(Number(bw[1]) / 1e3) : 0
-      });
-    } else if (line.startsWith("#EXTINF:")) {
-      const m = line.match(/#EXTINF:([0-9.]+)/);
-      if (m) {
-        durSum += Number(m[1]);
-        hasInf = true;
-      }
-    }
-  }
-  variants.sort((a, b) => b.bandwidthKbps - a.bandwidthKbps);
-  return { variants, durationSec: hasInf && durSum > 0 ? Math.round(durSum) : null };
-}
-async function runPreflightForUrl(env, rawUrl, opts = {}) {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return { url: rawUrl, normalizedUrl: "", sourceType: "direct", status: "error", message: "Empty URL" };
-  }
-  const sourceType = classifySourceUrl(trimmed, opts.sourceOverride || "auto");
-  const duplicateJob = await findDuplicate(env, trimmed);
-  if (sourceType === "magnet") {
-    const valid = /^magnet:\?.*xt=urn:btih:[a-zA-Z0-9]{32,40}/i.test(trimmed) || /^magnet:\?.*xt=urn:btmh:/i.test(trimmed);
-    const dn = extractMagnetName(trimmed) || "Magnet Torrent";
-    if (!valid) {
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType: "magnet",
-        status: "error",
-        message: "Invalid magnet URI (missing btih info-hash)",
-        duplicateJob
-      };
-    }
-    const magCls = classifyTorrentTrackers(false, extractMagnetTrackers(trimmed));
-    return {
-      url: rawUrl,
-      normalizedUrl: trimmed,
-      sourceType: "magnet",
-      status: "unverified",
-      filename: dn,
-      isPrivate: magCls.isRatioTracked,
-      trackerTier: magCls.tier,
-      trackerLabel: magCls.trackerLabel,
-      needsRemoteInspect: true,
-      message: "Valid magnet \u2014 use Remote Inspect to pick files (0 idle min) or dispatch full torrent.",
-      duplicateJob
-    };
-  }
-  if (!isAllowedHttpUrl(trimmed)) {
-    return {
-      url: rawUrl,
-      normalizedUrl: trimmed,
-      sourceType,
-      status: "error",
-      message: "Invalid or blocked URL (only public http/https or magnet allowed)"
-    };
-  }
-  const reqHeaders = {
-    "User-Agent": opts.userAgent?.trim() || DEFAULT_UA
-  };
-  if (opts.referer?.trim()) reqHeaders.Referer = opts.referer.trim();
-  if (opts.cookie?.trim() && !opts.cookie.includes("	")) {
-    reqHeaders.Cookie = opts.cookie.trim().replace(/\r?\n/g, "; ");
-  }
-  const gofileToken = (env.GOFILE_TOKEN || "").trim();
-  if (gofileToken) {
-    try {
-      const pu = new URL(trimmed);
-      const ph = pu.hostname.toLowerCase();
-      if ((ph === "gofile.io" || ph.endsWith(".gofile.io")) && pu.pathname.toLowerCase().startsWith("/download/")) {
-        const curCookie = reqHeaders.Cookie || "";
-        if (!/(^|;\s*)accountToken=/i.test(curCookie)) {
-          reqHeaders.Cookie = curCookie ? `${curCookie}; accountToken=${gofileToken}` : `accountToken=${gofileToken}`;
-        }
-        if (!reqHeaders.Referer) reqHeaders.Referer = "https://gofile.io/";
-      }
-    } catch {
-    }
-  }
-  try {
-    if (sourceType === "torrent") {
-      const res = await fetchWithTimeout(trimmed, { headers: reqHeaders }, 7e3);
-      if (!res.ok) {
-        return {
-          url: rawUrl,
-          normalizedUrl: trimmed,
-          sourceType: "torrent",
-          status: res.status === 404 || res.status === 410 ? "error" : "unverified",
-          httpStatus: res.status,
-          message: `Could not fetch .torrent (HTTP ${res.status})`,
-          duplicateJob
-        };
-      }
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.byteLength > 2e6) {
-        return {
-          url: rawUrl,
-          normalizedUrl: trimmed,
-          sourceType: "torrent",
-          status: "unverified",
-          message: ".torrent file too large for instant preview; runner will handle it.",
-          duplicateJob
-        };
-      }
-      const parsed = parseTorrentBytes(buf);
-      const infoHash = await computeTorrentInfoHash(parsed).catch(() => null);
-      const inspId = randomId("insp");
-      const ts = nowIso();
-      await env.DB.prepare(
-        `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
-         VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`
-      ).bind(inspId, trimmed, parsed.name, JSON.stringify(parsed.files), toBase64(buf), parsed.totalSizeBytes, ts, ts).run();
-      const df2 = diskFlags(parsed.totalSizeBytes, false);
-      const videoCount = parsed.files.filter((f) => f.isVideo).length;
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType: "torrent",
-        status: df2.exceedsRunnerDisk ? "error" : "ready",
-        httpStatus: 200,
-        filename: parsed.name,
-        sizeBytes: parsed.totalSizeBytes,
-        files: parsed.files,
-        infoHash,
-        isPrivate: parsed.isRatioTracked,
-        trackerTier: parsed.trackerTier,
-        trackerLabel: parsed.trackerLabel,
-        inspectionId: inspId,
-        ...df2,
-        message: df2.exceedsRunnerDisk ? `Torrent total exceeds ~58 GB runner max \u2014 select fewer files below!` : `Parsed ${parsed.files.length} file(s) (${videoCount} video) instantly \xB7 0 Actions min used.`,
-        duplicateJob
-      };
-    }
-    if (sourceType === "pixeldrain") {
-      const mFile = trimmed.match(/pixeldrain\.(?:com|net)\/u\/([A-Za-z0-9_-]+)/);
-      const mList = trimmed.match(/pixeldrain\.(?:com|net)\/l\/([A-Za-z0-9_-]+)/);
-      if (mFile) {
-        const r = await fetchWithTimeout(`https://pixeldrain.com/api/file/${mFile[1]}/info`, { headers: { Accept: "application/json" } });
-        if (r.status === 404) {
-          return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Pixeldrain file not found (404)", duplicateJob };
-        }
-        if (r.ok) {
-          const info = await r.json();
-          const size = Number(info.size || 0) || null;
-          const isArc2 = ARCHIVE_EXTENSIONS.has(getExt2(info.name || ""));
-          const df2 = diskFlags(size, isArc2);
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType,
-            status: df2.exceedsRunnerDisk ? "error" : "ready",
-            httpStatus: 200,
-            filename: info.name,
-            contentType: info.mime_type,
-            sizeBytes: size,
-            acceptRanges: true,
-            ...df2,
-            message: df2.exceedsRunnerDisk ? "Exceeds ~58 GB runner disk cap" : "Verified via Pixeldrain API",
-            duplicateJob
-          };
-        }
-      } else if (mList) {
-        const r = await fetchWithTimeout(`https://pixeldrain.com/api/list/${mList[1]}`, { headers: { Accept: "application/json" } });
-        if (r.ok) {
-          const data = await r.json();
-          const files = (data.files || []).map((f, i) => {
-            const ext = getExt2(f.name);
-            return {
-              id: String(i + 1),
-              name: f.name,
-              path: f.name,
-              sizeBytes: f.size,
-              isVideo: VIDEO_EXTENSIONS.has(ext),
-              ext,
-              directUrl: `https://pixeldrain.com/u/${f.id}`
-            };
-          });
-          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
-          const df2 = diskFlags(total, false);
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType,
-            status: "ready",
-            httpStatus: 200,
-            filename: data.title || "Pixeldrain Album",
-            sizeBytes: total,
-            files,
-            ...df2,
-            message: `Album with ${files.length} file(s) verified instantly`,
-            duplicateJob
-          };
-        }
-      }
-    }
-    if (sourceType === "gofile") {
-      const m = trimmed.match(/gofile\.io\/d\/([A-Za-z0-9_-]+)/);
-      if (m) {
-        const token = gofileToken;
-        if (!token) {
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType,
-            status: "error",
-            httpStatus: 401,
-            filename: filenameFromUrl(trimmed),
-            message: "Gofile /d/ folder API requires a Premium GOFILE_TOKEN. Paste direct *.gofile.io/download/... link(s) instead.",
-            duplicateJob
-          };
-        }
-        const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}`, {
-          headers: { Authorization: `Bearer ${token}`, "User-Agent": DEFAULT_UA }
-        });
-        const cj = await cRes.json().catch(() => ({}));
-        if (cj.status === "error-notPremium" || cRes.status === 401) {
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType,
-            status: "error",
-            httpStatus: 401,
-            filename: filenameFromUrl(trimmed),
-            message: "Gofile /d/ folder listing requires a Premium plan (error-notPremium). Paste direct *.gofile.io/download/... file link(s) \u2014 your Gofile token is applied automatically.",
-            duplicateJob
-          };
-        }
-        if (cj.status === "error-notFound" || cRes.status === 404) {
-          return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Gofile folder not found or expired", duplicateJob };
-        }
-        if (cRes.ok && cj.status === "ok" && cj.data) {
-          const entries = Object.values(cj.data.children || {}).filter((c) => c.type === "file");
-          const files = entries.map((c, i) => {
-            const name = c.name || `file_${i + 1}`;
-            const ext = getExt2(name);
-            return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
-          });
-          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
-          const df2 = diskFlags(total, false);
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType,
-            status: files.length ? "ready" : "error",
-            httpStatus: 200,
-            filename: cj.data.name || `Gofile ${m[1]}`,
-            sizeBytes: total,
-            files,
-            ...df2,
-            message: files.length ? `Gofile verified: ${files.length} file(s)` : "Gofile folder is empty",
-            duplicateJob
-          };
-        }
-        return {
-          url: rawUrl,
-          normalizedUrl: trimmed,
-          sourceType,
-          status: "unverified",
-          httpStatus: cRes.status,
-          filename: filenameFromUrl(trimmed),
-          message: `Gofile API returned ${cj.status || `HTTP ${cRes.status}`}.`,
-          duplicateJob
-        };
-      }
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType,
-        status: "error",
-        filename: filenameFromUrl(trimmed),
-        message: "Invalid Gofile folder URL (expected gofile.io/d/<code>).",
-        duplicateJob
-      };
-    }
-    if (sourceType === "hls" && trimmed.toLowerCase().split("?")[0].endsWith(".m3u8")) {
-      const r = await fetchWithTimeout(trimmed, { headers: reqHeaders });
-      if (r.status === 404 || r.status === 410) {
-        return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: r.status, message: `Stream not found (HTTP ${r.status})`, duplicateJob };
-      }
-      if (r.ok) {
-        const text = await r.text();
-        if (text.includes("#EXTM3U")) {
-          const parsed = parseHlsManifest(text);
-          const top = parsed.variants[0];
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType: "hls",
-            status: "ready",
-            httpStatus: 200,
-            filename: filenameFromUrl(trimmed),
-            durationSec: parsed.durationSec,
-            hlsVariants: parsed.variants.slice(0, 6),
-            message: top ? `HLS master playlist \xB7 up to ${top.resolution} (${top.bandwidthKbps} kbps)` : parsed.durationSec ? `HLS stream verified \xB7 ~${Math.round(parsed.durationSec / 60)} min` : "Valid HLS manifest verified",
-            duplicateJob
-          };
-        }
-      }
-    }
-    if (sourceType === "mega") {
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType,
-        status: "unverified",
-        filename: "MEGA Link",
-        message: "MEGA uses end-to-end encryption \u2014 runner will fetch with megadl.",
-        duplicateJob
-      };
-    }
-    if (sourceType === "ytdlp") {
-      if (/(youtube\.com|youtu\.be)/i.test(trimmed)) {
-        const oe = await fetchWithTimeout(`https://www.youtube.com/oembed?url=${encodeURIComponent(trimmed)}&format=json`, {}, 4e3).catch(() => null);
-        if (oe && oe.ok) {
-          const oj = await oe.json();
-          const isPl = /[?&]list=/i.test(trimmed);
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType: "ytdlp",
-            status: "ready",
-            httpStatus: 200,
-            filename: oj.title || "YouTube Video",
-            needsRemoteInspect: isPl,
-            message: isPl ? "YouTube playlist detected \u2014 use Remote Inspect to pick videos." : `Verified \xB7 ${oj.author_name || "YouTube"} (yt-dlp)`,
-            duplicateJob
-          };
-        }
-      }
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType: "ytdlp",
-        status: "unverified",
-        filename: filenameFromUrl(trimmed),
-        needsRemoteInspect: true,
-        message: "Media page (yt-dlp) \u2014 ready to dispatch, or run Remote Inspect for playlist/format list.",
-        duplicateJob
-      };
-    }
-    if (sourceType === "gdrive" || sourceType === "mediafire" || sourceType === "bunkr") {
-      const r = await fetchWithTimeout(trimmed, { method: "GET", headers: { ...reqHeaders, Range: "bytes=0-2048" } }, 5e3).catch(() => null);
-      if (r && (r.status === 404 || r.status === 410)) {
-        return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: r.status, message: `Link appears deleted (HTTP ${r.status})`, duplicateJob };
-      }
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType,
-        status: r && r.ok ? "ready" : "unverified",
-        httpStatus: r?.status,
-        filename: filenameFromUrl(trimmed),
-        message: r && r.ok ? `Reachable (${sourceType}) \u2014 runner will extract direct stream.` : `Host edge probe returned ${r?.status ?? "timeout"}; runner will retry directly.`,
-        duplicateJob
-      };
-    }
-    let probeUrl = trimmed;
-    if (sourceType === "dropbox") {
-      const du = new URL(trimmed);
-      du.searchParams.set("dl", "1");
-      probeUrl = du.toString();
-    }
-    let resp = await fetchWithTimeout(probeUrl, { method: "HEAD", headers: reqHeaders });
-    let sizeBytes = null;
-    let acceptRanges = (resp.headers.get("Accept-Ranges") || "").toLowerCase().includes("bytes");
-    if (resp.status === 405 || resp.status === 403 || !resp.headers.get("Content-Length")) {
-      const rGet = await fetchWithTimeout(probeUrl, {
-        method: "GET",
-        headers: { ...reqHeaders, Range: "bytes=0-0" }
-      }).catch(() => null);
-      if (rGet) {
-        if (rGet.status === 206 || rGet.status === 200) {
-          resp = rGet;
-          const cr = rGet.headers.get("Content-Range") || "";
-          const m = cr.match(/\/(\d+)$/);
-          if (m) {
-            sizeBytes = Number(m[1]);
-            acceptRanges = true;
-          }
-        }
-        try {
-          await rGet.body?.cancel();
-        } catch {
-        }
-      }
-    }
-    if (sizeBytes === null) {
-      const cl = resp.headers.get("Content-Length");
-      if (cl && /^\d+$/.test(cl)) sizeBytes = Number(cl);
-    }
-    const ctype = (resp.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
-    const fname = parseContentDisposition(resp.headers.get("Content-Disposition")) || filenameFromUrl(resp.url || trimmed);
-    const isArc = sourceType === "archive" || ARCHIVE_EXTENSIONS.has(getExt2(fname));
-    const finalType = isArc ? "archive" : sourceType;
-    if (resp.status === 404 || resp.status === 410) {
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType: finalType,
-        status: "error",
-        httpStatus: resp.status,
-        filename: fname,
-        message: `File not found / expired (HTTP ${resp.status})`,
-        duplicateJob
-      };
-    }
-    if (resp.status === 401 || resp.status === 403) {
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType: finalType,
-        status: "unverified",
-        httpStatus: resp.status,
-        filename: fname,
-        message: `HTTP ${resp.status} from CF edge \u2014 may need Referer/Cookies, or runner IP may still succeed.`,
-        duplicateJob
-      };
-    }
-    if (ctype.includes("text/html")) {
-      return {
-        url: rawUrl,
-        normalizedUrl: trimmed,
-        sourceType: "ytdlp",
-        status: "unverified",
-        httpStatus: resp.status,
-        filename: fname,
-        contentType: ctype,
-        needsRemoteInspect: true,
-        message: "Returned HTML webpage (not direct media) \u2014 runner will try yt-dlp, or check link/cookies.",
-        duplicateJob
-      };
-    }
-    const df = diskFlags(sizeBytes, isArc);
-    return {
-      url: rawUrl,
-      normalizedUrl: trimmed,
-      sourceType: finalType,
-      status: df.exceedsRunnerDisk ? "error" : resp.ok || resp.status === 206 ? "ready" : "unverified",
-      httpStatus: resp.status,
-      filename: fname,
-      contentType: ctype || void 0,
-      sizeBytes,
-      acceptRanges,
-      ...df,
-      message: df.exceedsRunnerDisk ? "File exceeds ~58 GB maximum cleaned GitHub runner SSD!" : sizeBytes ? `Verified \xB7 ${acceptRanges ? "16x resume supported" : "single-stream"}${df.needsDiskCleanup ? " \xB7 auto disk cleanup will run" : ""}` : "Reachable (server omitted file size)",
-      duplicateJob
-    };
-  } catch (err) {
-    const msg = err instanceof Error && err.name === "AbortError" ? "Edge probe timed out (6.5s) \u2014 server slow or blocking CF; runner can still try." : `Edge probe failed \u2014 runner can still try directly.`;
-    return {
-      url: rawUrl,
-      normalizedUrl: trimmed,
-      sourceType,
-      status: "unverified",
-      filename: filenameFromUrl(trimmed),
-      message: msg,
-      duplicateJob
-    };
-  }
-}
-
 // functions/_lib/seedbox.ts
-var GIB2 = 1024 ** 3;
-var SAFETY_BUFFER_BYTES = 6 * GIB2;
+var GIB = 1024 ** 3;
+var SAFETY_BUFFER_BYTES = 6 * GIB;
 var SQUASH_AUTO_TAG = "squash-auto";
 var SQUASH_INSPECT_TAG = "squash-inspect";
 var SQUASH_CATEGORY = "squash";
@@ -2029,7 +1580,7 @@ function getSeedboxConfig(env) {
     ftpUser: hasFtp ? ftpUser : void 0,
     ftpPass: hasFtp ? ftpPass : void 0,
     rootStrip: (env.SEEDBOX_ROOT_STRIP || "").trim().replace(/\/+$/, ""),
-    totalDiskBytes: Math.round(totalGb * GIB2),
+    totalDiskBytes: Math.round(totalGb * GIB),
     label: (env.SEEDBOX_LABEL || "Giga-Rapid").trim() || "Giga-Rapid",
     transport: hasHttp && hasFtp ? "https+ftps" : hasHttp ? "https" : "ftps"
   };
@@ -2048,7 +1599,21 @@ function buildRunnerSeedboxPayload(env) {
   };
 }
 var cachedSid = null;
+var loginInFlight = /* @__PURE__ */ new Map();
 var SID_TTL_MS = 10 * 6e4;
+function sleepMs(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+function isRetryableStatus(status) {
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+function isRetryableError(err) {
+  if (!(err instanceof Error)) return true;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  const msg = err.message.toLowerCase();
+  if (msg.includes("auth rejected")) return false;
+  return err.name === "TypeError" || msg.includes("fetch failed") || msg.includes("network") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("socket") || msg.includes("timed out");
+}
 async function fetchTimed(url, init, timeoutMs) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -2073,47 +1638,94 @@ async function loginQbt(cfg, timeoutMs, force = false) {
   if (!force && cachedSid && cachedSid.key === cacheKey && Date.now() - cachedSid.at < SID_TTL_MS) {
     return cachedSid.cookie;
   }
-  const body = new URLSearchParams({ username: cfg.qbtUser, password: cfg.qbtPass }).toString();
-  const res = await fetchTimed(
-    `${cfg.qbtUrl}/api/v2/auth/login`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Origin: cfg.qbtUrl,
-        Referer: `${cfg.qbtUrl}/`
-      },
-      body
-    },
-    timeoutMs
-  );
-  const txt = (await res.text().catch(() => "")).trim();
-  const okStatus = res.status === 204 || res.status === 200 && txt.toLowerCase().startsWith("ok");
-  if (!okStatus) {
-    cachedSid = null;
-    throw new Error(res.status === 403 ? "Seedbox auth rejected (check credentials)" : `Seedbox login HTTP ${res.status}`);
+  if (!force) {
+    const pending = loginInFlight.get(cacheKey);
+    if (pending) return pending;
   }
-  const cookie = extractSidCookie(res) || "";
-  if (cookie) {
-    cachedSid = { key: cacheKey, cookie, at: Date.now() };
-  }
-  return cookie;
+  const doLogin = async () => {
+    const body = new URLSearchParams({ username: cfg.qbtUser, password: cfg.qbtPass }).toString();
+    const attemptTimeout = Math.max(timeoutMs, 6e3);
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await fetchTimed(
+          `${cfg.qbtUrl}/api/v2/auth/login`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              Origin: cfg.qbtUrl,
+              Referer: `${cfg.qbtUrl}/`
+            },
+            body
+          },
+          attemptTimeout
+        );
+        const txt = (await res.text().catch(() => "")).trim();
+        const okStatus = res.status === 204 || res.status === 200 && txt.toLowerCase().startsWith("ok");
+        if (okStatus) {
+          const cookie = extractSidCookie(res) || "";
+          if (cookie) {
+            cachedSid = { key: cacheKey, cookie, at: Date.now() };
+          }
+          return cookie;
+        }
+        cachedSid = null;
+        if (res.status === 403 && !isRetryableStatus(res.status)) {
+          throw new Error("Seedbox auth rejected (check credentials)");
+        }
+        lastErr = new Error(`Seedbox login HTTP ${res.status}`);
+        if (!isRetryableStatus(res.status) || attempt >= 3) throw lastErr;
+      } catch (err) {
+        cachedSid = null;
+        lastErr = err instanceof Error && err.name === "AbortError" ? new Error("Seedbox login timed out") : err instanceof Error ? err : new Error("Seedbox login failed");
+        if (!isRetryableError(err) || attempt >= 3) throw lastErr;
+      }
+      await sleepMs(attempt === 1 ? 350 : 900);
+    }
+    throw lastErr || new Error("Seedbox login failed");
+  };
+  const promise = doLogin().finally(() => {
+    if (loginInFlight.get(cacheKey) === promise) {
+      loginInFlight.delete(cacheKey);
+    }
+  });
+  loginInFlight.set(cacheKey, promise);
+  return promise;
 }
-async function qbtFetch(cfg, path, init = {}, timeoutMs = 8e3) {
-  let cookie = await loginQbt(cfg, Math.min(timeoutMs, 5e3), false);
+async function qbtFetch(cfg, path, init = {}, timeoutMs = 8e3, opts = {}) {
+  const method = String(init.method || "GET").toUpperCase();
+  const maxAttempts = Math.max(1, 1 + (opts.retries ?? (method === "GET" ? 2 : 1)));
+  let cookie = await loginQbt(cfg, Math.min(timeoutMs, 6500), false);
+  let lastErr = null;
   const runOnce = async (sid) => {
     const headers = new Headers(init.headers || {});
     headers.set("Origin", cfg.qbtUrl);
     headers.set("Referer", `${cfg.qbtUrl}/`);
     if (sid) headers.set("Cookie", sid);
-    return fetchTimed(`${cfg.qbtUrl}${path}`, { ...init, headers }, timeoutMs);
+    const body = opts.buildBody ? opts.buildBody() : init.body;
+    return fetchTimed(`${cfg.qbtUrl}${path}`, { ...init, body, headers }, timeoutMs);
   };
-  let res = await runOnce(cookie);
-  if (res.status === 403) {
-    cookie = await loginQbt(cfg, Math.min(timeoutMs, 5e3), true);
-    res = await runOnce(cookie);
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      let res = await runOnce(cookie);
+      if (res.status === 403 || res.status === 401) {
+        cachedSid = null;
+        cookie = await loginQbt(cfg, Math.min(timeoutMs, 6500), true);
+        res = await runOnce(cookie);
+      }
+      if (isRetryableStatus(res.status) && attempt < maxAttempts) {
+        await sleepMs(attempt === 1 ? 400 : 1e3);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableError(err) || attempt >= maxAttempts) throw err;
+      await sleepMs(attempt === 1 ? 400 : 1e3);
+    }
   }
-  return res;
+  throw lastErr instanceof Error ? lastErr : new Error("Seedbox request failed");
 }
 async function qbtJson(cfg, path, init = {}, timeoutMs = 8e3) {
   const res = await qbtFetch(cfg, path, init, timeoutMs);
@@ -2127,7 +1739,7 @@ function parseTags(raw) {
   if (typeof raw !== "string" || !raw.trim()) return [];
   return raw.split(",").map((s) => s.trim()).filter(Boolean);
 }
-function getExt3(name) {
+function getExt2(name) {
   const dot = name.lastIndexOf(".");
   return dot >= 0 ? name.slice(dot).toLowerCase() : "";
 }
@@ -2176,7 +1788,7 @@ async function computeCycleUploadBytes(env, alltimeUl, resetDay) {
     const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'seedbox_cycle_tracker'").first();
     const prev = row ? safeJsonParse(row.value_json, {}) : null;
     if (!prev || prev.cycleKey !== key || typeof prev.baselineAlltimeUl !== "number" || prev.baselineAlltimeUl > alltimeUl) {
-      const nextBase = !prev && alltimeUl < 25 * GIB2 ? 0 : alltimeUl;
+      const nextBase = !prev && alltimeUl < 25 * GIB ? 0 : alltimeUl;
       await saveSettingKey(env, "seedbox_cycle_tracker", { cycleKey: key, baselineAlltimeUl: nextBase }).catch(() => {
       });
       return Math.max(0, alltimeUl - nextBase);
@@ -2232,11 +1844,12 @@ async function getSeedboxHealth(env, opts = {}) {
       error: "Disabled in Settings"
     };
   }
-  const timeoutMs = opts.timeoutMs ?? 2500;
+  const timeoutMs = opts.timeoutMs ?? 6e3;
   try {
+    await loginQbt(cfg, Math.min(timeoutMs, 6500), false);
     const [md, verRes] = await Promise.all([
       qbtJson(cfg, "/api/v2/sync/maindata?rid=0", {}, timeoutMs),
-      qbtFetch(cfg, "/api/v2/app/version", {}, timeoutMs).then((r) => r.ok ? r.text() : "").catch(() => "")
+      opts.skipVersion ? Promise.resolve("") : qbtFetch(cfg, "/api/v2/app/version", {}, Math.min(timeoutMs, 5e3), { retries: 0 }).then((r) => r.ok ? r.text() : "").catch(() => "")
     ]);
     const ss = md.server_state || {};
     const freeDiskBytes = Math.max(0, Number(ss.free_space_on_disk || 0));
@@ -2275,7 +1888,7 @@ async function getSeedboxHealth(env, opts = {}) {
       upSpeedBytes: Number(ss.up_info_speed || 0),
       alltimeUpBytes,
       cycleUpBytes,
-      cycleQuotaBytes: Math.round(quotaGb * GIB2),
+      cycleQuotaBytes: Math.round(quotaGb * GIB),
       connectionStatus: String(ss.connection_status || "unknown")
     };
   } catch (err) {
@@ -2300,6 +1913,29 @@ async function listSeedboxTorrents(env, timeoutMs = 8e3) {
     if (aDl !== bDl) return bDl - aDl;
     return b.addedOn - a.addedOn;
   });
+}
+async function getSeedboxTorrentsByHashes(env, hashes, timeoutMs = 3500) {
+  const byHash = /* @__PURE__ */ new Map();
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return { label: "Seedbox", byHash };
+  const clean = Array.from(
+    new Set(hashes.map((h) => String(h || "").trim().toLowerCase()).filter((h) => /^[a-f0-9]{32,64}$/.test(h)))
+  ).slice(0, 40);
+  if (!clean.length) return { label: cfg.label, byHash };
+  try {
+    const list = await qbtJson(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(clean.join("|"))}`,
+      {},
+      timeoutMs
+    );
+    for (const raw of list || []) {
+      const mapped = mapRawTorrent(String(raw.hash || ""), raw);
+      if (mapped.hash) byHash.set(mapped.hash, mapped);
+    }
+  } catch {
+  }
+  return { label: cfg.label, byHash };
 }
 async function findSeedboxTorrentByHash(env, infoHash, timeoutMs = 2200) {
   const clean = String(infoHash || "").trim().toLowerCase();
@@ -2346,7 +1982,7 @@ function mapQbtFilesToInspected(rootName, qFiles, includeProgress = true) {
     if (multi && rootName && rawPath.startsWith(`${rootName}/`)) {
       relPath = rawPath.slice(rootName.length + 1);
     }
-    const ext = getExt3(fname);
+    const ext = getExt2(fname);
     out.push({
       id: String(idx + 1),
       name: fname,
@@ -2825,13 +2461,13 @@ async function stageTorrentOnSeedbox(env, params) {
         }
       }
       if (newUpgradeBytes > 0) {
-        const health2 = await getSeedboxHealth(env, { timeoutMs: 5e3, settings: params.settings });
+        const health2 = await getSeedboxHealth(env, { timeoutMs: 1e4, settings: params.settings, skipVersion: true });
         if (!health2.ok) {
           throw new Error(health2.error || "Seedbox is offline");
         }
         if (typeof health2.effectiveFreeBytes === "number" && newUpgradeBytes > health2.effectiveFreeBytes) {
-          const freeGb = (health2.effectiveFreeBytes / GIB2).toFixed(1);
-          const needGb = (newUpgradeBytes / GIB2).toFixed(1);
+          const freeGb = (health2.effectiveFreeBytes / GIB).toFixed(1);
+          const needGb = (newUpgradeBytes / GIB).toFixed(1);
           throw new Error(
             `Not enough Seedbox free space (${freeGb} GiB safe free < ${needGb} GiB new download). Select already-downloaded files or switch Download to Runner.`
           );
@@ -2860,16 +2496,15 @@ async function stageTorrentOnSeedbox(env, params) {
   if (params.sourceUrl.toLowerCase().startsWith("seedbox://")) {
     throw new Error("Selected torrent is no longer present on Seedbox.");
   }
-  const health = await getSeedboxHealth(env, { timeoutMs: 5e3, settings: params.settings });
+  const health = await getSeedboxHealth(env, { timeoutMs: 1e4, settings: params.settings, skipVersion: true });
   if (!health.ok) {
     throw new Error(health.error || "Seedbox is currently offline");
   }
   if (params.selectedBytes && params.selectedBytes > 0 && typeof health.effectiveFreeBytes === "number" && params.selectedBytes > health.effectiveFreeBytes) {
-    const freeGb = (health.effectiveFreeBytes / GIB2).toFixed(1);
-    const needGb = (params.selectedBytes / GIB2).toFixed(1);
+    const freeGb = (health.effectiveFreeBytes / GIB).toFixed(1);
+    const needGb = (params.selectedBytes / GIB).toFixed(1);
     throw new Error(`Not enough Seedbox free space (${freeGb} GiB safe free < ${needGb} GiB selected)`);
   }
-  const fd = new FormData();
   const magCls = params.sourceUrl.toLowerCase().startsWith("magnet:") ? classifyTorrentTrackers(Boolean(params.isPrivateHint), extractMagnetTrackers(params.sourceUrl)) : null;
   const initialTier = params.trackerTierHint || (params.isPrivateHint ? "private" : magCls ? magCls.tier : "public");
   const initialIsPublic = initialTier === "public";
@@ -2878,45 +2513,85 @@ async function stageTorrentOnSeedbox(env, params) {
   const initWantMulti = Boolean(
     params.isMultiFileHint || params.wantedIds1Based && params.wantedIds1Based.size > 1 || params.wantedRelPaths && params.wantedRelPaths.size > 1
   );
-  fd.append("tags", SQUASH_AUTO_TAG);
-  fd.append("category", SQUASH_CATEGORY);
-  fd.append("autoTMM", "false");
-  fd.append("contentLayout", "Original");
-  fd.append("ratioLimit", ratioLim);
-  fd.append("seedingTimeLimit", initialIsPublic ? "0" : "-2");
-  fd.append("shareLimitAction", initialIsPublic ? "Stop" : "Default");
-  if (initialIsPublic && pubPol.upLimitBytes > 0) {
-    fd.append("upLimit", String(pubPol.upLimitBytes));
-  }
-  if (initialIsPublic && params.settings.seedboxPublicSequential !== false && initWantMulti) {
-    fd.append("sequentialDownload", "true");
-  }
   const hasTorrentBytes = Boolean(params.torrentB64);
-  if (hasTorrentBytes && params.torrentB64) {
-    const raw = fromBase64(params.torrentB64);
-    const ab = new ArrayBuffer(raw.byteLength);
-    new Uint8Array(ab).set(raw);
-    fd.append("stopped", "true");
-    fd.append("paused", "true");
-    fd.append("torrents", new Blob([ab], { type: "application/x-bittorrent" }), "target.torrent");
-  } else {
-    if (params.wantedIds1Based || params.wantedRelPaths && params.wantedRelPaths.size > 0) {
-      fd.append("stopCondition", "MetadataReceived");
+  const rawTorrentBytes = hasTorrentBytes && params.torrentB64 ? fromBase64(params.torrentB64) : null;
+  const buildAddForm = () => {
+    const fd = new FormData();
+    fd.append("tags", SQUASH_AUTO_TAG);
+    fd.append("category", SQUASH_CATEGORY);
+    fd.append("autoTMM", "false");
+    fd.append("contentLayout", "Original");
+    fd.append("ratioLimit", ratioLim);
+    fd.append("seedingTimeLimit", initialIsPublic ? "0" : "-2");
+    fd.append("shareLimitAction", initialIsPublic ? "Stop" : "Default");
+    if (initialIsPublic && pubPol.upLimitBytes > 0) {
+      fd.append("upLimit", String(pubPol.upLimitBytes));
     }
-    fd.append("urls", params.sourceUrl.trim());
+    if (initialIsPublic && params.settings.seedboxPublicSequential !== false && initWantMulti) {
+      fd.append("sequentialDownload", "true");
+    }
+    if (rawTorrentBytes) {
+      const ab = new ArrayBuffer(rawTorrentBytes.byteLength);
+      new Uint8Array(ab).set(rawTorrentBytes);
+      fd.append("stopped", "true");
+      fd.append("paused", "true");
+      fd.append("torrents", new Blob([ab], { type: "application/x-bittorrent" }), "target.torrent");
+    } else {
+      if (params.wantedIds1Based || params.wantedRelPaths && params.wantedRelPaths.size > 0) {
+        fd.append("stopCondition", "MetadataReceived");
+      }
+      fd.append("urls", params.sourceUrl.trim());
+    }
+    return fd;
+  };
+  let addSucceeded = false;
+  let lastAddErr = null;
+  for (let addTry = 1; addTry <= 2; addTry++) {
+    try {
+      const addRes = await qbtFetch(
+        cfg,
+        "/api/v2/torrents/add",
+        { method: "POST" },
+        18e3,
+        { retries: 0, buildBody: buildAddForm }
+      );
+      const addTxt = (await addRes.text().catch(() => "")).trim();
+      if (addRes.ok && !addTxt.toLowerCase().includes("fails")) {
+        addSucceeded = true;
+        break;
+      }
+      lastAddErr = new Error(
+        `Seedbox rejected torrent (HTTP ${addRes.status}${addTxt ? `: ${addTxt.slice(0, 120)}` : ""})`
+      );
+      if (!isRetryableStatus(addRes.status)) break;
+    } catch (err) {
+      lastAddErr = err instanceof Error ? err : new Error("Seedbox add request failed");
+      if (!isRetryableError(err)) break;
+    }
+    if (knownHash) {
+      const already = await qbtJson(
+        cfg,
+        `/api/v2/torrents/info?hashes=${encodeURIComponent(knownHash)}`,
+        {},
+        5e3
+      ).catch(() => []);
+      if (already?.[0]) {
+        addSucceeded = true;
+        break;
+      }
+    }
+    await sleepMs(600);
   }
-  const addRes = await qbtFetch(cfg, "/api/v2/torrents/add", { method: "POST", body: fd }, 15e3);
-  const addTxt = (await addRes.text().catch(() => "")).trim();
-  if (!addRes.ok || addTxt.toLowerCase().includes("fails")) {
-    throw new Error(`Seedbox rejected torrent (HTTP ${addRes.status}${addTxt ? `: ${addTxt.slice(0, 120)}` : ""})`);
+  if (!addSucceeded) {
+    throw lastAddErr || new Error("Seedbox rejected torrent");
   }
   let addedInfo = null;
   let qFiles = [];
-  const waitDeadline = Date.now() + (hasTorrentBytes ? 7e3 : 14e3);
+  const waitDeadline = Date.now() + (hasTorrentBytes ? 15e3 : 18e3);
   while (Date.now() < waitDeadline) {
     await new Promise((r) => setTimeout(r, 600));
     const qs = knownHash ? `/api/v2/torrents/info?hashes=${encodeURIComponent(knownHash)}` : `/api/v2/torrents/info?tag=${encodeURIComponent(SQUASH_AUTO_TAG)}&sort=added_on&reverse=true`;
-    const arr = await qbtJson(cfg, qs, {}, 5e3).catch(() => []);
+    const arr = await qbtJson(cfg, qs, {}, 6e3).catch(() => []);
     if (arr?.[0]) {
       addedInfo = arr[0];
       knownHash = String(addedInfo.hash || knownHash || "").toLowerCase();
@@ -2925,7 +2600,7 @@ async function stageTorrentOnSeedbox(env, params) {
           cfg,
           `/api/v2/torrents/files?hash=${encodeURIComponent(knownHash)}`,
           {},
-          5e3
+          6e3
         ).catch(() => []);
         if (qFiles.length > 0) break;
       }
@@ -3009,6 +2684,800 @@ async function maybeAutoCleanupSeedboxHash(env, hash) {
     return del.ok;
   } catch {
     return false;
+  }
+}
+async function maybeCleanupCancelledSeedboxHash(env, hash, cancelledJobId) {
+  const clean = String(hash || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return false;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return false;
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT id, status, config_json
+       FROM jobs
+       WHERE id != ? AND source_type IN ('torrent','magnet') AND INSTR(LOWER(config_json), ?) > 0
+       ORDER BY created_at DESC LIMIT 80`
+    ).bind(cancelledJobId, clean).all();
+    const others = (results || []).map((r) => ({ ...r, cfg: safeJsonParse(r.config_json, {}) })).filter((r) => String(r.cfg.seedboxHash || "").toLowerCase() === clean);
+    if (others.some((r) => !["completed", "failed", "cancelled"].includes(r.status))) {
+      return false;
+    }
+    if (others.some((r) => r.cfg.seedboxCleanup === "keep_seeding" || r.cfg.seedboxOwned === false)) {
+      return false;
+    }
+    const infoArr = await qbtJson(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(clean)}`,
+      {},
+      6e3
+    ).catch(() => []);
+    const live = infoArr?.[0];
+    if (!live || !parseTags(live.tags).includes(SQUASH_AUTO_TAG)) {
+      return false;
+    }
+    const del = await deleteSeedboxTorrent(env, clean, true);
+    return del.ok;
+  } catch {
+    return false;
+  }
+}
+
+// functions/_lib/jobs.ts
+async function saveDispatchedRunInfo(env, jobIds, dispatched) {
+  if (!dispatched?.runId || !jobIds.length) return;
+  const ph = jobIds.map(() => "?").join(",");
+  await env.DB.prepare(
+    `UPDATE jobs SET gh_run_id = COALESCE(gh_run_id, ?), gh_run_url = COALESCE(gh_run_url, ?) WHERE id IN (${ph})`
+  ).bind(dispatched.runId, dispatched.htmlUrl ?? null, ...jobIds).run().catch(() => {
+  });
+}
+async function cancelJobCleanly(env, jobId, source = "web") {
+  const row = await env.DB.prepare(
+    "SELECT id, title, batch_id, gh_run_id, gh_run_url, status, config_json, created_at FROM jobs WHERE id = ?"
+  ).bind(jobId).first();
+  if (!row) {
+    return {
+      found: false,
+      ghCancelled: false,
+      cooperativeOnly: false,
+      otherActiveSiblings: 0,
+      seedboxCleaned: false,
+      runId: null
+    };
+  }
+  if (["completed", "failed", "cancelled"].includes(row.status)) {
+    return {
+      found: true,
+      alreadyDone: true,
+      status: row.status,
+      title: row.title,
+      ghCancelled: false,
+      cooperativeOnly: false,
+      otherActiveSiblings: 0,
+      seedboxCleaned: false,
+      runId: row.gh_run_id
+    };
+  }
+  let runId = row.gh_run_id;
+  let runUrl = row.gh_run_url;
+  if (!runId && row.batch_id) {
+    const sib = await env.DB.prepare(
+      "SELECT gh_run_id, gh_run_url FROM jobs WHERE batch_id = ? AND gh_run_id IS NOT NULL LIMIT 1"
+    ).bind(row.batch_id).first();
+    if (sib?.gh_run_id) {
+      runId = sib.gh_run_id;
+      runUrl = runUrl || sib.gh_run_url;
+    }
+  }
+  if (!runId) {
+    const claimedRes = await env.DB.prepare(
+      "SELECT DISTINCT gh_run_id FROM jobs WHERE gh_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 40"
+    ).all();
+    const claimed = new Set((claimedRes.results || []).map((r) => Number(r.gh_run_id)));
+    const found = await findWorkflowRunForOrphanJob(env, row.id, row.created_at, claimed).catch(() => null);
+    if (found?.id) {
+      runId = found.id;
+      runUrl = runUrl || found.html_url || null;
+    }
+  }
+  let otherActiveSiblings = 0;
+  if (runId && row.batch_id) {
+    const sibRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM jobs
+       WHERE (gh_run_id = ? OR batch_id = ?) AND id != ? AND status NOT IN ('completed','failed','cancelled')`
+    ).bind(runId, row.batch_id, row.id).first();
+    otherActiveSiblings = Number(sibRow?.n || 0);
+  } else if (runId) {
+    const sibRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM jobs
+       WHERE gh_run_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`
+    ).bind(runId, row.id).first();
+    otherActiveSiblings = Number(sibRow?.n || 0);
+  } else if (row.batch_id) {
+    const sibRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM jobs
+       WHERE batch_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`
+    ).bind(row.batch_id, row.id).first();
+    otherActiveSiblings = Number(sibRow?.n || 0);
+  }
+  let ghCancelled = false;
+  if (runId && otherActiveSiblings === 0) {
+    ghCancelled = await cancelWorkflowRun(env, runId).catch(() => false);
+  }
+  const ts = nowIso();
+  await env.DB.prepare(
+    `UPDATE jobs
+     SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL,
+         error_message = 'Cancelled by user',
+         gh_run_id = COALESCE(gh_run_id, ?),
+         gh_run_url = COALESCE(gh_run_url, ?),
+         updated_at = ?, completed_at = ?
+     WHERE id = ?`
+  ).bind(runId, runUrl, ts, ts, row.id).run();
+  await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(row.id).run();
+  let seedboxCleaned = false;
+  const cfg = safeJsonParse(row.config_json, {});
+  const sbHash = typeof cfg.seedboxHash === "string" ? cfg.seedboxHash.trim().toLowerCase() : "";
+  if (sbHash && cfg.torrentEngine === "seedbox" && cfg.seedboxOwned === true && cfg.seedboxCleanup === "delete_after") {
+    seedboxCleaned = await maybeCleanupCancelledSeedboxHash(env, sbHash, row.id);
+  }
+  await logActivity(env, {
+    level: "info",
+    category: source === "telegram" ? "telegram" : "job",
+    action: "job.cancel",
+    message: `Cancelled "${row.title.slice(0, 80)}"${ghCancelled ? " (stopped GitHub run)" : otherActiveSiblings > 0 ? ` (${otherActiveSiblings} sibling job(s) kept running)` : ""}${seedboxCleaned ? " \xB7 removed Seedbox download" : ""}`,
+    entityId: row.id,
+    details: {
+      source,
+      runId,
+      ghCancelled,
+      otherActiveSiblings,
+      seedboxCleaned
+    }
+  });
+  return {
+    found: true,
+    title: row.title,
+    ghCancelled,
+    cooperativeOnly: otherActiveSiblings > 0,
+    otherActiveSiblings,
+    seedboxCleaned,
+    runId
+  };
+}
+
+// functions/_lib/preflight.ts
+var GIB2 = 1024 ** 3;
+var DEFAULT_FREE_BYTES = 14 * GIB2;
+var MAX_RUNNER_INPUT_BYTES = 58 * GIB2;
+var DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+var YTDLP_HOSTS = [
+  "youtube.com",
+  "youtu.be",
+  "vimeo.com",
+  "dailymotion.com",
+  "twitch.tv",
+  "twitter.com",
+  "x.com",
+  "reddit.com",
+  "v.redd.it",
+  "tiktok.com",
+  "instagram.com",
+  "facebook.com",
+  "fb.watch",
+  "bilibili.com",
+  "nicovideo.jp",
+  "soundcloud.com",
+  "bandcamp.com",
+  "rumble.com",
+  "odysee.com",
+  "kick.com",
+  "streamable.com",
+  "patreon.com",
+  "loom.com",
+  "vk.com",
+  "ok.ru"
+];
+function getExt3(pathStr) {
+  const clean = pathStr.split("?")[0].split("#")[0];
+  const base = clean.split("/").pop() || "";
+  const dot = base.lastIndexOf(".");
+  return dot >= 0 ? base.slice(dot).toLowerCase() : "";
+}
+function classifySourceUrl(rawUrl, override = "auto") {
+  if (override && override !== "auto") return override;
+  const trimmed = rawUrl.trim();
+  const low = trimmed.toLowerCase();
+  if (low.startsWith("magnet:")) return "magnet";
+  if (low.startsWith("telegram://")) return "telegram";
+  if (low.startsWith("torrent://") || low.startsWith("seedbox://")) return "torrent";
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return "direct";
+  }
+  const host = u.hostname.toLowerCase();
+  const path = u.pathname.toLowerCase();
+  if (path.endsWith(".torrent")) return "torrent";
+  if (path.endsWith(".m3u8") || path.endsWith(".mpd")) return "hls";
+  if (host.includes("pixeldrain.com") || host.includes("pixeldrain.net")) return "pixeldrain";
+  if ((host === "gofile.io" || host === "www.gofile.io") && path.startsWith("/d/")) return "gofile";
+  if ((host === "gofile.io" || host.endsWith(".gofile.io")) && path.startsWith("/download/")) return "direct";
+  if (host.includes("drive.google.com") || host.includes("drive.usercontent.google.com")) return "gdrive";
+  if (host.includes("dropbox.com") || host.includes("dropboxusercontent.com")) return "dropbox";
+  if (host.includes("mediafire.com")) return "mediafire";
+  if (host === "mega.nz" || host.endsWith(".mega.nz") || host === "mega.co.nz") return "mega";
+  if (/(^|\.)bunkr[a-z]*\.[a-z]{2,}$/.test(host)) return "bunkr";
+  if (path.endsWith(".tar.gz") || path.endsWith(".tar.xz") || path.endsWith(".tar.bz2") || ARCHIVE_EXTENSIONS.has(getExt3(path))) {
+    return "archive";
+  }
+  if (VIDEO_EXTENSIONS.has(getExt3(path))) return "direct";
+  if (YTDLP_HOSTS.some((d) => host.includes(d))) return "ytdlp";
+  return "direct";
+}
+function extractMagnetName(uri) {
+  const m = uri.match(/[?&]dn=([^&]+)/i);
+  if (!m) return void 0;
+  try {
+    return decodeURIComponent(m[1].replace(/\+/g, " "));
+  } catch {
+    return m[1];
+  }
+}
+function filenameFromUrl(url) {
+  if (url.toLowerCase().startsWith("magnet:")) {
+    return extractMagnetName(url) || "Magnet Torrent";
+  }
+  if (url.toLowerCase().startsWith("telegram://")) {
+    try {
+      const u = new URL(url);
+      const nm = u.searchParams.get("name");
+      if (nm) return decodeURIComponent(nm).slice(0, 140);
+      const seg = u.pathname.split("/").filter(Boolean).pop();
+      return seg ? `telegram_${seg}.mp4` : "Telegram Video";
+    } catch {
+      return "Telegram Video";
+    }
+  }
+  if (url.toLowerCase().startsWith("torrent://") || url.toLowerCase().startsWith("seedbox://")) {
+    const rest = url.slice(url.indexOf("://") + 3);
+    const seg = rest.split("/").filter(Boolean).pop() || rest;
+    try {
+      return decodeURIComponent(seg).slice(0, 140) || "Torrent";
+    } catch {
+      return seg.slice(0, 140) || "Torrent";
+    }
+  }
+  try {
+    const u = new URL(url);
+    const seg = u.pathname.split("/").filter(Boolean).pop();
+    if (seg) return decodeURIComponent(seg).slice(0, 140);
+    return u.hostname;
+  } catch {
+    return "Video";
+  }
+}
+function parseContentDisposition(cd) {
+  if (!cd) return void 0;
+  const utf = cd.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf) {
+    try {
+      return decodeURIComponent(utf[1].trim());
+    } catch {
+      return utf[1].trim();
+    }
+  }
+  const std = cd.match(/filename="?([^";]+)"?/i);
+  return std ? std[1].trim() : void 0;
+}
+async function fetchWithTimeout(url, init, timeoutMs = 6500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal, redirect: "follow" });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function diskFlags(sizeBytes, isArchive = false) {
+  if (!sizeBytes || sizeBytes <= 0) {
+    return { needsDiskCleanup: void 0, exceedsRunnerDisk: false };
+  }
+  const req = isArchive ? sizeBytes * 2.4 + 2.5 * GIB2 : sizeBytes + Math.min(sizeBytes, 2.5 * GIB2) + 2.5 * GIB2;
+  return {
+    needsDiskCleanup: req > DEFAULT_FREE_BYTES,
+    exceedsRunnerDisk: sizeBytes > MAX_RUNNER_INPUT_BYTES
+  };
+}
+async function findDuplicate(env, normalizedUrl) {
+  const hash = await sha256Hex(normalizedUrl);
+  const row = await env.DB.prepare(
+    `SELECT j.id, j.title, j.completed_at, j.preset_name, j.album_url,
+            (SELECT f.url FROM job_files f WHERE f.job_id = j.id ORDER BY f.part_index ASC LIMIT 1) AS first_url
+     FROM jobs j
+     WHERE j.source_url_hash = ? AND j.status = 'completed'
+     ORDER BY j.completed_at DESC LIMIT 1`
+  ).bind(hash).first();
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    completedAt: row.completed_at,
+    presetName: row.preset_name,
+    firstUrl: row.first_url || void 0,
+    albumUrl: row.album_url
+  };
+}
+function parseHlsManifest(text) {
+  const variants = [];
+  const lines = text.split(/\r?\n/);
+  let durSum = 0;
+  let hasInf = false;
+  for (const line of lines) {
+    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+      const bw = line.match(/BANDWIDTH=(\d+)/i);
+      const res = line.match(/RESOLUTION=(\d+x\d+)/i);
+      variants.push({
+        resolution: res ? res[1] : "adaptive",
+        bandwidthKbps: bw ? Math.round(Number(bw[1]) / 1e3) : 0
+      });
+    } else if (line.startsWith("#EXTINF:")) {
+      const m = line.match(/#EXTINF:([0-9.]+)/);
+      if (m) {
+        durSum += Number(m[1]);
+        hasInf = true;
+      }
+    }
+  }
+  variants.sort((a, b) => b.bandwidthKbps - a.bandwidthKbps);
+  return { variants, durationSec: hasInf && durSum > 0 ? Math.round(durSum) : null };
+}
+async function runPreflightForUrl(env, rawUrl, opts = {}) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { url: rawUrl, normalizedUrl: "", sourceType: "direct", status: "error", message: "Empty URL" };
+  }
+  const sourceType = classifySourceUrl(trimmed, opts.sourceOverride || "auto");
+  const duplicateJob = await findDuplicate(env, trimmed);
+  if (sourceType === "magnet") {
+    const valid = /^magnet:\?.*xt=urn:btih:[a-zA-Z0-9]{32,40}/i.test(trimmed) || /^magnet:\?.*xt=urn:btmh:/i.test(trimmed);
+    const dn = extractMagnetName(trimmed) || "Magnet Torrent";
+    if (!valid) {
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: "magnet",
+        status: "error",
+        message: "Invalid magnet URI (missing btih info-hash)",
+        duplicateJob
+      };
+    }
+    const magCls = classifyTorrentTrackers(false, extractMagnetTrackers(trimmed));
+    return {
+      url: rawUrl,
+      normalizedUrl: trimmed,
+      sourceType: "magnet",
+      status: "unverified",
+      filename: dn,
+      isPrivate: magCls.isRatioTracked,
+      trackerTier: magCls.tier,
+      trackerLabel: magCls.trackerLabel,
+      needsRemoteInspect: true,
+      message: "Valid magnet \u2014 use Remote Inspect to pick files (0 idle min) or dispatch full torrent.",
+      duplicateJob
+    };
+  }
+  if (!isAllowedHttpUrl(trimmed)) {
+    return {
+      url: rawUrl,
+      normalizedUrl: trimmed,
+      sourceType,
+      status: "error",
+      message: "Invalid or blocked URL (only public http/https or magnet allowed)"
+    };
+  }
+  const reqHeaders = {
+    "User-Agent": opts.userAgent?.trim() || DEFAULT_UA
+  };
+  if (opts.referer?.trim()) reqHeaders.Referer = opts.referer.trim();
+  if (opts.cookie?.trim() && !opts.cookie.includes("	")) {
+    reqHeaders.Cookie = opts.cookie.trim().replace(/\r?\n/g, "; ");
+  }
+  const gofileToken = (env.GOFILE_TOKEN || "").trim();
+  if (gofileToken) {
+    try {
+      const pu = new URL(trimmed);
+      const ph = pu.hostname.toLowerCase();
+      if ((ph === "gofile.io" || ph.endsWith(".gofile.io")) && pu.pathname.toLowerCase().startsWith("/download/")) {
+        const curCookie = reqHeaders.Cookie || "";
+        if (!/(^|;\s*)accountToken=/i.test(curCookie)) {
+          reqHeaders.Cookie = curCookie ? `${curCookie}; accountToken=${gofileToken}` : `accountToken=${gofileToken}`;
+        }
+        if (!reqHeaders.Referer) reqHeaders.Referer = "https://gofile.io/";
+      }
+    } catch {
+    }
+  }
+  try {
+    if (sourceType === "torrent") {
+      const res = await fetchWithTimeout(trimmed, { headers: reqHeaders }, 7e3);
+      if (!res.ok) {
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType: "torrent",
+          status: res.status === 404 || res.status === 410 ? "error" : "unverified",
+          httpStatus: res.status,
+          message: `Could not fetch .torrent (HTTP ${res.status})`,
+          duplicateJob
+        };
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength > 2e6) {
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType: "torrent",
+          status: "unverified",
+          message: ".torrent file too large for instant preview; runner will handle it.",
+          duplicateJob
+        };
+      }
+      const parsed = parseTorrentBytes(buf);
+      const infoHash = await computeTorrentInfoHash(parsed).catch(() => null);
+      const inspId = randomId("insp");
+      const ts = nowIso();
+      await env.DB.prepare(
+        `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
+         VALUES (?, ?, 'torrent', ?, 'ready', ?, ?, ?, ?, ?)`
+      ).bind(inspId, trimmed, parsed.name, JSON.stringify(parsed.files), toBase64(buf), parsed.totalSizeBytes, ts, ts).run();
+      const df2 = diskFlags(parsed.totalSizeBytes, false);
+      const videoCount = parsed.files.filter((f) => f.isVideo).length;
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: "torrent",
+        status: df2.exceedsRunnerDisk ? "error" : "ready",
+        httpStatus: 200,
+        filename: parsed.name,
+        sizeBytes: parsed.totalSizeBytes,
+        files: parsed.files,
+        infoHash,
+        isPrivate: parsed.isRatioTracked,
+        trackerTier: parsed.trackerTier,
+        trackerLabel: parsed.trackerLabel,
+        inspectionId: inspId,
+        ...df2,
+        message: df2.exceedsRunnerDisk ? `Torrent total exceeds ~58 GB runner max \u2014 select fewer files below!` : `Parsed ${parsed.files.length} file(s) (${videoCount} video) instantly \xB7 0 Actions min used.`,
+        duplicateJob
+      };
+    }
+    if (sourceType === "pixeldrain") {
+      const mFile = trimmed.match(/pixeldrain\.(?:com|net)\/u\/([A-Za-z0-9_-]+)/);
+      const mList = trimmed.match(/pixeldrain\.(?:com|net)\/l\/([A-Za-z0-9_-]+)/);
+      if (mFile) {
+        const r = await fetchWithTimeout(`https://pixeldrain.com/api/file/${mFile[1]}/info`, { headers: { Accept: "application/json" } });
+        if (r.status === 404) {
+          return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Pixeldrain file not found (404)", duplicateJob };
+        }
+        if (r.ok) {
+          const info = await r.json();
+          const size = Number(info.size || 0) || null;
+          const isArc2 = ARCHIVE_EXTENSIONS.has(getExt3(info.name || ""));
+          const df2 = diskFlags(size, isArc2);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: df2.exceedsRunnerDisk ? "error" : "ready",
+            httpStatus: 200,
+            filename: info.name,
+            contentType: info.mime_type,
+            sizeBytes: size,
+            acceptRanges: true,
+            ...df2,
+            message: df2.exceedsRunnerDisk ? "Exceeds ~58 GB runner disk cap" : "Verified via Pixeldrain API",
+            duplicateJob
+          };
+        }
+      } else if (mList) {
+        const r = await fetchWithTimeout(`https://pixeldrain.com/api/list/${mList[1]}`, { headers: { Accept: "application/json" } });
+        if (r.ok) {
+          const data = await r.json();
+          const files = (data.files || []).map((f, i) => {
+            const ext = getExt3(f.name);
+            return {
+              id: String(i + 1),
+              name: f.name,
+              path: f.name,
+              sizeBytes: f.size,
+              isVideo: VIDEO_EXTENSIONS.has(ext),
+              ext,
+              directUrl: `https://pixeldrain.com/u/${f.id}`
+            };
+          });
+          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
+          const df2 = diskFlags(total, false);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: "ready",
+            httpStatus: 200,
+            filename: data.title || "Pixeldrain Album",
+            sizeBytes: total,
+            files,
+            ...df2,
+            message: `Album with ${files.length} file(s) verified instantly`,
+            duplicateJob
+          };
+        }
+      }
+    }
+    if (sourceType === "gofile") {
+      const m = trimmed.match(/gofile\.io\/d\/([A-Za-z0-9_-]+)/);
+      if (m) {
+        const token = gofileToken;
+        if (!token) {
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: "error",
+            httpStatus: 401,
+            filename: filenameFromUrl(trimmed),
+            message: "Gofile /d/ folder API requires a Premium GOFILE_TOKEN. Paste direct *.gofile.io/download/... link(s) instead.",
+            duplicateJob
+          };
+        }
+        const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}`, {
+          headers: { Authorization: `Bearer ${token}`, "User-Agent": DEFAULT_UA }
+        });
+        const cj = await cRes.json().catch(() => ({}));
+        if (cj.status === "error-notPremium" || cRes.status === 401) {
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: "error",
+            httpStatus: 401,
+            filename: filenameFromUrl(trimmed),
+            message: "Gofile /d/ folder listing requires a Premium plan (error-notPremium). Paste direct *.gofile.io/download/... file link(s) \u2014 your Gofile token is applied automatically.",
+            duplicateJob
+          };
+        }
+        if (cj.status === "error-notFound" || cRes.status === 404) {
+          return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Gofile folder not found or expired", duplicateJob };
+        }
+        if (cRes.ok && cj.status === "ok" && cj.data) {
+          const entries = Object.values(cj.data.children || {}).filter((c) => c.type === "file");
+          const files = entries.map((c, i) => {
+            const name = c.name || `file_${i + 1}`;
+            const ext = getExt3(name);
+            return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
+          });
+          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
+          const df2 = diskFlags(total, false);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: files.length ? "ready" : "error",
+            httpStatus: 200,
+            filename: cj.data.name || `Gofile ${m[1]}`,
+            sizeBytes: total,
+            files,
+            ...df2,
+            message: files.length ? `Gofile verified: ${files.length} file(s)` : "Gofile folder is empty",
+            duplicateJob
+          };
+        }
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType,
+          status: "unverified",
+          httpStatus: cRes.status,
+          filename: filenameFromUrl(trimmed),
+          message: `Gofile API returned ${cj.status || `HTTP ${cRes.status}`}.`,
+          duplicateJob
+        };
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType,
+        status: "error",
+        filename: filenameFromUrl(trimmed),
+        message: "Invalid Gofile folder URL (expected gofile.io/d/<code>).",
+        duplicateJob
+      };
+    }
+    if (sourceType === "hls" && trimmed.toLowerCase().split("?")[0].endsWith(".m3u8")) {
+      const r = await fetchWithTimeout(trimmed, { headers: reqHeaders });
+      if (r.status === 404 || r.status === 410) {
+        return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: r.status, message: `Stream not found (HTTP ${r.status})`, duplicateJob };
+      }
+      if (r.ok) {
+        const text = await r.text();
+        if (text.includes("#EXTM3U")) {
+          const parsed = parseHlsManifest(text);
+          const top = parsed.variants[0];
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: "hls",
+            status: "ready",
+            httpStatus: 200,
+            filename: filenameFromUrl(trimmed),
+            durationSec: parsed.durationSec,
+            hlsVariants: parsed.variants.slice(0, 6),
+            message: top ? `HLS master playlist \xB7 up to ${top.resolution} (${top.bandwidthKbps} kbps)` : parsed.durationSec ? `HLS stream verified \xB7 ~${Math.round(parsed.durationSec / 60)} min` : "Valid HLS manifest verified",
+            duplicateJob
+          };
+        }
+      }
+    }
+    if (sourceType === "mega") {
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType,
+        status: "unverified",
+        filename: "MEGA Link",
+        message: "MEGA uses end-to-end encryption \u2014 runner will fetch with megadl.",
+        duplicateJob
+      };
+    }
+    if (sourceType === "ytdlp") {
+      if (/(youtube\.com|youtu\.be)/i.test(trimmed)) {
+        const oe = await fetchWithTimeout(`https://www.youtube.com/oembed?url=${encodeURIComponent(trimmed)}&format=json`, {}, 4e3).catch(() => null);
+        if (oe && oe.ok) {
+          const oj = await oe.json();
+          const isPl = /[?&]list=/i.test(trimmed);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: "ytdlp",
+            status: "ready",
+            httpStatus: 200,
+            filename: oj.title || "YouTube Video",
+            needsRemoteInspect: isPl,
+            message: isPl ? "YouTube playlist detected \u2014 use Remote Inspect to pick videos." : `Verified \xB7 ${oj.author_name || "YouTube"} (yt-dlp)`,
+            duplicateJob
+          };
+        }
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: "ytdlp",
+        status: "unverified",
+        filename: filenameFromUrl(trimmed),
+        needsRemoteInspect: true,
+        message: "Media page (yt-dlp) \u2014 ready to dispatch, or run Remote Inspect for playlist/format list.",
+        duplicateJob
+      };
+    }
+    if (sourceType === "gdrive" || sourceType === "mediafire" || sourceType === "bunkr") {
+      const r = await fetchWithTimeout(trimmed, { method: "GET", headers: { ...reqHeaders, Range: "bytes=0-2048" } }, 5e3).catch(() => null);
+      if (r && (r.status === 404 || r.status === 410)) {
+        return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: r.status, message: `Link appears deleted (HTTP ${r.status})`, duplicateJob };
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType,
+        status: r && r.ok ? "ready" : "unverified",
+        httpStatus: r?.status,
+        filename: filenameFromUrl(trimmed),
+        message: r && r.ok ? `Reachable (${sourceType}) \u2014 runner will extract direct stream.` : `Host edge probe returned ${r?.status ?? "timeout"}; runner will retry directly.`,
+        duplicateJob
+      };
+    }
+    let probeUrl = trimmed;
+    if (sourceType === "dropbox") {
+      const du = new URL(trimmed);
+      du.searchParams.set("dl", "1");
+      probeUrl = du.toString();
+    }
+    let resp = await fetchWithTimeout(probeUrl, { method: "HEAD", headers: reqHeaders });
+    let sizeBytes = null;
+    let acceptRanges = (resp.headers.get("Accept-Ranges") || "").toLowerCase().includes("bytes");
+    if (resp.status === 405 || resp.status === 403 || !resp.headers.get("Content-Length")) {
+      const rGet = await fetchWithTimeout(probeUrl, {
+        method: "GET",
+        headers: { ...reqHeaders, Range: "bytes=0-0" }
+      }).catch(() => null);
+      if (rGet) {
+        if (rGet.status === 206 || rGet.status === 200) {
+          resp = rGet;
+          const cr = rGet.headers.get("Content-Range") || "";
+          const m = cr.match(/\/(\d+)$/);
+          if (m) {
+            sizeBytes = Number(m[1]);
+            acceptRanges = true;
+          }
+        }
+        try {
+          await rGet.body?.cancel();
+        } catch {
+        }
+      }
+    }
+    if (sizeBytes === null) {
+      const cl = resp.headers.get("Content-Length");
+      if (cl && /^\d+$/.test(cl)) sizeBytes = Number(cl);
+    }
+    const ctype = (resp.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+    const fname = parseContentDisposition(resp.headers.get("Content-Disposition")) || filenameFromUrl(resp.url || trimmed);
+    const isArc = sourceType === "archive" || ARCHIVE_EXTENSIONS.has(getExt3(fname));
+    const finalType = isArc ? "archive" : sourceType;
+    if (resp.status === 404 || resp.status === 410) {
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: finalType,
+        status: "error",
+        httpStatus: resp.status,
+        filename: fname,
+        message: `File not found / expired (HTTP ${resp.status})`,
+        duplicateJob
+      };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: finalType,
+        status: "unverified",
+        httpStatus: resp.status,
+        filename: fname,
+        message: `HTTP ${resp.status} from CF edge \u2014 may need Referer/Cookies, or runner IP may still succeed.`,
+        duplicateJob
+      };
+    }
+    if (ctype.includes("text/html")) {
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: "ytdlp",
+        status: "unverified",
+        httpStatus: resp.status,
+        filename: fname,
+        contentType: ctype,
+        needsRemoteInspect: true,
+        message: "Returned HTML webpage (not direct media) \u2014 runner will try yt-dlp, or check link/cookies.",
+        duplicateJob
+      };
+    }
+    const df = diskFlags(sizeBytes, isArc);
+    return {
+      url: rawUrl,
+      normalizedUrl: trimmed,
+      sourceType: finalType,
+      status: df.exceedsRunnerDisk ? "error" : resp.ok || resp.status === 206 ? "ready" : "unverified",
+      httpStatus: resp.status,
+      filename: fname,
+      contentType: ctype || void 0,
+      sizeBytes,
+      acceptRanges,
+      ...df,
+      message: df.exceedsRunnerDisk ? "File exceeds ~58 GB maximum cleaned GitHub runner SSD!" : sizeBytes ? `Verified \xB7 ${acceptRanges ? "16x resume supported" : "single-stream"}${df.needsDiskCleanup ? " \xB7 auto disk cleanup will run" : ""}` : "Reachable (server omitted file size)",
+      duplicateJob
+    };
+  } catch (err) {
+    const msg = err instanceof Error && err.name === "AbortError" ? "Edge probe timed out (6.5s) \u2014 server slow or blocking CF; runner can still try." : `Edge probe failed \u2014 runner can still try directly.`;
+    return {
+      url: rawUrl,
+      normalizedUrl: trimmed,
+      sourceType,
+      status: "unverified",
+      filename: filenameFromUrl(trimmed),
+      message: msg,
+      duplicateJob
+    };
   }
 }
 
@@ -3646,7 +4115,7 @@ async function dispatchTelegramInbox(env, opts) {
   const appSettings = await getAppSettings(env);
   const hasTorItems = items.some((it) => it.source_type === "torrent" || it.source_type === "magnet");
   const runnerSeedbox = hasTorItems && appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
-  const sbHealth = runnerSeedbox ? await getSeedboxHealth(env, { timeoutMs: 2500, settings: appSettings }) : null;
+  const sbHealth = runnerSeedbox ? await getSeedboxHealth(env, { timeoutMs: 8e3, settings: appSettings, skipVersion: true }) : null;
   let sbFreeLeft = sbHealth?.ok && typeof sbHealth.effectiveFreeBytes === "number" ? sbHealth.effectiveFreeBytes : 0;
   const batchId = items.length > 1 ? randomId("batch") : null;
   const maxParallel = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(opts.maxParallel || MAX_PARALLEL_RUNNERS)));
@@ -3673,7 +4142,18 @@ async function dispatchTelegramInbox(env, opts) {
     let stagedSb = null;
     const isSbUri = item.source_url.toLowerCase().startsWith("seedbox://");
     const isTorItem = item.source_type === "torrent" || item.source_type === "magnet" || isSbUri;
-    if (isTorItem && runnerSeedbox && sbHealth?.ok) {
+    if (isTorItem && runnerSeedbox) {
+      if (!sbHealth?.ok) {
+        const errMsg = sbHealth?.error || "Seedbox is temporarily unreachable";
+        await logActivity(env, {
+          level: "err",
+          category: "seedbox",
+          action: "seedbox.stage_failed",
+          message: `Telegram torrent dispatch blocked: ${errMsg}`,
+          details: { title: item.title, sourceType: item.source_type }
+        });
+        throw new Error(`Seedbox unavailable (${errMsg}). Job was NOT started on GitHub Runner \u2014 please retry shortly.`);
+      }
       const needBytes = !isSbUri && item.size_bytes && item.size_bytes > 0 ? item.size_bytes : 0;
       if (needBytes === 0 || needBytes <= sbFreeLeft) {
         try {
@@ -3711,11 +4191,18 @@ async function dispatchTelegramInbox(env, opts) {
             sbFreeLeft = Math.max(0, sbFreeLeft - needBytes);
           }
         } catch (err) {
-          if (isSbUri) {
-            throw err instanceof Error ? err : new Error("Seedbox torrent unavailable");
-          }
-          stagedSb = null;
+          const msg = err instanceof Error ? err.message : "Seedbox staging failed";
+          await logActivity(env, {
+            level: "err",
+            category: "seedbox",
+            action: "seedbox.stage_failed",
+            message: `Telegram torrent staging failed for "${item.title.slice(0, 70)}": ${msg}`,
+            details: { sourceType: item.source_type }
+          });
+          throw new Error(`Seedbox staging failed (${msg}). Job was NOT started on GitHub Runner \u2014 please retry shortly.`);
         }
+      } else if (isSbUri) {
+        throw new Error("Not enough Seedbox free space for this torrent.");
       }
     }
     if (isSbUri && !stagedSb) {
@@ -3800,7 +4287,16 @@ async function dispatchTelegramInbox(env, opts) {
     titles.push(title);
   }
   try {
-    await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+    const dispatched = await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+    await saveDispatchedRunInfo(env, createdJobIds, dispatched);
+    await logActivity(env, {
+      level: "ok",
+      category: "telegram",
+      action: "telegram.dispatch",
+      message: `Dispatched ${createdJobIds.length} Telegram inbox job${createdJobIds.length === 1 ? "" : "s"} (cap ${Math.min(maxParallel, createdJobIds.length)}\xD7)`,
+      entityId: batchId || createdJobIds[0] || null,
+      details: { count: createdJobIds.length, maxParallel: Math.min(maxParallel, createdJobIds.length), runId: dispatched.runId }
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
     for (const jid of createdJobIds) {
@@ -3809,6 +4305,13 @@ async function dispatchTelegramInbox(env, opts) {
       ).bind(msg, nowIso(), nowIso(), jid).run();
       await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
     }
+    await logActivity(env, {
+      level: "err",
+      category: "github",
+      action: "telegram.dispatch_failed",
+      message: `Telegram dispatch failed (${createdJobIds.length} job(s)): ${msg}`,
+      entityId: batchId || createdJobIds[0] || null
+    });
     throw new Error(msg);
   }
   if (createdAlbum && opts.rememberCreatedAlbumInBot && opts.albumMode === "create_new") {
@@ -5356,27 +5859,15 @@ async function syncStateFromWebComposer(env, state) {
   await saveBotState(env, state);
 }
 async function cancelJobFromBot(env, jobId) {
-  const job = await env.DB.prepare("SELECT id, title, gh_run_id, status FROM jobs WHERE id = ?").bind(jobId).first();
-  if (!job) return "Job not found.";
-  if (["completed", "failed", "cancelled"].includes(job.status)) return `Job already ${job.status}.`;
-  let ghCancelled = false;
-  let otherSibs = 0;
-  if (job.gh_run_id) {
-    const sibRow = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM jobs
-       WHERE gh_run_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`
-    ).bind(job.gh_run_id, job.id).first();
-    otherSibs = Number(sibRow?.n || 0);
-    if (otherSibs === 0) {
-      ghCancelled = await cancelWorkflowRun(env, job.gh_run_id).catch(() => false);
-    }
-  }
-  await env.DB.prepare(
-    "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?"
-  ).bind(nowIso(), nowIso(), job.id).run();
-  await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(job.id).run();
-  const note = ghCancelled ? " (+ GitHub runner)" : otherSibs > 0 ? ` (sibling jobs kept running)` : "";
-  return `\u{1F6D1} Cancelled "${trunc(job.title, 36)}"${note}.`;
+  const res = await cancelJobCleanly(env, jobId, "telegram");
+  if (!res.found) return "Job not found.";
+  if (res.alreadyDone) return `Job already ${res.status}.`;
+  const parts = [];
+  if (res.ghCancelled) parts.push("GitHub runner stopped");
+  else if (res.otherActiveSiblings > 0) parts.push("sibling jobs kept running");
+  if (res.seedboxCleaned) parts.push("Seedbox download removed");
+  const note = parts.length ? ` (${parts.join(" \xB7 ")})` : "";
+  return `\u{1F6D1} Cancelled "${trunc(res.title || jobId, 36)}"${note}.`;
 }
 async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, opts) {
   const needsBunkr = state.delivery === "bunkr" || state.delivery === "both";
@@ -5949,18 +6440,35 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
   }
   if (data === "p:canall:ok") {
     const { results: activeRows } = await env.DB.prepare(
-      "SELECT id, gh_run_id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100"
+      "SELECT id, gh_run_id, config_json FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100"
     ).all();
     const rows = activeRows || [];
-    const runIds = Array.from(new Set(rows.map((r) => r.gh_run_id).filter((x) => typeof x === "number" && x > 0)));
-    await Promise.all(runIds.map((rid) => cancelWorkflowRun(env, rid).catch(() => false)));
+    const runIdSet = new Set(
+      rows.map((r) => r.gh_run_id).filter((x) => typeof x === "number" && x > 0)
+    );
+    const recent = await listRecentRuns(env, 15).catch(() => []);
+    for (const rr of recent) {
+      if (String(rr.name || "").toLowerCase().includes("compress") && ["queued", "in_progress", "waiting", "pending", "requested"].includes(rr.status)) {
+        runIdSet.add(rr.id);
+      }
+    }
+    await Promise.all(Array.from(runIdSet).map((rid) => cancelWorkflowRun(env, rid).catch(() => false)));
     const ts = nowIso();
     for (const r of rows) {
       await env.DB.batch([
-        env.DB.prepare("UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', updated_at = ?, completed_at = ? WHERE id = ?").bind(ts, ts, r.id),
+        env.DB.prepare(
+          "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?"
+        ).bind(ts, ts, r.id),
         env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(r.id)
       ]);
     }
+    await logActivity(env, {
+      level: "info",
+      category: "telegram",
+      action: "job.cancel_all",
+      message: `Cancelled all ${rows.length} active job${rows.length === 1 ? "" : "s"} via Telegram (${runIdSet.size} GitHub run(s) stopped)`,
+      details: { jobs: rows.length, runs: runIdSet.size }
+    });
     await answer(`Cancelled ${rows.length} job(s)`);
     await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
     return;
@@ -6360,7 +6868,7 @@ async function reconcileActiveJobs(env, opts) {
   };
   const settleDeadJob = async (jobId, conclusion, durSec, directUrl, isMatrixJob) => {
     const finalStatus = conclusion === "cancelled" ? "cancelled" : "failed";
-    const msg = conclusion === "cancelled" ? "Job cancelled on GitHub Actions." : conclusion === "timed_out" ? "Exceeded GitHub Actions 6-hour maximum job timeout." : conclusion === "success" ? "GitHub Actions runner exited cleanly, but its completion webhook could not reach the dashboard (check Bunkr/Telegram for output)." : isMatrixJob ? `GitHub Actions runner failed (${conclusion || "failure"}) without delivering its error report (open the Run link to inspect logs).` : `GitHub Actions job ended (${conclusion || "unknown"}) without reporting completion.`;
+    const msg = conclusion === "cancelled" ? "Job cancelled on GitHub Actions." : conclusion === "startup_failure" ? "GitHub Actions failed to start this workflow (GitHub service disruption). Click Retry once GitHub Actions recovers." : conclusion === "timed_out" ? "Exceeded GitHub Actions 6-hour maximum job timeout." : conclusion === "success" ? "GitHub Actions runner exited cleanly, but its completion webhook could not reach the dashboard (check Bunkr/Telegram for output)." : isMatrixJob ? `GitHub Actions runner failed (${conclusion || "failure"}) without delivering its error report (open the Run link to inspect logs).` : `GitHub Actions job ended (${conclusion || "unknown"}) without reporting completion.`;
     const ts = nowIso();
     await env.DB.prepare(
       `UPDATE jobs SET status = ?, stage_label = ?, speed_text = NULL, eta_sec = NULL,
@@ -6380,6 +6888,14 @@ async function reconcileActiveJobs(env, opts) {
       jobId
     ).run();
     await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
+    await logActivity(env, {
+      level: finalStatus === "cancelled" ? "info" : "err",
+      category: "github",
+      action: conclusion === "startup_failure" ? "github.startup_failure" : "job.reconciled",
+      message: `${msg}`,
+      entityId: jobId,
+      details: { conclusion, isMatrixJob }
+    });
   };
   for (const job of results) {
     let runId = job.gh_run_id;
@@ -6402,12 +6918,12 @@ async function reconcileActiveJobs(env, opts) {
       }
     }
     const ageMs = nowMs - new Date(job.created_at).getTime();
-    if (!runId && ageMs > 2 * 6e4) {
+    if (!runId && ageMs > 45e3) {
       if (recentRunsCache === void 0) {
-        recentRunsCache = await listRecentRuns(env, 12).catch(() => null);
+        recentRunsCache = await listRecentRuns(env, 15).catch(() => null);
       }
       if (recentRunsCache) {
-        for (const cand of recentRunsCache.slice(0, 6)) {
+        for (const cand of recentRunsCache.slice(0, 8)) {
           const candJobs = await getRunJobsCached(cand.id);
           const matched = matchMatrixJob(candJobs, job.id);
           if (matched) {
@@ -6416,6 +6932,19 @@ async function reconcileActiveJobs(env, opts) {
               "UPDATE jobs SET gh_run_id = ?, gh_run_url = COALESCE(gh_run_url, ?) WHERE id = ? AND gh_run_id IS NULL"
             ).bind(cand.id, matched.html_url || cand.html_url, job.id).run();
             break;
+          }
+        }
+        if (!runId) {
+          const claimedRes = await env.DB.prepare(
+            "SELECT DISTINCT gh_run_id FROM jobs WHERE gh_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 40"
+          ).all();
+          const claimed = new Set((claimedRes.results || []).map((r) => Number(r.gh_run_id)));
+          const orphan = await findWorkflowRunForOrphanJob(env, job.id, job.created_at, claimed).catch(() => null);
+          if (orphan?.id) {
+            runId = orphan.id;
+            await env.DB.prepare(
+              "UPDATE jobs SET gh_run_id = ?, gh_run_url = COALESCE(gh_run_url, ?) WHERE id = ? AND gh_run_id IS NULL"
+            ).bind(orphan.id, orphan.html_url || null, job.id).run();
           }
         }
       }
@@ -6557,12 +7086,22 @@ async function retryJobsBatch(env, opts = {}) {
         nextCfg.seedboxOwned = staged.seedboxOwned;
         nextCfg.seedboxSavePath = staged.savePath;
         includeSeedbox = true;
-      } catch {
-        if (!String(orig.source_url || "").toLowerCase().startsWith("seedbox://")) {
-          nextCfg.torrentEngine = "runner";
-          delete nextCfg.seedboxHash;
-          delete nextCfg.seedboxOwned;
-        }
+      } catch (sbErr) {
+        const msg = sbErr instanceof Error ? sbErr.message : "Seedbox staging failed";
+        await logActivity(env, {
+          level: "err",
+          category: "seedbox",
+          action: "seedbox.stage_failed",
+          message: `Batch retry blocked (Seedbox failed for "${String(orig.title).slice(0, 70)}"): ${msg}`,
+          entityId: String(orig.id)
+        });
+        return {
+          ok: false,
+          jobIds: [],
+          batchId: null,
+          skipped,
+          error: `Seedbox staging failed (${msg}). Batch retry aborted instead of falling back to GitHub Runner.`
+        };
       }
     } else if (nextCfg.torrentEngine === "seedbox" && !runnerSeedbox && !String(orig.source_url || "").toLowerCase().startsWith("seedbox://")) {
       nextCfg.torrentEngine = "runner";
@@ -6620,7 +7159,16 @@ async function retryJobsBatch(env, opts = {}) {
     newIds.push(newId);
   }
   try {
-    await dispatchCompressWorkflow(env, newIds, Math.min(MAX_PARALLEL_RUNNERS, newIds.length));
+    const dispatched = await dispatchCompressWorkflow(env, newIds, Math.min(MAX_PARALLEL_RUNNERS, newIds.length));
+    await saveDispatchedRunInfo(env, newIds, dispatched);
+    await logActivity(env, {
+      level: "ok",
+      category: "job",
+      action: "job.retry_batch",
+      message: `Retried ${newIds.length} job${newIds.length === 1 ? "" : "s"} in 1 batch`,
+      entityId: batchId || newIds[0] || null,
+      details: { count: newIds.length, skipped, runId: dispatched.runId }
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
     for (const jid of newIds) {
@@ -6758,7 +7306,15 @@ async function handleWebhook(ctx, path) {
   if (request.method === "GET" && mPayload) {
     const [, kind, id] = mPayload;
     const row = await env.DB.prepare("SELECT payload_enc, fetch_count FROM job_payloads WHERE id = ? AND kind = ?").bind(id, kind).first();
-    if (!row) return errorJson("Payload not found or already consumed", 404);
+    if (!row) {
+      if (kind === "job") {
+        const jRow = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(id).first();
+        if (jRow?.status === "cancelled") {
+          return json({ ok: true, cancelled: true });
+        }
+      }
+      return errorJson("Payload not found or already consumed", 404);
+    }
     if (row.fetch_count >= 5) return errorJson("Payload fetch limit exceeded", 410);
     await env.DB.prepare("UPDATE job_payloads SET fetch_count = fetch_count + 1 WHERE id = ?").bind(id).run();
     return json({ ok: true, payload: row.payload_enc });
@@ -6965,10 +7521,33 @@ async function handleWebhook(ctx, path) {
     const outInfoObj = d.output_info && typeof d.output_info === "object" ? d.output_info : null;
     ctx.waitUntil(
       (async () => {
+        let sbCleaned = false;
         if (status === "completed" && jobCfg.seedboxHash && jobCfg.seedboxOwned && jobCfg.seedboxCleanup === "delete_after") {
-          await maybeAutoCleanupSeedboxHash(env, jobCfg.seedboxHash).catch(() => {
-          });
+          sbCleaned = await maybeAutoCleanupSeedboxHash(env, jobCfg.seedboxHash).catch(() => false);
+          if (sbCleaned) {
+            await logActivity(env, {
+              level: "info",
+              category: "seedbox",
+              action: "seedbox.cleanup",
+              message: `Auto-removed completed Squash torrent (${jobCfg.seedboxHash.slice(0, 10)}) from Seedbox`,
+              entityId: jobId,
+              details: { hash: jobCfg.seedboxHash }
+            });
+          }
         }
+        await logActivity(env, {
+          level: status === "completed" ? "ok" : "err",
+          category: "job",
+          action: status === "completed" ? "job.completed" : "job.failed",
+          message: status === "completed" ? `Completed "${(jobRow?.title || jobId).slice(0, 90)}" (${files.length} file${files.length === 1 ? "" : "s"})` : `Failed "${(jobRow?.title || jobId).slice(0, 90)}": ${String(d.error_message || "Unknown error").slice(0, 180)}`,
+          entityId: jobId,
+          details: {
+            engine: jobCfg.torrentEngine || null,
+            files: files.length,
+            durationSec: typeof d.gh_duration_sec === "number" ? d.gh_duration_sec : null,
+            seedboxCleaned: sbCleaned || void 0
+          }
+        });
         await sendCompletionNotifications(
           settings,
           {
@@ -7360,6 +7939,50 @@ var onRequest = async (ctx) => {
             ...safeJsonParse(orig.config_json, {})
           };
           const appSettings = await getAppSettings(e);
+          const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(e) : null;
+          let includeSeedbox = false;
+          const isSbUri = String(orig.source_url || "").toLowerCase().startsWith("seedbox://");
+          if ((nextCfg.torrentEngine === "seedbox" || isSbUri) && runnerSeedbox) {
+            try {
+              let tb64 = null;
+              if (orig.inspection_id) {
+                const iRow = await e.DB.prepare("SELECT torrent_b64 FROM inspections WHERE id = ?").bind(orig.inspection_id).first();
+                tb64 = iRow?.torrent_b64 ?? null;
+              }
+              const selSetStr = expandSelectedIndexSet(orig.selected_files);
+              const wantedIds = selSetStr ? new Set(Array.from(selSetStr, (s) => Number(s)).filter((n) => n > 0)) : null;
+              const wantedPaths = Array.isArray(nextCfg.seedboxSelectedPaths) && nextCfg.seedboxSelectedPaths.length > 0 ? new Set(nextCfg.seedboxSelectedPaths.map(normalizeRelPath)) : null;
+              const staged = await stageTorrentOnSeedbox(e, {
+                sourceUrl: String(orig.source_url),
+                infoHash: nextCfg.seedboxHash || nextCfg.torrentInfoHash || null,
+                torrentB64: tb64,
+                wantedIds1Based: wantedIds,
+                wantedRelPaths: wantedPaths,
+                selectedBytes: typeof orig.input_size_bytes === "number" ? orig.input_size_bytes : null,
+                cleanup: nextCfg.seedboxCleanup || appSettings.seedboxDefaultPrivateCleanup,
+                settings: appSettings
+              });
+              nextCfg.torrentEngine = "seedbox";
+              nextCfg.seedboxHash = staged.hash;
+              nextCfg.seedboxOwned = staged.seedboxOwned;
+              nextCfg.seedboxSavePath = staged.savePath;
+              includeSeedbox = true;
+            } catch (sbErr) {
+              const msg = sbErr instanceof Error ? sbErr.message : "Seedbox staging failed";
+              await logActivity(e, {
+                level: "err",
+                category: "seedbox",
+                action: "seedbox.stage_failed",
+                message: `Telegram retry blocked (Seedbox error for "${String(orig.title).slice(0, 70)}"): ${msg}`,
+                entityId: origId
+              });
+              return { ok: false, error: `Seedbox staging failed (${msg}). Job was NOT started on GitHub Runner.` };
+            }
+          } else if (isSbUri) {
+            return { ok: false, error: "Seedbox is not configured or disabled." };
+          } else if (nextCfg.torrentEngine === "seedbox") {
+            nextCfg.torrentEngine = "runner";
+          }
           const newId = randomId("j");
           const ts = nowIso();
           const delivery = nextCfg.delivery || (orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr");
@@ -7367,13 +7990,14 @@ var onRequest = async (ctx) => {
             `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
              progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
              selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             newId,
             String(orig.title),
             String(orig.source_url),
             String(orig.source_url_hash),
             String(orig.source_type),
+            includeSeedbox ? "Staged on Seedbox \xB7 waiting for runner..." : "Waiting for GitHub runner...",
             String(orig.preset_id),
             String(orig.preset_name),
             JSON.stringify(nextCfg),
@@ -7404,12 +8028,22 @@ var onRequest = async (ctx) => {
               album_url: orig.album_url ?? null,
               delivery,
               tg_meta: nextCfg.tgMeta || null,
-              bunkr_chunk_mb: appSettings.bunkrChunkMb || 50
+              bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+              ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}
             },
             e.PAYLOAD_SECRET
           );
           await e.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(newId, "job", enc, ts).run();
-          await dispatchCompressWorkflow(e, [newId], 1);
+          const dispatched = await dispatchCompressWorkflow(e, [newId], 1);
+          await saveDispatchedRunInfo(e, [newId], dispatched);
+          await logActivity(e, {
+            level: "ok",
+            category: "telegram",
+            action: "job.retry",
+            message: `Retried "${String(orig.title).slice(0, 80)}" via Telegram${includeSeedbox ? " (Seedbox)" : ""}`,
+            entityId: newId,
+            details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
+          });
           if ((orig.status === "failed" || orig.status === "cancelled") && !orig.release_tag) {
             await e.DB.batch([
               e.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(origId),
@@ -7448,12 +8082,24 @@ var onRequest = async (ctx) => {
       }
       const ok = password.length > 0 && await verifyPassword(password, env.APP_PASSWORD_HASH);
       if (!ok) {
+        await logActivity(env, {
+          level: "warn",
+          category: "auth",
+          action: "auth.login_failed",
+          message: "Failed login attempt (incorrect password)"
+        });
         await new Promise((r) => setTimeout(r, 450));
         return errorJson("Incorrect password", 401);
       }
       const sv = await getSessionVersion(env);
       const token = await createSessionToken(sv, env.SESSION_SECRET);
       const cookie = buildSessionCookieHeader(token, request.url);
+      await logActivity(env, {
+        level: "ok",
+        category: "auth",
+        action: "auth.login",
+        message: "Signed in to Squash dashboard"
+      });
       const accept = request.headers.get("Accept") || "";
       if (ct.includes("application/x-www-form-urlencoded") && accept.includes("text/html")) {
         return new Response(null, {
@@ -7464,6 +8110,7 @@ var onRequest = async (ctx) => {
       return withCookie(json({ ok: true, authenticated: true }), cookie);
     }
     if (path === "/api/auth/logout" && request.method === "POST") {
+      await logActivity(env, { level: "info", category: "auth", action: "auth.logout", message: "Signed out of session" });
       return withCookie(json({ ok: true }), buildClearCookieHeader(request.url));
     }
     const sessionVersion = await getSessionVersion(env);
@@ -7480,6 +8127,12 @@ var onRequest = async (ctx) => {
     if (path === "/api/auth/logout-all" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
       const newVersion = await bumpSessionVersion(env);
+      await logActivity(env, {
+        level: "info",
+        category: "auth",
+        action: "auth.logout_all",
+        message: body.includeCurrent ? "Revoked all active sessions including current device" : "Revoked all other device sessions"
+      });
       if (body.includeCurrent) {
         return withCookie(json({ ok: true, loggedOut: true }), buildClearCookieHeader(request.url));
       }
@@ -7494,7 +8147,7 @@ var onRequest = async (ctx) => {
         bunkrListAlbums(env).catch(() => []),
         bunkrCheck(env),
         getRepoInfo(env),
-        getSeedboxHealth(env, { timeoutMs: 2500, settings: appSettings }),
+        getSeedboxHealth(env, { timeoutMs: 5500, settings: appSettings }),
         getDashboardStats(env, appSettings.monthlyMinuteBudget)
       ]);
       return withCookie(
@@ -7543,6 +8196,13 @@ var onRequest = async (ctx) => {
         seedboxPublicSequential: typeof incoming.seedboxPublicSequential === "boolean" ? incoming.seedboxPublicSequential : current.seedboxPublicSequential !== false
       };
       await saveSettingKey(env, "app_settings", merged);
+      await logActivity(env, {
+        level: "info",
+        category: "system",
+        action: "settings.updated",
+        message: "Updated global settings",
+        details: { seedboxEnabled: merged.seedboxEnabled, seedboxPublicUploadLimitKbps: merged.seedboxPublicUploadLimitKbps }
+      });
       return withCookie(json({ ok: true, settings: merged }), slidingCookie);
     }
     if (path === "/api/composer-state" && request.method === "GET") {
@@ -7901,7 +8561,7 @@ var onRequest = async (ctx) => {
       });
       ctx.waitUntil(maybePurgeOldPreviews(env).catch(() => {
       }));
-      const cutoffIso = previewCutoffIso();
+      const cutoffIso2 = previewCutoffIso();
       if (ids.length > 0) {
         for (let i = 0; i < ids.length; i += 40) {
           const slice = ids.slice(i, i + 40);
@@ -7912,7 +8572,7 @@ var onRequest = async (ctx) => {
             ).bind(...slice),
             env.DB.prepare(
               `SELECT job_id FROM job_previews WHERE job_id IN (${placeholders}) AND created_at >= ?`
-            ).bind(...slice, cutoffIso)
+            ).bind(...slice, cutoffIso2)
           ]);
           const fRows = bRes[0]?.results || [];
           for (const fr of fRows) {
@@ -7931,6 +8591,52 @@ var onRequest = async (ctx) => {
         return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid));
       });
       const appSettings = await getAppSettings(env);
+      if (appSettings.seedboxEnabled !== false) {
+        const queuedSbHashes = Array.from(
+          new Set(
+            jobs.filter((j) => j.status === "queued" && j.config?.torrentEngine === "seedbox" && j.config?.seedboxHash).map((j) => String(j.config.seedboxHash || "").trim().toLowerCase()).filter(Boolean)
+          )
+        );
+        if (queuedSbHashes.length > 0) {
+          const { label: sbLabel, byHash } = await getSeedboxTorrentsByHashes(env, queuedSbHashes, 3500);
+          const liveNow = nowIso();
+          for (const j of jobs) {
+            if (j.status !== "queued" || j.config?.torrentEngine !== "seedbox" || !j.config?.seedboxHash) continue;
+            const tor = byHash.get(String(j.config.seedboxHash).trim().toLowerCase());
+            if (!tor) continue;
+            const pct = Math.max(0, Math.min(100, tor.progress * 100));
+            const mappedPct = Number((12 + pct / 100 * 9).toFixed(1));
+            const spd = tor.dlspeed >= 1024 * 1024 ? `${(tor.dlspeed / (1024 * 1024)).toFixed(1)} MB/s` : tor.dlspeed >= 1024 ? `${Math.round(tor.dlspeed / 1024)} KB/s` : null;
+            const eta = tor.eta > 0 && tor.eta < 86400 * 7 ? tor.eta : null;
+            const st = String(tor.state || "");
+            if (pct >= 99.99) {
+              j.progress_pct = 21;
+              j.stage_label = `${sbLabel}: Ready (100%) \xB7 waiting for GitHub runner...`;
+              j.speed_text = null;
+              j.eta_sec = null;
+            } else if (st === "metaDL" || st === "checkingDL" || st === "allocating") {
+              j.status = "downloading";
+              j.progress_pct = mappedPct;
+              j.stage_label = `${sbLabel}: ${st === "metaDL" ? "Fetching metadata" : "Checking files"} (${pct.toFixed(1)}%) \xB7 runner queued`;
+              j.speed_text = spd;
+              j.eta_sec = eta;
+            } else if (tor.dlspeed > 0) {
+              j.status = "downloading";
+              j.progress_pct = mappedPct;
+              j.stage_label = `${sbLabel}: Downloading ${pct.toFixed(1)}% (${tor.numSeeds}s/${tor.numLeechs}p) \xB7 runner queued`;
+              j.speed_text = spd;
+              j.eta_sec = eta;
+            } else {
+              j.status = "downloading";
+              j.progress_pct = mappedPct;
+              j.stage_label = `${sbLabel}: Stalled at ${pct.toFixed(1)}% (${tor.numSeeds} seeds, ${tor.numLeechs} peers) \xB7 runner queued`;
+              j.speed_text = null;
+              j.eta_sec = null;
+            }
+            j.updated_at = liveNow;
+          }
+        }
+      }
       const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
       return withCookie(json({ ok: true, jobs, stats }), slidingCookie);
     }
@@ -8028,12 +8734,27 @@ var onRequest = async (ctx) => {
             settings: appSettings
           });
           stagedByGroup.set(gKey, staged);
+          await logActivity(env, {
+            level: "ok",
+            category: "seedbox",
+            action: "seedbox.stage_ok",
+            message: staged.alreadyPresent ? `Matched existing torrent on Seedbox (${staged.hash.slice(0, 10)})` : `Staged torrent on Seedbox (${staged.hash.slice(0, 10)} \xB7 ${staged.trackerTier})`,
+            entityId: staged.hash,
+            details: { alreadyPresent: staged.alreadyPresent, trackerTier: staged.trackerTier, owned: staged.seedboxOwned }
+          });
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Seedbox staging failed";
-          if (grp.isSeedboxOnly) {
-            return errorJson(`Seedbox error: ${msg}`, 502);
-          }
-          fallbackWarnings.push(`Seedbox unavailable (${msg}); fell back to GitHub Runner (WARP).`);
+          await logActivity(env, {
+            level: "err",
+            category: "seedbox",
+            action: "seedbox.stage_failed",
+            message: `Seedbox staging failed (${msg}) \u2014 dispatch aborted to avoid silent GitHub WARP fallback`,
+            entityId: grp.infoHash || null
+          });
+          return errorJson(
+            `Seedbox staging failed (${msg}). Nothing was started on GitHub Runner \u2014 retry in a moment or switch Download to Runner.`,
+            502
+          );
         }
       }
       let albumId = null;
@@ -8167,7 +8888,17 @@ var onRequest = async (ctx) => {
         createdJobIds.push(jobId);
       }
       try {
-        await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+        const dispatched = await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+        await saveDispatchedRunInfo(env, createdJobIds, dispatched);
+        const sbCount = createdJobIds.length > 0 ? stagedByGroup.size : 0;
+        await logActivity(env, {
+          level: "ok",
+          category: "job",
+          action: "job.dispatch",
+          message: `Dispatched ${createdJobIds.length} job${createdJobIds.length === 1 ? "" : "s"} (${sbCount > 0 ? "Seedbox" : "Runner"}, cap ${Math.min(maxParallel, createdJobIds.length)}\xD7)`,
+          entityId: batchId || createdJobIds[0] || null,
+          details: { count: createdJobIds.length, maxParallel: Math.min(maxParallel, createdJobIds.length), runId: dispatched.runId, seedboxGroups: sbCount }
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
         for (const jid of createdJobIds) {
@@ -8176,6 +8907,13 @@ var onRequest = async (ctx) => {
           ).bind(msg, nowIso(), nowIso(), jid).run();
           await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
         }
+        await logActivity(env, {
+          level: "err",
+          category: "github",
+          action: "job.dispatch_failed",
+          message: `GitHub dispatch failed (${createdJobIds.length} job(s)): ${msg}`,
+          entityId: batchId || createdJobIds[0] || null
+        });
         return errorJson(msg, 502);
       }
       return withCookie(
@@ -8367,26 +9105,16 @@ var onRequest = async (ctx) => {
     }
     const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
     if (mCancel && request.method === "POST") {
-      const row = await env.DB.prepare("SELECT id, gh_run_id, status FROM jobs WHERE id = ?").bind(mCancel[1]).first();
-      if (!row) return errorJson("Job not found", 404);
-      let ghCancelled = false;
-      let otherActiveSiblings = 0;
-      if (row.gh_run_id) {
-        const sibRow = await env.DB.prepare(
-          `SELECT COUNT(*) AS n FROM jobs
-           WHERE gh_run_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`
-        ).bind(row.gh_run_id, row.id).first();
-        otherActiveSiblings = Number(sibRow?.n || 0);
-        if (otherActiveSiblings === 0) {
-          ghCancelled = await cancelWorkflowRun(env, row.gh_run_id).catch(() => false);
-        }
-      }
-      await env.DB.prepare(
-        "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?"
-      ).bind(nowIso(), nowIso(), row.id).run();
-      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(row.id).run();
+      const res = await cancelJobCleanly(env, mCancel[1], "web");
+      if (!res.found) return errorJson("Job not found", 404);
       return withCookie(
-        json({ ok: true, ghCancelled, cooperativeOnly: otherActiveSiblings > 0, otherActiveSiblings }),
+        json({
+          ok: true,
+          ghCancelled: res.ghCancelled,
+          cooperativeOnly: res.cooperativeOnly,
+          otherActiveSiblings: res.otherActiveSiblings,
+          seedboxCleaned: res.seedboxCleaned
+        }),
         slidingCookie
       );
     }
@@ -8429,12 +9157,18 @@ var onRequest = async (ctx) => {
           nextCfg.seedboxSavePath = staged.savePath;
           includeSeedbox = true;
         } catch (sbErr) {
-          if (isSbUri) {
-            return errorJson(`Seedbox error: ${sbErr instanceof Error ? sbErr.message : "unavailable"}`, 502);
-          }
-          nextCfg.torrentEngine = "runner";
-          delete nextCfg.seedboxHash;
-          delete nextCfg.seedboxOwned;
+          const msg = sbErr instanceof Error ? sbErr.message : "unavailable";
+          await logActivity(env, {
+            level: "err",
+            category: "seedbox",
+            action: "seedbox.stage_failed",
+            message: `Retry blocked (Seedbox failed for "${String(orig.title).slice(0, 70)}"): ${msg}`,
+            entityId: mRetry[1]
+          });
+          return errorJson(
+            `Seedbox staging failed (${msg}). Job was NOT started on GitHub Runner \u2014 retry in a moment.`,
+            502
+          );
         }
       } else if (isSbUri) {
         return errorJson("Seedbox is not configured or disabled.", 503);
@@ -8448,13 +9182,14 @@ var onRequest = async (ctx) => {
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
          selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         newId,
         String(orig.title),
         String(orig.source_url),
         String(orig.source_url_hash),
         String(orig.source_type),
+        includeSeedbox ? "Staged on Seedbox \xB7 waiting for runner..." : "Waiting for GitHub runner...",
         body.presetId || String(orig.preset_id),
         body.presetName || String(orig.preset_name),
         JSON.stringify(nextCfg),
@@ -8491,7 +9226,16 @@ var onRequest = async (ctx) => {
         env.PAYLOAD_SECRET
       );
       await env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(newId, "job", enc, ts).run();
-      await dispatchCompressWorkflow(env, [newId], 1);
+      const dispatched = await dispatchCompressWorkflow(env, [newId], 1);
+      await saveDispatchedRunInfo(env, [newId], dispatched);
+      await logActivity(env, {
+        level: "ok",
+        category: "job",
+        action: "job.retry",
+        message: `Retried "${String(orig.title).slice(0, 80)}"${includeSeedbox ? " (Seedbox)" : ""}`,
+        entityId: newId,
+        details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
+      });
       if ((orig.status === "failed" || orig.status === "cancelled") && !orig.release_tag) {
         await ensurePreviewTable(env).catch(() => {
         });
@@ -8692,7 +9436,27 @@ var onRequest = async (ctx) => {
       }
       const del = await deleteSeedboxTorrent(env, cleanHash, true);
       if (!del.ok) return errorJson(del.error || "Delete failed", 502);
+      await logActivity(env, {
+        level: "info",
+        category: "seedbox",
+        action: "seedbox.delete",
+        message: `Deleted torrent (${cleanHash.slice(0, 10)}) from Seedbox`,
+        entityId: cleanHash
+      });
       return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (path === "/api/logs" && request.method === "GET") {
+      const data = await listActivityLogs(env, {
+        category: url.searchParams.get("category") || "all",
+        level: url.searchParams.get("level") || "all",
+        q: url.searchParams.get("q") || "",
+        limit: Number(url.searchParams.get("limit") || 120)
+      });
+      return withCookie(json({ ok: true, ...data }), slidingCookie);
+    }
+    if (path === "/api/logs" && request.method === "DELETE") {
+      const deleted = await clearActivityLogs(env);
+      return withCookie(json({ ok: true, deleted }), slidingCookie);
     }
     if (path === "/api/actions/purge" && request.method === "POST") {
       const raw = await request.text().catch(() => "");
@@ -8710,6 +9474,13 @@ var onRequest = async (ctx) => {
         });
         lastRunSweepMemMs = Date.now();
       }
+      await logActivity(env, {
+        level: "info",
+        category: "github",
+        action: "github.runs_purged",
+        message: `Cleaned ${result.deleted} finished GitHub Actions run${result.deleted === 1 ? "" : "s"}`,
+        details: { deleted: result.deleted, remaining: result.remaining, failed: result.failed }
+      });
       return withCookie(json({ ok: true, ...result }), slidingCookie);
     }
     if (path === "/api/health/system" && request.method === "GET") {
@@ -8720,7 +9491,7 @@ var onRequest = async (ctx) => {
         bunkrCheck(env),
         getRepoInfo(env),
         listRecentRuns(env, 8),
-        getSeedboxHealth(env, { timeoutMs: 4e3, settings: appSettings }),
+        getSeedboxHealth(env, { timeoutMs: 6e3, settings: appSettings }),
         getDashboardStats(env, appSettings.monthlyMinuteBudget)
       ]);
       return withCookie(json({ ok: true, bunkrHealth, repoInfo, recentRuns, seedboxHealth, stats }), slidingCookie);

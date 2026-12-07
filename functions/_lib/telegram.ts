@@ -2,7 +2,9 @@ import type { Env } from './env.ts';
 import { isAllowedHttpUrl, nowIso, randomId, safeJsonParse } from './env.ts';
 import { decryptPayloadAesGcm, encryptPayloadAesGcm, sha256Hex, toBase64, verifyPassword } from './crypto.ts';
 import { bunkrCreateAlbum, bunkrListAlbums } from './bunkr.ts';
-import { cancelWorkflowRun, dispatchCompressWorkflow } from './github.ts';
+import { cancelWorkflowRun, dispatchCompressWorkflow, listRecentRuns } from './github.ts';
+import { cancelJobCleanly, saveDispatchedRunInfo } from './jobs.ts';
+import { logActivity } from './activity.ts';
 import { getAppSettings, getComposerState, getDashboardStats, saveSettingKey } from './db.ts';
 import { classifySourceUrl, filenameFromUrl } from './preflight.ts';
 import {
@@ -933,7 +935,9 @@ export async function dispatchTelegramInbox(
   const appSettings = await getAppSettings(env);
   const hasTorItems = items.some((it) => it.source_type === 'torrent' || it.source_type === 'magnet');
   const runnerSeedbox = hasTorItems && appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
-  const sbHealth = runnerSeedbox ? await getSeedboxHealth(env, { timeoutMs: 2500, settings: appSettings }) : null;
+  const sbHealth = runnerSeedbox
+    ? await getSeedboxHealth(env, { timeoutMs: 8000, settings: appSettings, skipVersion: true })
+    : null;
   let sbFreeLeft = sbHealth?.ok && typeof sbHealth.effectiveFreeBytes === 'number' ? sbHealth.effectiveFreeBytes : 0;
 
   const batchId = items.length > 1 ? randomId('batch') : null;
@@ -966,7 +970,18 @@ export async function dispatchTelegramInbox(
     let stagedSb: Awaited<ReturnType<typeof stageTorrentOnSeedbox>> | null = null;
     const isSbUri = item.source_url.toLowerCase().startsWith('seedbox://');
     const isTorItem = item.source_type === 'torrent' || item.source_type === 'magnet' || isSbUri;
-    if (isTorItem && runnerSeedbox && sbHealth?.ok) {
+    if (isTorItem && runnerSeedbox) {
+      if (!sbHealth?.ok) {
+        const errMsg = sbHealth?.error || 'Seedbox is temporarily unreachable';
+        await logActivity(env, {
+          level: 'err',
+          category: 'seedbox',
+          action: 'seedbox.stage_failed',
+          message: `Telegram torrent dispatch blocked: ${errMsg}`,
+          details: { title: item.title, sourceType: item.source_type },
+        });
+        throw new Error(`Seedbox unavailable (${errMsg}). Job was NOT started on GitHub Runner — please retry shortly.`);
+      }
       const needBytes = !isSbUri && item.size_bytes && item.size_bytes > 0 ? item.size_bytes : 0;
       if (needBytes === 0 || needBytes <= sbFreeLeft) {
         try {
@@ -1007,11 +1022,18 @@ export async function dispatchTelegramInbox(
             sbFreeLeft = Math.max(0, sbFreeLeft - needBytes);
           }
         } catch (err) {
-          if (isSbUri) {
-            throw err instanceof Error ? err : new Error('Seedbox torrent unavailable');
-          }
-          stagedSb = null; // Fall back silently to GitHub WARP runner
+          const msg = err instanceof Error ? err.message : 'Seedbox staging failed';
+          await logActivity(env, {
+            level: 'err',
+            category: 'seedbox',
+            action: 'seedbox.stage_failed',
+            message: `Telegram torrent staging failed for "${item.title.slice(0, 70)}": ${msg}`,
+            details: { sourceType: item.source_type },
+          });
+          throw new Error(`Seedbox staging failed (${msg}). Job was NOT started on GitHub Runner — please retry shortly.`);
         }
+      } else if (isSbUri) {
+        throw new Error('Not enough Seedbox free space for this torrent.');
       }
     }
     if (isSbUri && !stagedSb) {
@@ -1116,7 +1138,16 @@ export async function dispatchTelegramInbox(
   }
 
   try {
-    await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+    const dispatched = await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+    await saveDispatchedRunInfo(env, createdJobIds, dispatched);
+    await logActivity(env, {
+      level: 'ok',
+      category: 'telegram',
+      action: 'telegram.dispatch',
+      message: `Dispatched ${createdJobIds.length} Telegram inbox job${createdJobIds.length === 1 ? '' : 's'} (cap ${Math.min(maxParallel, createdJobIds.length)}×)`,
+      entityId: batchId || createdJobIds[0] || null,
+      details: { count: createdJobIds.length, maxParallel: Math.min(maxParallel, createdJobIds.length), runId: dispatched.runId },
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
     for (const jid of createdJobIds) {
@@ -1127,6 +1158,13 @@ export async function dispatchTelegramInbox(
         .run();
       await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
     }
+    await logActivity(env, {
+      level: 'err',
+      category: 'github',
+      action: 'telegram.dispatch_failed',
+      message: `Telegram dispatch failed (${createdJobIds.length} job(s)): ${msg}`,
+      entityId: batchId || createdJobIds[0] || null,
+    });
     throw new Error(msg);
   }
 
@@ -2967,37 +3005,15 @@ async function syncStateFromWebComposer(env: Env, state: TelegramBotState): Prom
 }
 
 async function cancelJobFromBot(env: Env, jobId: string): Promise<string> {
-  const job = await env.DB.prepare('SELECT id, title, gh_run_id, status FROM jobs WHERE id = ?')
-    .bind(jobId)
-    .first<{ id: string; title: string; gh_run_id: number | null; status: string }>();
-  if (!job) return 'Job not found.';
-  if (['completed', 'failed', 'cancelled'].includes(job.status)) return `Job already ${job.status}.`;
-  let ghCancelled = false;
-  let otherSibs = 0;
-  if (job.gh_run_id) {
-    const sibRow = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM jobs
-       WHERE gh_run_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`,
-    )
-      .bind(job.gh_run_id, job.id)
-      .first<{ n: number }>();
-    otherSibs = Number(sibRow?.n || 0);
-    if (otherSibs === 0) {
-      ghCancelled = await cancelWorkflowRun(env, job.gh_run_id).catch(() => false);
-    }
-  }
-  await env.DB.prepare(
-    "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?",
-  )
-    .bind(nowIso(), nowIso(), job.id)
-    .run();
-  await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(job.id).run();
-  const note = ghCancelled
-    ? ' (+ GitHub runner)'
-    : otherSibs > 0
-      ? ` (sibling jobs kept running)`
-      : '';
-  return `🛑 Cancelled "${trunc(job.title, 36)}"${note}.`;
+  const res = await cancelJobCleanly(env, jobId, 'telegram');
+  if (!res.found) return 'Job not found.';
+  if (res.alreadyDone) return `Job already ${res.status}.`;
+  const parts: string[] = [];
+  if (res.ghCancelled) parts.push('GitHub runner stopped');
+  else if (res.otherActiveSiblings > 0) parts.push('sibling jobs kept running');
+  if (res.seedboxCleaned) parts.push('Seedbox download removed');
+  const note = parts.length ? ` (${parts.join(' · ')})` : '';
+  return `🛑 Cancelled "${trunc(res.title || jobId, 36)}"${note}.`;
 }
 
 async function triggerBotBatchStart(
@@ -3657,18 +3673,39 @@ async function handleCallback(
 
   if (data === 'p:canall:ok') {
     const { results: activeRows } = await env.DB.prepare(
-      "SELECT id, gh_run_id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100",
-    ).all<{ id: string; gh_run_id: number | null }>();
+      "SELECT id, gh_run_id, config_json FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100",
+    ).all<{ id: string; gh_run_id: number | null; config_json: string | null }>();
     const rows = activeRows || [];
-    const runIds = Array.from(new Set(rows.map((r) => r.gh_run_id).filter((x): x is number => typeof x === 'number' && x > 0)));
-    await Promise.all(runIds.map((rid) => cancelWorkflowRun(env, rid).catch(() => false)));
+    const runIdSet = new Set<number>(
+      rows.map((r) => r.gh_run_id).filter((x): x is number => typeof x === 'number' && x > 0),
+    );
+    // Also cancel any active/queued Compress Video runs whose gh_run_id wasn't backfilled yet
+    const recent = await listRecentRuns(env, 15).catch(() => []);
+    for (const rr of recent) {
+      if (
+        String(rr.name || '').toLowerCase().includes('compress') &&
+        ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(rr.status)
+      ) {
+        runIdSet.add(rr.id);
+      }
+    }
+    await Promise.all(Array.from(runIdSet).map((rid) => cancelWorkflowRun(env, rid).catch(() => false)));
     const ts = nowIso();
     for (const r of rows) {
       await env.DB.batch([
-        env.DB.prepare("UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', updated_at = ?, completed_at = ? WHERE id = ?").bind(ts, ts, r.id),
+        env.DB.prepare(
+          "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?",
+        ).bind(ts, ts, r.id),
         env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(r.id),
       ]);
     }
+    await logActivity(env, {
+      level: 'info',
+      category: 'telegram',
+      action: 'job.cancel_all',
+      message: `Cancelled all ${rows.length} active job${rows.length === 1 ? '' : 's'} via Telegram (${runIdSet.size} GitHub run(s) stopped)`,
+      details: { jobs: rows.length, runs: runIdSet.size },
+    });
     await answer(`Cancelled ${rows.length} job(s)`);
     await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
     return;

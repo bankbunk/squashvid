@@ -23,17 +23,19 @@ import {
   bunkrListUploads,
 } from '../_lib/bunkr.ts';
 import {
-  cancelWorkflowRun,
   deleteReleaseByTag,
   deleteWorkflowRun,
   dispatchCompressWorkflow,
   dispatchInspectWorkflow,
+  findWorkflowRunForOrphanJob,
   getRepoInfo,
   getWorkflowRun,
   listRecentRuns,
   listWorkflowRunJobs,
   type WorkflowRunJob,
 } from '../_lib/github.ts';
+import { clearActivityLogs, listActivityLogs, logActivity } from '../_lib/activity.ts';
+import { cancelJobCleanly, saveDispatchedRunInfo } from '../_lib/jobs.ts';
 import {
   bumpSessionVersion,
   getAppSettings,
@@ -72,6 +74,7 @@ import {
   getSeedboxConfig,
   getSeedboxHealth,
   getSeedboxTorrentFiles,
+  getSeedboxTorrentsByHashes,
   inspectMagnetViaSeedbox,
   listSeedboxTorrents,
   maybeAutoCleanupSeedboxHash,
@@ -328,13 +331,15 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
     const msg =
       conclusion === 'cancelled'
         ? 'Job cancelled on GitHub Actions.'
-        : conclusion === 'timed_out'
-          ? 'Exceeded GitHub Actions 6-hour maximum job timeout.'
-          : conclusion === 'success'
-            ? 'GitHub Actions runner exited cleanly, but its completion webhook could not reach the dashboard (check Bunkr/Telegram for output).'
-            : isMatrixJob
-              ? `GitHub Actions runner failed (${conclusion || 'failure'}) without delivering its error report (open the Run link to inspect logs).`
-              : `GitHub Actions job ended (${conclusion || 'unknown'}) without reporting completion.`;
+        : conclusion === 'startup_failure'
+          ? 'GitHub Actions failed to start this workflow (GitHub service disruption). Click Retry once GitHub Actions recovers.'
+          : conclusion === 'timed_out'
+            ? 'Exceeded GitHub Actions 6-hour maximum job timeout.'
+            : conclusion === 'success'
+              ? 'GitHub Actions runner exited cleanly, but its completion webhook could not reach the dashboard (check Bunkr/Telegram for output).'
+              : isMatrixJob
+                ? `GitHub Actions runner failed (${conclusion || 'failure'}) without delivering its error report (open the Run link to inspect logs).`
+                : `GitHub Actions job ended (${conclusion || 'unknown'}) without reporting completion.`;
     const ts = nowIso();
     await env.DB.prepare(
       `UPDATE jobs SET status = ?, stage_label = ?, speed_text = NULL, eta_sec = NULL,
@@ -356,6 +361,14 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
       )
       .run();
     await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId).run();
+    await logActivity(env, {
+      level: finalStatus === 'cancelled' ? 'info' : 'err',
+      category: 'github',
+      action: conclusion === 'startup_failure' ? 'github.startup_failure' : 'job.reconciled',
+      message: `${msg}`,
+      entityId: jobId,
+      details: { conclusion, isMatrixJob },
+    });
   };
 
   for (const job of results) {
@@ -386,14 +399,14 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
       }
     }
 
-    // If still no gh_run_id after 2 minutes (e.g. crashed before first heartbeat), scan recent GH runs
+    // If still no gh_run_id after 45s (legacy pre-return_run_details jobs or startup_failure runs), scan recent GH runs
     const ageMs = nowMs - new Date(job.created_at).getTime();
-    if (!runId && ageMs > 2 * 60_000) {
+    if (!runId && ageMs > 45_000) {
       if (recentRunsCache === undefined) {
-        recentRunsCache = await listRecentRuns(env, 12).catch(() => null);
+        recentRunsCache = await listRecentRuns(env, 15).catch(() => null);
       }
       if (recentRunsCache) {
-        for (const cand of recentRunsCache.slice(0, 6)) {
+        for (const cand of recentRunsCache.slice(0, 8)) {
           const candJobs = await getRunJobsCached(cand.id);
           const matched = matchMatrixJob(candJobs, job.id);
           if (matched) {
@@ -404,6 +417,22 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
               .bind(cand.id, matched.html_url || cand.html_url, job.id)
               .run();
             break;
+          }
+        }
+        // Fallback for 0-job startup_failure / stuck queued runs whose matrix never expanded
+        if (!runId) {
+          const claimedRes = await env.DB.prepare(
+            'SELECT DISTINCT gh_run_id FROM jobs WHERE gh_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 40',
+          ).all<{ gh_run_id: number }>();
+          const claimed = new Set((claimedRes.results || []).map((r) => Number(r.gh_run_id)));
+          const orphan = await findWorkflowRunForOrphanJob(env, job.id, job.created_at, claimed).catch(() => null);
+          if (orphan?.id) {
+            runId = orphan.id;
+            await env.DB.prepare(
+              'UPDATE jobs SET gh_run_id = ?, gh_run_url = COALESCE(gh_run_url, ?) WHERE id = ? AND gh_run_id IS NULL',
+            )
+              .bind(orphan.id, orphan.html_url || null, job.id)
+              .run();
           }
         }
       }
@@ -581,12 +610,22 @@ async function retryJobsBatch(
         nextCfg.seedboxOwned = staged.seedboxOwned;
         nextCfg.seedboxSavePath = staged.savePath;
         includeSeedbox = true;
-      } catch {
-        if (!String(orig.source_url || '').toLowerCase().startsWith('seedbox://')) {
-          nextCfg.torrentEngine = 'runner';
-          delete nextCfg.seedboxHash;
-          delete nextCfg.seedboxOwned;
-        }
+      } catch (sbErr) {
+        const msg = sbErr instanceof Error ? sbErr.message : 'Seedbox staging failed';
+        await logActivity(env, {
+          level: 'err',
+          category: 'seedbox',
+          action: 'seedbox.stage_failed',
+          message: `Batch retry blocked (Seedbox failed for "${String(orig.title).slice(0, 70)}"): ${msg}`,
+          entityId: String(orig.id),
+        });
+        return {
+          ok: false,
+          jobIds: [],
+          batchId: null,
+          skipped,
+          error: `Seedbox staging failed (${msg}). Batch retry aborted instead of falling back to GitHub Runner.`,
+        };
       }
     } else if (nextCfg.torrentEngine === 'seedbox' && !runnerSeedbox && !String(orig.source_url || '').toLowerCase().startsWith('seedbox://')) {
       nextCfg.torrentEngine = 'runner';
@@ -655,7 +694,16 @@ async function retryJobsBatch(
   }
 
   try {
-    await dispatchCompressWorkflow(env, newIds, Math.min(MAX_PARALLEL_RUNNERS, newIds.length));
+    const dispatched = await dispatchCompressWorkflow(env, newIds, Math.min(MAX_PARALLEL_RUNNERS, newIds.length));
+    await saveDispatchedRunInfo(env, newIds, dispatched);
+    await logActivity(env, {
+      level: 'ok',
+      category: 'job',
+      action: 'job.retry_batch',
+      message: `Retried ${newIds.length} job${newIds.length === 1 ? '' : 's'} in 1 batch`,
+      entityId: batchId || newIds[0] || null,
+      details: { count: newIds.length, skipped, runId: dispatched.runId },
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
     for (const jid of newIds) {
@@ -837,7 +885,15 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     const row = await env.DB.prepare('SELECT payload_enc, fetch_count FROM job_payloads WHERE id = ? AND kind = ?')
       .bind(id, kind)
       .first<{ payload_enc: string; fetch_count: number }>();
-    if (!row) return errorJson('Payload not found or already consumed', 404);
+    if (!row) {
+      if (kind === 'job') {
+        const jRow = await env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(id).first<{ status: string }>();
+        if (jRow?.status === 'cancelled') {
+          return json({ ok: true, cancelled: true });
+        }
+      }
+      return errorJson('Payload not found or already consumed', 404);
+    }
     if (row.fetch_count >= 5) return errorJson('Payload fetch limit exceeded', 410);
     await env.DB.prepare('UPDATE job_payloads SET fetch_count = fetch_count + 1 WHERE id = ?').bind(id).run();
     return json({ ok: true, payload: row.payload_enc });
@@ -1087,9 +1143,36 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       d.output_info && typeof d.output_info === 'object' ? (d.output_info as Record<string, unknown>) : null;
     ctx.waitUntil(
       (async () => {
+        let sbCleaned = false;
         if (status === 'completed' && jobCfg.seedboxHash && jobCfg.seedboxOwned && jobCfg.seedboxCleanup === 'delete_after') {
-          await maybeAutoCleanupSeedboxHash(env, jobCfg.seedboxHash).catch(() => {});
+          sbCleaned = await maybeAutoCleanupSeedboxHash(env, jobCfg.seedboxHash).catch(() => false);
+          if (sbCleaned) {
+            await logActivity(env, {
+              level: 'info',
+              category: 'seedbox',
+              action: 'seedbox.cleanup',
+              message: `Auto-removed completed Squash torrent (${jobCfg.seedboxHash.slice(0, 10)}) from Seedbox`,
+              entityId: jobId,
+              details: { hash: jobCfg.seedboxHash },
+            });
+          }
         }
+        await logActivity(env, {
+          level: status === 'completed' ? 'ok' : 'err',
+          category: 'job',
+          action: status === 'completed' ? 'job.completed' : 'job.failed',
+          message:
+            status === 'completed'
+              ? `Completed "${(jobRow?.title || jobId).slice(0, 90)}" (${files.length} file${files.length === 1 ? '' : 's'})`
+              : `Failed "${(jobRow?.title || jobId).slice(0, 90)}": ${String(d.error_message || 'Unknown error').slice(0, 180)}`,
+          entityId: jobId,
+          details: {
+            engine: jobCfg.torrentEngine || null,
+            files: files.length,
+            durationSec: typeof d.gh_duration_sec === 'number' ? d.gh_duration_sec : null,
+            seedboxCleaned: sbCleaned || undefined,
+          },
+        });
         await sendCompletionNotifications(
           settings,
           {
@@ -1578,6 +1661,55 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             ...safeJsonParse<Partial<EncoderConfig>>(orig.config_json as string, {}),
           };
           const appSettings = await getAppSettings(e);
+          const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(e) : null;
+          let includeSeedbox = false;
+          const isSbUri = String(orig.source_url || '').toLowerCase().startsWith('seedbox://');
+          if ((nextCfg.torrentEngine === 'seedbox' || isSbUri) && runnerSeedbox) {
+            try {
+              let tb64: string | null = null;
+              if (orig.inspection_id) {
+                const iRow = await e.DB.prepare('SELECT torrent_b64 FROM inspections WHERE id = ?')
+                  .bind(orig.inspection_id)
+                  .first<{ torrent_b64: string | null }>();
+                tb64 = iRow?.torrent_b64 ?? null;
+              }
+              const selSetStr = expandSelectedIndexSet(orig.selected_files as string | null);
+              const wantedIds = selSetStr ? new Set(Array.from(selSetStr, (s) => Number(s)).filter((n) => n > 0)) : null;
+              const wantedPaths =
+                Array.isArray(nextCfg.seedboxSelectedPaths) && nextCfg.seedboxSelectedPaths.length > 0
+                  ? new Set(nextCfg.seedboxSelectedPaths.map(normalizeRelPath))
+                  : null;
+              const staged = await stageTorrentOnSeedbox(e, {
+                sourceUrl: String(orig.source_url),
+                infoHash: nextCfg.seedboxHash || nextCfg.torrentInfoHash || null,
+                torrentB64: tb64,
+                wantedIds1Based: wantedIds,
+                wantedRelPaths: wantedPaths,
+                selectedBytes: typeof orig.input_size_bytes === 'number' ? orig.input_size_bytes : null,
+                cleanup: nextCfg.seedboxCleanup || appSettings.seedboxDefaultPrivateCleanup,
+                settings: appSettings,
+              });
+              nextCfg.torrentEngine = 'seedbox';
+              nextCfg.seedboxHash = staged.hash;
+              nextCfg.seedboxOwned = staged.seedboxOwned;
+              nextCfg.seedboxSavePath = staged.savePath;
+              includeSeedbox = true;
+            } catch (sbErr) {
+              const msg = sbErr instanceof Error ? sbErr.message : 'Seedbox staging failed';
+              await logActivity(e, {
+                level: 'err',
+                category: 'seedbox',
+                action: 'seedbox.stage_failed',
+                message: `Telegram retry blocked (Seedbox error for "${String(orig.title).slice(0, 70)}"): ${msg}`,
+                entityId: origId,
+              });
+              return { ok: false, error: `Seedbox staging failed (${msg}). Job was NOT started on GitHub Runner.` };
+            }
+          } else if (isSbUri) {
+            return { ok: false, error: 'Seedbox is not configured or disabled.' };
+          } else if (nextCfg.torrentEngine === 'seedbox') {
+            nextCfg.torrentEngine = 'runner';
+          }
           const newId = randomId('j');
           const ts = nowIso();
           const delivery = nextCfg.delivery || (orig.destination === 'telegram' || orig.destination === 'both' ? orig.destination : 'bunkr');
@@ -1585,7 +1717,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
              progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
              selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
             .bind(
               newId,
@@ -1593,6 +1725,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
               String(orig.source_url),
               String(orig.source_url_hash),
               String(orig.source_type),
+              includeSeedbox ? 'Staged on Seedbox · waiting for runner...' : 'Waiting for GitHub runner...',
               String(orig.preset_id),
               String(orig.preset_name),
               JSON.stringify(nextCfg),
@@ -1625,13 +1758,23 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
               delivery,
               tg_meta: nextCfg.tgMeta || null,
               bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
+              ...(includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
             },
             e.PAYLOAD_SECRET,
           );
           await e.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
             .bind(newId, 'job', enc, ts)
             .run();
-          await dispatchCompressWorkflow(e, [newId], 1);
+          const dispatched = await dispatchCompressWorkflow(e, [newId], 1);
+          await saveDispatchedRunInfo(e, [newId], dispatched);
+          await logActivity(e, {
+            level: 'ok',
+            category: 'telegram',
+            action: 'job.retry',
+            message: `Retried "${String(orig.title).slice(0, 80)}" via Telegram${includeSeedbox ? ' (Seedbox)' : ''}`,
+            entityId: newId,
+            details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null },
+          });
           if ((orig.status === 'failed' || orig.status === 'cancelled') && !orig.release_tag) {
             await e.DB.batch([
               e.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(origId),
@@ -1674,6 +1817,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
       const ok = password.length > 0 && (await verifyPassword(password, env.APP_PASSWORD_HASH));
       if (!ok) {
+        await logActivity(env, {
+          level: 'warn',
+          category: 'auth',
+          action: 'auth.login_failed',
+          message: 'Failed login attempt (incorrect password)',
+        });
         await new Promise((r) => setTimeout(r, 450));
         return errorJson('Incorrect password', 401);
       }
@@ -1681,6 +1830,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const sv = await getSessionVersion(env);
       const token = await createSessionToken(sv, env.SESSION_SECRET);
       const cookie = buildSessionCookieHeader(token, request.url);
+      await logActivity(env, {
+        level: 'ok',
+        category: 'auth',
+        action: 'auth.login',
+        message: 'Signed in to Squash dashboard',
+      });
 
       // If submitted by native browser form navigation, redirect to / so Chrome Password Manager saves credentials cleanly
       const accept = request.headers.get('Accept') || '';
@@ -1694,6 +1849,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     }
 
     if (path === '/api/auth/logout' && request.method === 'POST') {
+      await logActivity(env, { level: 'info', category: 'auth', action: 'auth.logout', message: 'Signed out of session' });
       return withCookie(json({ ok: true }), buildClearCookieHeader(request.url));
     }
 
@@ -1713,6 +1869,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     if (path === '/api/auth/logout-all' && request.method === 'POST') {
       const body = await request.json().catch(() => ({})) as { includeCurrent?: boolean };
       const newVersion = await bumpSessionVersion(env);
+      await logActivity(env, {
+        level: 'info',
+        category: 'auth',
+        action: 'auth.logout_all',
+        message: body.includeCurrent ? 'Revoked all active sessions including current device' : 'Revoked all other device sessions',
+      });
       if (body.includeCurrent) {
         return withCookie(json({ ok: true, loggedOut: true }), buildClearCookieHeader(request.url));
       }
@@ -1729,7 +1891,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         bunkrListAlbums(env).catch(() => []),
         bunkrCheck(env),
         getRepoInfo(env),
-        getSeedboxHealth(env, { timeoutMs: 2500, settings: appSettings }),
+        getSeedboxHealth(env, { timeoutMs: 5500, settings: appSettings }),
         getDashboardStats(env, appSettings.monthlyMinuteBudget),
       ]);
       return withCookie(
@@ -1789,6 +1951,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             : current.seedboxPublicSequential !== false,
       };
       await saveSettingKey(env, 'app_settings', merged);
+      await logActivity(env, {
+        level: 'info',
+        category: 'system',
+        action: 'settings.updated',
+        message: 'Updated global settings',
+        details: { seedboxEnabled: merged.seedboxEnabled, seedboxPublicUploadLimitKbps: merged.seedboxPublicUploadLimitKbps },
+      });
       return withCookie(json({ ok: true, settings: merged }), slidingCookie);
     }
 
@@ -2252,6 +2421,61 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid));
       });
       const appSettings = await getAppSettings(env);
+      // Enrich queued Seedbox jobs with live Giga-Rapid download progress so UI never sits stuck at 0% while Seedbox downloads
+      if (appSettings.seedboxEnabled !== false) {
+        const queuedSbHashes = Array.from(
+          new Set(
+            jobs
+              .filter((j) => j.status === 'queued' && j.config?.torrentEngine === 'seedbox' && j.config?.seedboxHash)
+              .map((j) => String(j.config.seedboxHash || '').trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        );
+        if (queuedSbHashes.length > 0) {
+          const { label: sbLabel, byHash } = await getSeedboxTorrentsByHashes(env, queuedSbHashes, 3500);
+          const liveNow = nowIso();
+          for (const j of jobs) {
+            if (j.status !== 'queued' || j.config?.torrentEngine !== 'seedbox' || !j.config?.seedboxHash) continue;
+            const tor = byHash.get(String(j.config.seedboxHash).trim().toLowerCase());
+            if (!tor) continue;
+            const pct = Math.max(0, Math.min(100, tor.progress * 100));
+            const mappedPct = Number((12 + (pct / 100) * 9).toFixed(1));
+            const spd =
+              tor.dlspeed >= 1024 * 1024
+                ? `${(tor.dlspeed / (1024 * 1024)).toFixed(1)} MB/s`
+                : tor.dlspeed >= 1024
+                  ? `${Math.round(tor.dlspeed / 1024)} KB/s`
+                  : null;
+            const eta = tor.eta > 0 && tor.eta < 86400 * 7 ? tor.eta : null;
+            const st = String(tor.state || '');
+            if (pct >= 99.99) {
+              j.progress_pct = 21;
+              j.stage_label = `${sbLabel}: Ready (100%) · waiting for GitHub runner...`;
+              j.speed_text = null;
+              j.eta_sec = null;
+            } else if (st === 'metaDL' || st === 'checkingDL' || st === 'allocating') {
+              j.status = 'downloading';
+              j.progress_pct = mappedPct;
+              j.stage_label = `${sbLabel}: ${st === 'metaDL' ? 'Fetching metadata' : 'Checking files'} (${pct.toFixed(1)}%) · runner queued`;
+              j.speed_text = spd;
+              j.eta_sec = eta;
+            } else if (tor.dlspeed > 0) {
+              j.status = 'downloading';
+              j.progress_pct = mappedPct;
+              j.stage_label = `${sbLabel}: Downloading ${pct.toFixed(1)}% (${tor.numSeeds}s/${tor.numLeechs}p) · runner queued`;
+              j.speed_text = spd;
+              j.eta_sec = eta;
+            } else {
+              j.status = 'downloading';
+              j.progress_pct = mappedPct;
+              j.stage_label = `${sbLabel}: Stalled at ${pct.toFixed(1)}% (${tor.numSeeds} seeds, ${tor.numLeechs} peers) · runner queued`;
+              j.speed_text = null;
+              j.eta_sec = null;
+            }
+            j.updated_at = liveNow;
+          }
+        }
+      }
       const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
       return withCookie(json({ ok: true, jobs, stats }), slidingCookie);
     }
@@ -2418,12 +2642,29 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             settings: appSettings,
           });
           stagedByGroup.set(gKey, staged);
+          await logActivity(env, {
+            level: 'ok',
+            category: 'seedbox',
+            action: 'seedbox.stage_ok',
+            message: staged.alreadyPresent
+              ? `Matched existing torrent on Seedbox (${staged.hash.slice(0, 10)})`
+              : `Staged torrent on Seedbox (${staged.hash.slice(0, 10)} · ${staged.trackerTier})`,
+            entityId: staged.hash,
+            details: { alreadyPresent: staged.alreadyPresent, trackerTier: staged.trackerTier, owned: staged.seedboxOwned },
+          });
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Seedbox staging failed';
-          if (grp.isSeedboxOnly) {
-            return errorJson(`Seedbox error: ${msg}`, 502);
-          }
-          fallbackWarnings.push(`Seedbox unavailable (${msg}); fell back to GitHub Runner (WARP).`);
+          await logActivity(env, {
+            level: 'err',
+            category: 'seedbox',
+            action: 'seedbox.stage_failed',
+            message: `Seedbox staging failed (${msg}) — dispatch aborted to avoid silent GitHub WARP fallback`,
+            entityId: grp.infoHash || null,
+          });
+          return errorJson(
+            `Seedbox staging failed (${msg}). Nothing was started on GitHub Runner — retry in a moment or switch Download to Runner.`,
+            502,
+          );
         }
       }
 
@@ -2594,7 +2835,17 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       }
 
       try {
-        await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+        const dispatched = await dispatchCompressWorkflow(env, createdJobIds, Math.min(maxParallel, createdJobIds.length));
+        await saveDispatchedRunInfo(env, createdJobIds, dispatched);
+        const sbCount = createdJobIds.length > 0 ? stagedByGroup.size : 0;
+        await logActivity(env, {
+          level: 'ok',
+          category: 'job',
+          action: 'job.dispatch',
+          message: `Dispatched ${createdJobIds.length} job${createdJobIds.length === 1 ? '' : 's'} (${sbCount > 0 ? 'Seedbox' : 'Runner'}, cap ${Math.min(maxParallel, createdJobIds.length)}×)`,
+          entityId: batchId || createdJobIds[0] || null,
+          details: { count: createdJobIds.length, maxParallel: Math.min(maxParallel, createdJobIds.length), runId: dispatched.runId, seedboxGroups: sbCount },
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
         for (const jid of createdJobIds) {
@@ -2605,6 +2856,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             .run();
           await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
         }
+        await logActivity(env, {
+          level: 'err',
+          category: 'github',
+          action: 'job.dispatch_failed',
+          message: `GitHub dispatch failed (${createdJobIds.length} job(s)): ${msg}`,
+          entityId: batchId || createdJobIds[0] || null,
+        });
         return errorJson(msg, 502);
       }
 
@@ -2846,33 +3104,16 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
     const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
     if (mCancel && request.method === 'POST') {
-      const row = await env.DB.prepare('SELECT id, gh_run_id, status FROM jobs WHERE id = ?')
-        .bind(mCancel[1])
-        .first<{ id: string; gh_run_id: number | null; status: string }>();
-      if (!row) return errorJson('Job not found', 404);
-      let ghCancelled = false;
-      let otherActiveSiblings = 0;
-      if (row.gh_run_id) {
-        const sibRow = await env.DB.prepare(
-          `SELECT COUNT(*) AS n FROM jobs
-           WHERE gh_run_id = ? AND id != ? AND status NOT IN ('completed','failed','cancelled')`,
-        )
-          .bind(row.gh_run_id, row.id)
-          .first<{ n: number }>();
-        otherActiveSiblings = Number(sibRow?.n || 0);
-        // Only cancel the GitHub workflow run if NO other active sibling matrix jobs share this run!
-        if (otherActiveSiblings === 0) {
-          ghCancelled = await cancelWorkflowRun(env, row.gh_run_id).catch(() => false);
-        }
-      }
-      await env.DB.prepare(
-        "UPDATE jobs SET status = 'cancelled', stage_label = 'Cancelled', speed_text = NULL, eta_sec = NULL, error_message = 'Cancelled by user', updated_at = ?, completed_at = ? WHERE id = ?",
-      )
-        .bind(nowIso(), nowIso(), row.id)
-        .run();
-      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(row.id).run();
+      const res = await cancelJobCleanly(env, mCancel[1], 'web');
+      if (!res.found) return errorJson('Job not found', 404);
       return withCookie(
-        json({ ok: true, ghCancelled, cooperativeOnly: otherActiveSiblings > 0, otherActiveSiblings }),
+        json({
+          ok: true,
+          ghCancelled: res.ghCancelled,
+          cooperativeOnly: res.cooperativeOnly,
+          otherActiveSiblings: res.otherActiveSiblings,
+          seedboxCleaned: res.seedboxCleaned,
+        }),
         slidingCookie,
       );
     }
@@ -2926,12 +3167,18 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           nextCfg.seedboxSavePath = staged.savePath;
           includeSeedbox = true;
         } catch (sbErr) {
-          if (isSbUri) {
-            return errorJson(`Seedbox error: ${sbErr instanceof Error ? sbErr.message : 'unavailable'}`, 502);
-          }
-          nextCfg.torrentEngine = 'runner';
-          delete nextCfg.seedboxHash;
-          delete nextCfg.seedboxOwned;
+          const msg = sbErr instanceof Error ? sbErr.message : 'unavailable';
+          await logActivity(env, {
+            level: 'err',
+            category: 'seedbox',
+            action: 'seedbox.stage_failed',
+            message: `Retry blocked (Seedbox failed for "${String(orig.title).slice(0, 70)}"): ${msg}`,
+            entityId: mRetry[1],
+          });
+          return errorJson(
+            `Seedbox staging failed (${msg}). Job was NOT started on GitHub Runner — retry in a moment.`,
+            502,
+          );
         }
       } else if (isSbUri) {
         return errorJson('Seedbox is not configured or disabled.', 503);
@@ -2952,7 +3199,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
          selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting for GitHub runner...', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
         .bind(
           newId,
@@ -2960,6 +3207,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           String(orig.source_url),
           String(orig.source_url_hash),
           String(orig.source_type),
+          includeSeedbox ? 'Staged on Seedbox · waiting for runner...' : 'Waiting for GitHub runner...',
           body.presetId || String(orig.preset_id),
           body.presetName || String(orig.preset_name),
           JSON.stringify(nextCfg),
@@ -3001,7 +3249,16 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         .bind(newId, 'job', enc, ts)
         .run();
 
-      await dispatchCompressWorkflow(env, [newId], 1);
+      const dispatched = await dispatchCompressWorkflow(env, [newId], 1);
+      await saveDispatchedRunInfo(env, [newId], dispatched);
+      await logActivity(env, {
+        level: 'ok',
+        category: 'job',
+        action: 'job.retry',
+        message: `Retried "${String(orig.title).slice(0, 80)}"${includeSeedbox ? ' (Seedbox)' : ''}`,
+        entityId: newId,
+        details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null },
+      });
       if ((orig.status === 'failed' || orig.status === 'cancelled') && !orig.release_tag) {
         await ensurePreviewTable(env).catch(() => {});
         await env.DB.batch([
@@ -3228,7 +3485,29 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       }
       const del = await deleteSeedboxTorrent(env, cleanHash, true);
       if (!del.ok) return errorJson(del.error || 'Delete failed', 502);
+      await logActivity(env, {
+        level: 'info',
+        category: 'seedbox',
+        action: 'seedbox.delete',
+        message: `Deleted torrent (${cleanHash.slice(0, 10)}) from Seedbox`,
+        entityId: cleanHash,
+      });
       return withCookie(json({ ok: true }), slidingCookie);
+    }
+
+    // 11d. Unified Activity Log (14-day automatic retention)
+    if (path === '/api/logs' && request.method === 'GET') {
+      const data = await listActivityLogs(env, {
+        category: url.searchParams.get('category') || 'all',
+        level: url.searchParams.get('level') || 'all',
+        q: url.searchParams.get('q') || '',
+        limit: Number(url.searchParams.get('limit') || 120),
+      });
+      return withCookie(json({ ok: true, ...data }), slidingCookie);
+    }
+    if (path === '/api/logs' && request.method === 'DELETE') {
+      const deleted = await clearActivityLogs(env);
+      return withCookie(json({ ok: true, deleted }), slidingCookie);
     }
 
     // 12. System Health & GitHub Actions Maintenance
@@ -3250,6 +3529,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         await saveSettingKey(env, 'last_run_purge_at', nowIso()).catch(() => {});
         lastRunSweepMemMs = Date.now();
       }
+      await logActivity(env, {
+        level: 'info',
+        category: 'github',
+        action: 'github.runs_purged',
+        message: `Cleaned ${result.deleted} finished GitHub Actions run${result.deleted === 1 ? '' : 's'}`,
+        details: { deleted: result.deleted, remaining: result.remaining, failed: result.failed },
+      });
       return withCookie(json({ ok: true, ...result }), slidingCookie);
     }
 
@@ -3260,7 +3546,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         bunkrCheck(env),
         getRepoInfo(env),
         listRecentRuns(env, 8),
-        getSeedboxHealth(env, { timeoutMs: 4000, settings: appSettings }),
+        getSeedboxHealth(env, { timeoutMs: 6000, settings: appSettings }),
         getDashboardStats(env, appSettings.monthlyMinuteBudget),
       ]);
       return withCookie(json({ ok: true, bunkrHealth, repoInfo, recentRuns, seedboxHealth, stats }), slidingCookie);

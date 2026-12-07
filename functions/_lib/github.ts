@@ -15,11 +15,16 @@ function repoBase(env: Env): string {
   return `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}`;
 }
 
+export interface DispatchRunResult {
+  runId: number | null;
+  htmlUrl: string | null;
+}
+
 export async function dispatchCompressWorkflow(
   env: Env,
   jobIds: string[],
   maxParallel: number,
-): Promise<void> {
+): Promise<DispatchRunResult> {
   const clamped = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(maxParallel || MAX_PARALLEL_RUNNERS)));
   const matrix = { include: jobIds.map((job_id) => ({ job_id })) };
   const res = await fetch(`${repoBase(env)}/actions/workflows/compress.yml/dispatches`, {
@@ -27,6 +32,7 @@ export async function dispatchCompressWorkflow(
     headers: ghHeaders(env),
     body: JSON.stringify({
       ref: env.GITHUB_BRANCH || 'main',
+      return_run_details: true,
       inputs: {
         jobs_json: JSON.stringify(matrix),
         max_parallel: String(clamped),
@@ -37,6 +43,17 @@ export async function dispatchCompressWorkflow(
     const text = await res.text().catch(() => '');
     throw new Error(`GitHub dispatch failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
   }
+  if (res.status === 200) {
+    try {
+      const data = (await res.json()) as { workflow_run_id?: number; html_url?: string };
+      const runId = typeof data.workflow_run_id === 'number' && data.workflow_run_id > 0 ? data.workflow_run_id : null;
+      const htmlUrl = typeof data.html_url === 'string' && data.html_url.startsWith('http') ? data.html_url : null;
+      return { runId, htmlUrl };
+    } catch {
+      return { runId: null, htmlUrl: null };
+    }
+  }
+  return { runId: null, htmlUrl: null };
 }
 
 export async function dispatchInspectWorkflow(env: Env, inspectionId: string): Promise<void> {
@@ -104,7 +121,52 @@ export async function cancelWorkflowRun(env: Env, runId: number): Promise<boolea
     method: 'POST',
     headers: ghHeaders(env),
   });
-  return res.status === 202 || res.ok;
+  if (res.status === 202 || res.ok) return true;
+  // Stuck queued runs or runs rejecting normal cancel respond to GitHub's force-cancel endpoint
+  const forced = await fetch(`${repoBase(env)}/actions/runs/${runId}/force-cancel`, {
+    method: 'POST',
+    headers: ghHeaders(env),
+  }).catch(() => null);
+  return Boolean(forced && (forced.status === 202 || forced.ok));
+}
+
+/**
+ * Fallback lookup for legacy/orphan jobs whose gh_run_id was not persisted at dispatch time.
+ * Matches by exact matrix job name first, then falls back to an unclaimed zero-job run created
+ * within [-5s, +45s] of the job (covers runs stuck in "Waiting for pending jobs" or startup_failure).
+ */
+export async function findWorkflowRunForOrphanJob(
+  env: Env,
+  jobId: string,
+  createdAtIso: string,
+  claimedRunIds: Set<number>,
+): Promise<WorkflowRunSummary | null> {
+  const runs = await listRecentRuns(env, 15).catch(() => []);
+  const compressRuns = runs.filter((r) => String(r.name || '').toLowerCase().includes('compress'));
+  const exactName = `Compress (${jobId})`;
+  const jobMs = Date.parse(createdAtIso) || 0;
+
+  // Pass 1: exact matrix job match across recent runs
+  for (const run of compressRuns.slice(0, 8)) {
+    const ghJobs = await listWorkflowRunJobs(env, run.id).catch(() => []);
+    if (ghJobs.some((j) => j.name === exactName || j.name.includes(jobId))) {
+      return run;
+    }
+    // Pass 2 candidate: 0-job queued or startup_failure run matching creation timestamp closely
+    if (
+      ghJobs.length === 0 &&
+      !claimedRunIds.has(run.id) &&
+      jobMs > 0 &&
+      (run.status !== 'completed' || run.conclusion === 'startup_failure')
+    ) {
+      const runMs = Date.parse(run.created_at) || 0;
+      const delta = runMs - jobMs;
+      if (delta >= -5000 && delta <= 45_000) {
+        return run;
+      }
+    }
+  }
+  return null;
 }
 
 export async function deleteWorkflowRun(env: Env, runId: number): Promise<{ ok: boolean; status: number }> {

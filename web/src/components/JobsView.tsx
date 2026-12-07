@@ -66,7 +66,7 @@ interface JobsViewProps {
   onSearchQueryChange: (q: string) => void;
   onRefresh: () => Promise<void>;
   onLoadIntoComposer: (job: JobRecord) => void;
-  notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
+  notify: (msg: string, type?: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
 export function JobsView({
@@ -221,12 +221,16 @@ export function JobsView({
     setBusyId(id);
     try {
       const res = await api.cancelJob(id);
-      notify(
-        res.cooperativeOnly
-          ? 'Cancel requested — runner will abort on next heartbeat without stopping sibling jobs'
-          : 'Cancellation requested',
-        'info',
-      );
+      const msg = res.cooperativeOnly
+        ? 'Cancel requested — runner will stop on next check without stopping sibling jobs'
+        : res.ghCancelled && res.seedboxCleaned
+          ? 'Cancelled job, stopped GitHub runner, and removed Seedbox download'
+          : res.ghCancelled
+            ? 'Cancelled job and stopped GitHub runner'
+            : res.seedboxCleaned
+              ? 'Cancelled job and removed Seedbox download'
+              : 'Job cancelled';
+      notify(msg, 'info');
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Cancel failed', 'err');

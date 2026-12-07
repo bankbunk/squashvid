@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   AlertTriangle,
   Check,
+  CheckCircle2,
   Cloud,
   FolderOpen,
+  Info,
   Loader2,
   RefreshCw,
   Settings,
+  X,
   Zap,
 } from 'lucide-react';
 import { DEFAULT_APP_SETTINGS, DEFAULT_COMPOSER_STATE } from '@shared/presets.ts';
@@ -20,6 +24,7 @@ import type {
   JobRecord,
   PresetDefinition,
   SeedboxHealth,
+  ToastLevel,
 } from '@shared/types.ts';
 import { api, ApiError, VERIFY_NEEDED_EVENT, VERIFY_OK_EVENT, type BunkrHealth, type RepoInfo } from './lib/api.ts';
 import { fmtBytes } from './lib/format.ts';
@@ -58,7 +63,16 @@ function readInitialPage(): NavPage {
 interface ToastItem {
   id: number;
   msg: string;
-  type: 'ok' | 'err' | 'info';
+  type: ToastLevel;
+  createdAt: number;
+}
+
+function sanitizeToastMessage(raw: string): string {
+  const flat = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!flat) return 'Done';
+  // Trim overly long quoted filenames (e.g. scene torrent names) so notifications stay clean and legible
+  const compactQuotes = flat.replace(/"([^"]{54,})"/g, (_m, inner: string) => `"${inner.slice(0, 50).trimEnd()}…"`);
+  return compactQuotes.length > 260 ? `${compactQuotes.slice(0, 256).trimEnd()}…` : compactQuotes;
 }
 
 const EMPTY_STATS: DashboardStats = {
@@ -120,6 +134,7 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [prefillUrl, setPrefillUrl] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [liveAnnounce, setLiveAnnounce] = useState('');
   const [verifyNeeded, setVerifyNeeded] = useState(false);
 
   const bootstrappedRef = useRef(false);
@@ -131,6 +146,11 @@ export function App() {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const toastSeq = useRef(1);
+  const toastStackRef = useRef<HTMLDivElement | null>(null);
+  const toastTimersRef = useRef<
+    Map<number, { timer: ReturnType<typeof setTimeout> | null; remaining: number; startedAt: number; paused: boolean }>
+  >(new Map());
+  const lastToastRef = useRef<{ key: string; at: number } | null>(null);
 
   useEffect(() => {
     const onNeed = () => setVerifyNeeded(true);
@@ -143,12 +163,123 @@ export function App() {
     };
   }, []);
 
-  const notify = useCallback((msg: string, type: 'ok' | 'err' | 'info' = 'info') => {
-    const id = toastSeq.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, msg, type }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+  const dismissToast = useCallback((id: number, fromUser = false) => {
+    const entry = toastTimersRef.current.get(id);
+    if (entry?.timer) clearTimeout(entry.timer);
+    toastTimersRef.current.delete(id);
+
+    const activeEl = document.activeElement as HTMLElement | null;
+    const stackEl = toastStackRef.current;
+    const focusInside = Boolean(fromUser && activeEl && stackEl && stackEl.contains(activeEl));
+
+    setToasts((prev) => {
+      const idx = prev.findIndex((t) => t.id === id);
+      const next = prev.filter((t) => t.id !== id);
+      if (focusInside && next.length > 0) {
+        const nextTarget = next[Math.min(idx, next.length - 1)];
+        requestAnimationFrame(() => {
+          stackEl?.querySelector<HTMLButtonElement>(`button[data-toast-close="${nextTarget.id}"]`)?.focus();
+        });
+      }
+      return next;
+    });
+  }, []);
+
+  const scheduleToastTimer = useCallback(
+    (id: number, durationMs: number) => {
+      const prev = toastTimersRef.current.get(id);
+      if (prev?.timer) clearTimeout(prev.timer);
+      const timer = setTimeout(() => dismissToast(id, false), durationMs);
+      toastTimersRef.current.set(id, { timer, remaining: durationMs, startedAt: Date.now(), paused: false });
+    },
+    [dismissToast],
+  );
+
+  const pauseToastTimer = useCallback((id: number) => {
+    const entry = toastTimersRef.current.get(id);
+    if (!entry || entry.paused) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    const elapsed = Date.now() - entry.startedAt;
+    entry.remaining = Math.max(1200, entry.remaining - elapsed);
+    entry.timer = null;
+    entry.paused = true;
+  }, []);
+
+  const resumeToastTimer = useCallback(
+    (id: number) => {
+      const entry = toastTimersRef.current.get(id);
+      if (!entry || !entry.paused) return;
+      scheduleToastTimer(id, Math.max(1200, entry.remaining));
+    },
+    [scheduleToastTimer],
+  );
+
+  const notify = useCallback(
+    (msg: string, type: ToastLevel = 'info') => {
+      const clean = sanitizeToastMessage(msg);
+      const now = Date.now();
+      const dedupeKey = `${type}:${clean}`;
+      if (lastToastRef.current && lastToastRef.current.key === dedupeKey && now - lastToastRef.current.at < 1500) {
+        return;
+      }
+      lastToastRef.current = { key: dedupeKey, at: now };
+
+      const id = toastSeq.current++;
+      const durationMs = type === 'err' || type === 'warn' ? 7000 : 4200;
+      setToasts((prev) => {
+        const dropped = prev.slice(0, Math.max(0, prev.length - 3));
+        for (const d of dropped) {
+          const old = toastTimersRef.current.get(d.id);
+          if (old?.timer) clearTimeout(old.timer);
+          toastTimersRef.current.delete(d.id);
+        }
+        return [...prev.slice(-3), { id, msg: clean, type, createdAt: now }];
+      });
+      scheduleToastTimer(id, durationMs);
+
+      // Accessible announcement: prefer native ariaNotify() when available, fall back to live region
+      const doc = document as Document & { ariaNotify?: (text: string) => void };
+      if (typeof doc.ariaNotify === 'function') {
+        try {
+          doc.ariaNotify(clean);
+        } catch {
+          setLiveAnnounce(clean);
+        }
+      } else {
+        setLiveAnnounce('');
+        requestAnimationFrame(() => setLiveAnnounce(clean));
+      }
+    },
+    [scheduleToastTimer],
+  );
+
+  // Sync Top-Layer popover="manual" state for the notification stack
+  useEffect(() => {
+    const el = toastStackRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!el) return;
+    if (toasts.length > 0) {
+      try {
+        if (!el.matches(':popover-open')) el.showPopover?.();
+      } catch {
+        // Fallback when polyfill hasn't initialized yet
+      }
+    } else {
+      try {
+        if (el.matches(':popover-open')) el.hidePopover?.();
+      } catch {
+        // ignore
+      }
+    }
+  }, [toasts.length]);
+
+  useEffect(() => {
+    const map = toastTimersRef.current;
+    return () => {
+      for (const entry of map.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+      }
+      map.clear();
+    };
   }, []);
 
   const loadJobs = useCallback(
@@ -610,16 +741,54 @@ export function App() {
         )}
       </main>
 
-      {toasts.length > 0 ? (
-        <div className="toast-stack" role="status" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className={`toast ${t.type}`}>
-              <span className={`dot ${t.type === 'ok' ? 'ok' : t.type === 'err' ? 'err' : 'live'}`} />
-              <span>{t.msg}</span>
-            </div>
-          ))}
-        </div>
-      ) : null}
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {liveAnnounce}
+      </div>
+
+      <div
+        ref={toastStackRef}
+        {...({ popover: 'manual' } as Record<string, string>)}
+        role="region"
+        aria-label="Notifications"
+        className={`toast-stack${toasts.length > 0 ? ' has-toasts' : ''}`}
+      >
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`toast ${t.type}`}
+            onMouseEnter={() => pauseToastTimer(t.id)}
+            onMouseLeave={() => resumeToastTimer(t.id)}
+            onFocus={() => pauseToastTimer(t.id)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                resumeToastTimer(t.id);
+              }
+            }}
+          >
+            <span className={`toast-ico ${t.type}`} aria-hidden="true">
+              {t.type === 'ok' ? (
+                <CheckCircle2 size={15} />
+              ) : t.type === 'err' ? (
+                <AlertCircle size={15} />
+              ) : t.type === 'warn' ? (
+                <AlertTriangle size={15} />
+              ) : (
+                <Info size={15} />
+              )}
+            </span>
+            <span className="toast-msg" title={t.msg}>{t.msg}</span>
+            <button
+              type="button"
+              className="toast-close"
+              data-toast-close={t.id}
+              aria-label="Dismiss notification"
+              onClick={() => dismissToast(t.id, true)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        ))}
+      </div>
           </div>
         </>
       ) : null}

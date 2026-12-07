@@ -78,11 +78,16 @@ class WebhookClient:
                 resp = self._session.get(url, headers=headers, timeout=30)
                 if resp.status_code == 200:
                     data = resp.json()
+                    if data.get("cancelled"):
+                        self.cancelled = True
+                        raise JobCancelledError("Cancelled by user before runner started")
                     blob = data.get("payload")
                     if not blob:
                         raise RuntimeError("Missing encrypted payload in server response")
                     return decrypt_payload(blob, self.payload_secret)
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+            except JobCancelledError:
+                raise
             except Exception as exc:
                 last_err = exc
                 time.sleep(min(1.5 * attempt, 10.0) + random.uniform(0.15, 1.25))

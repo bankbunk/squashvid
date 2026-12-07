@@ -482,3 +482,20 @@ export interface DashboardStats {
   monthMinutesUsed: number;
   monthMinuteBudget: number;
 }
+
+export type ActivityLogLevel = 'info' | 'ok' | 'warn' | 'err';
+
+export type ActivityLogCategory = 'job' | 'seedbox' | 'github' | 'telegram' | 'auth' | 'vault' | 'system';
+
+export interface ActivityLogEntry {
+  id: string;
+  created_at: string;
+  level: ActivityLogLevel;
+  category: ActivityLogCategory;
+  action: string;
+  message: string;
+  entity_id: string | null;
+  details: Record<string, unknown> | null;
+}
+
+export type ToastLevel = 'ok' | 'err' | 'warn' | 'info';

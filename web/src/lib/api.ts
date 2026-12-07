@@ -1,4 +1,5 @@
 import type {
+  ActivityLogEntry,
   AppSettings,
   BunkrAlbum,
   BunkrUploadFile,
@@ -272,7 +273,7 @@ export const api = {
     }>('/api/jobs/album', { method: 'PATCH', body: JSON.stringify(payload) }),
 
   cancelJob: (id: string) =>
-    req<{ ok: boolean; ghCancelled: boolean; cooperativeOnly?: boolean; otherActiveSiblings?: number }>(
+    req<{ ok: boolean; ghCancelled: boolean; cooperativeOnly?: boolean; otherActiveSiblings?: number; seedboxCleaned?: boolean }>(
       `/api/jobs/${encodeURIComponent(id)}/cancel`,
       { method: 'POST' },
     ),
@@ -399,4 +400,17 @@ export const api = {
       album: { id: string; name: string; url: string } | null;
       createdAlbum?: BunkrAlbum | null;
     }>('/api/telegram/inbox/start', { method: 'POST', body: JSON.stringify(payload) }),
+
+  listLogs: (params?: { category?: string; level?: string; q?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.category && params.category !== 'all') qs.set('category', params.category);
+    if (params?.level && params.level !== 'all') qs.set('level', params.level);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const qstr = qs.toString();
+    return req<{ ok: boolean; logs: ActivityLogEntry[]; retentionDays: number; totalCount: number }>(
+      `/api/logs${qstr ? `?${qstr}` : ''}`,
+    );
+  },
+  clearLogs: () => req<{ ok: boolean; deleted: number }>('/api/logs', { method: 'DELETE' }),
 };

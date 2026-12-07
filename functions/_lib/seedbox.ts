@@ -130,7 +130,32 @@ export function buildRunnerSeedboxPayload(env: Env): RunnerSeedboxPayload | null
 }
 
 let cachedSid: { key: string; cookie: string; at: number } | null = null;
+const loginInFlight = new Map<string, Promise<string>>();
 const SID_TTL_MS = 10 * 60_000;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function isRetryableError(err: unknown): boolean {
+  if (!(err instanceof Error)) return true;
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+  const msg = err.message.toLowerCase();
+  if (msg.includes('auth rejected')) return false;
+  return (
+    err.name === 'TypeError' ||
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('socket') ||
+    msg.includes('timed out')
+  );
+}
 
 async function fetchTimed(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
   const ctrl = new AbortController();
@@ -158,31 +183,67 @@ async function loginQbt(cfg: SeedboxConfig, timeoutMs: number, force = false): P
   if (!force && cachedSid && cachedSid.key === cacheKey && Date.now() - cachedSid.at < SID_TTL_MS) {
     return cachedSid.cookie;
   }
-  const body = new URLSearchParams({ username: cfg.qbtUser, password: cfg.qbtPass }).toString();
-  const res = await fetchTimed(
-    `${cfg.qbtUrl}/api/v2/auth/login`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: cfg.qbtUrl,
-        Referer: `${cfg.qbtUrl}/`,
-      },
-      body,
-    },
-    timeoutMs,
-  );
-  const txt = (await res.text().catch(() => '')).trim();
-  const okStatus = res.status === 204 || (res.status === 200 && txt.toLowerCase().startsWith('ok'));
-  if (!okStatus) {
-    cachedSid = null;
-    throw new Error(res.status === 403 ? 'Seedbox auth rejected (check credentials)' : `Seedbox login HTTP ${res.status}`);
+  if (!force) {
+    const pending = loginInFlight.get(cacheKey);
+    if (pending) return pending;
   }
-  const cookie = extractSidCookie(res) || '';
-  if (cookie) {
-    cachedSid = { key: cacheKey, cookie, at: Date.now() };
-  }
-  return cookie;
+
+  const doLogin = async (): Promise<string> => {
+    const body = new URLSearchParams({ username: cfg.qbtUser, password: cfg.qbtPass }).toString();
+    const attemptTimeout = Math.max(timeoutMs, 6000);
+    let lastErr: Error | null = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await fetchTimed(
+          `${cfg.qbtUrl}/api/v2/auth/login`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Origin: cfg.qbtUrl,
+              Referer: `${cfg.qbtUrl}/`,
+            },
+            body,
+          },
+          attemptTimeout,
+        );
+        const txt = (await res.text().catch(() => '')).trim();
+        const okStatus = res.status === 204 || (res.status === 200 && txt.toLowerCase().startsWith('ok'));
+        if (okStatus) {
+          const cookie = extractSidCookie(res) || '';
+          if (cookie) {
+            cachedSid = { key: cacheKey, cookie, at: Date.now() };
+          }
+          return cookie;
+        }
+        cachedSid = null;
+        if (res.status === 403 && !isRetryableStatus(res.status)) {
+          throw new Error('Seedbox auth rejected (check credentials)');
+        }
+        lastErr = new Error(`Seedbox login HTTP ${res.status}`);
+        if (!isRetryableStatus(res.status) || attempt >= 3) throw lastErr;
+      } catch (err) {
+        cachedSid = null;
+        lastErr =
+          err instanceof Error && err.name === 'AbortError'
+            ? new Error('Seedbox login timed out')
+            : err instanceof Error
+              ? err
+              : new Error('Seedbox login failed');
+        if (!isRetryableError(err) || attempt >= 3) throw lastErr;
+      }
+      await sleepMs(attempt === 1 ? 350 : 900);
+    }
+    throw lastErr || new Error('Seedbox login failed');
+  };
+
+  const promise = doLogin().finally(() => {
+    if (loginInFlight.get(cacheKey) === promise) {
+      loginInFlight.delete(cacheKey);
+    }
+  });
+  loginInFlight.set(cacheKey, promise);
+  return promise;
 }
 
 async function qbtFetch(
@@ -190,21 +251,42 @@ async function qbtFetch(
   path: string,
   init: RequestInit = {},
   timeoutMs = 8000,
+  opts: { retries?: number; buildBody?: () => BodyInit } = {},
 ): Promise<Response> {
-  let cookie = await loginQbt(cfg, Math.min(timeoutMs, 5000), false);
+  const method = String(init.method || 'GET').toUpperCase();
+  const maxAttempts = Math.max(1, 1 + (opts.retries ?? (method === 'GET' ? 2 : 1)));
+  let cookie = await loginQbt(cfg, Math.min(timeoutMs, 6500), false);
+  let lastErr: unknown = null;
+
   const runOnce = async (sid: string) => {
     const headers = new Headers(init.headers || {});
     headers.set('Origin', cfg.qbtUrl);
     headers.set('Referer', `${cfg.qbtUrl}/`);
     if (sid) headers.set('Cookie', sid);
-    return fetchTimed(`${cfg.qbtUrl}${path}`, { ...init, headers }, timeoutMs);
+    const body = opts.buildBody ? opts.buildBody() : init.body;
+    return fetchTimed(`${cfg.qbtUrl}${path}`, { ...init, body, headers }, timeoutMs);
   };
-  let res = await runOnce(cookie);
-  if (res.status === 403) {
-    cookie = await loginQbt(cfg, Math.min(timeoutMs, 5000), true);
-    res = await runOnce(cookie);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      let res = await runOnce(cookie);
+      if (res.status === 403 || res.status === 401) {
+        cachedSid = null;
+        cookie = await loginQbt(cfg, Math.min(timeoutMs, 6500), true);
+        res = await runOnce(cookie);
+      }
+      if (isRetryableStatus(res.status) && attempt < maxAttempts) {
+        await sleepMs(attempt === 1 ? 400 : 1000);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableError(err) || attempt >= maxAttempts) throw err;
+      await sleepMs(attempt === 1 ? 400 : 1000);
+    }
   }
-  return res;
+  throw lastErr instanceof Error ? lastErr : new Error('Seedbox request failed');
 }
 
 async function qbtJson<T>(cfg: SeedboxConfig, path: string, init: RequestInit = {}, timeoutMs = 8000): Promise<T> {
@@ -374,7 +456,7 @@ function mapRawTorrent(hashKey: string, t: QbtRawTorrent): SeedboxTorrentSummary
 
 export async function getSeedboxHealth(
   env: Env,
-  opts: { timeoutMs?: number; settings?: AppSettings; includeDisabledCheck?: boolean } = {},
+  opts: { timeoutMs?: number; settings?: AppSettings; includeDisabledCheck?: boolean; skipVersion?: boolean } = {},
 ): Promise<SeedboxHealth> {
   const cfg = getSeedboxConfig(env);
   if (!cfg) {
@@ -391,11 +473,17 @@ export async function getSeedboxHealth(
       error: 'Disabled in Settings',
     };
   }
-  const timeoutMs = opts.timeoutMs ?? 2500;
+  const timeoutMs = opts.timeoutMs ?? 6000;
   try {
+    // Establish/verify session once before issuing parallel API calls (avoids cold-start double-login)
+    await loginQbt(cfg, Math.min(timeoutMs, 6500), false);
     const [md, verRes] = await Promise.all([
       qbtJson<QbtMainData>(cfg, '/api/v2/sync/maindata?rid=0', {}, timeoutMs),
-      qbtFetch(cfg, '/api/v2/app/version', {}, timeoutMs).then((r) => (r.ok ? r.text() : '')).catch(() => ''),
+      opts.skipVersion
+        ? Promise.resolve('')
+        : qbtFetch(cfg, '/api/v2/app/version', {}, Math.min(timeoutMs, 5000), { retries: 0 })
+            .then((r) => (r.ok ? r.text() : ''))
+            .catch(() => ''),
     ]);
     const ss = md.server_state || {};
     const freeDiskBytes = Math.max(0, Number(ss.free_space_on_disk || 0));
@@ -472,6 +560,35 @@ export async function listSeedboxTorrents(env: Env, timeoutMs = 8000): Promise<S
       if (aDl !== bDl) return bDl - aDl;
       return b.addedOn - a.addedOn;
     });
+}
+
+export async function getSeedboxTorrentsByHashes(
+  env: Env,
+  hashes: string[],
+  timeoutMs = 3500,
+): Promise<{ label: string; byHash: Map<string, SeedboxTorrentSummary> }> {
+  const byHash = new Map<string, SeedboxTorrentSummary>();
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return { label: 'Seedbox', byHash };
+  const clean = Array.from(
+    new Set(hashes.map((h) => String(h || '').trim().toLowerCase()).filter((h) => /^[a-f0-9]{32,64}$/.test(h))),
+  ).slice(0, 40);
+  if (!clean.length) return { label: cfg.label, byHash };
+  try {
+    const list = await qbtJson<QbtRawTorrent[]>(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(clean.join('|'))}`,
+      {},
+      timeoutMs,
+    );
+    for (const raw of list || []) {
+      const mapped = mapRawTorrent(String(raw.hash || ''), raw);
+      if (mapped.hash) byHash.set(mapped.hash, mapped);
+    }
+  } catch {
+    // Non-fatal: UI still shows queued state if Seedbox momentarily doesn't answer
+  }
+  return { label: cfg.label, byHash };
 }
 
 export async function findSeedboxTorrentByHash(
@@ -1149,7 +1266,7 @@ export async function stageTorrentOnSeedbox(
       }
       // Guard Seedbox disk BEFORE enabling new files on a partial torrent!
       if (newUpgradeBytes > 0) {
-        const health = await getSeedboxHealth(env, { timeoutMs: 5000, settings: params.settings });
+        const health = await getSeedboxHealth(env, { timeoutMs: 10_000, settings: params.settings, skipVersion: true });
         if (!health.ok) {
           throw new Error(health.error || 'Seedbox is offline');
         }
@@ -1187,7 +1304,7 @@ export async function stageTorrentOnSeedbox(
   if (params.sourceUrl.toLowerCase().startsWith('seedbox://')) {
     throw new Error('Selected torrent is no longer present on Seedbox.');
   }
-  const health = await getSeedboxHealth(env, { timeoutMs: 5000, settings: params.settings });
+  const health = await getSeedboxHealth(env, { timeoutMs: 10_000, settings: params.settings, skipVersion: true });
   if (!health.ok) {
     throw new Error(health.error || 'Seedbox is currently offline');
   }
@@ -1203,7 +1320,6 @@ export async function stageTorrentOnSeedbox(
   }
 
   // Add torrent to qBittorrent (stopped=true for .torrent so unwanted files never download!)
-  const fd = new FormData();
   const magCls = params.sourceUrl.toLowerCase().startsWith('magnet:')
     ? classifyTorrentTrackers(Boolean(params.isPrivateHint), extractMagnetTrackers(params.sourceUrl))
     : null;
@@ -1218,52 +1334,92 @@ export async function stageTorrentOnSeedbox(
       (params.wantedIds1Based && params.wantedIds1Based.size > 1) ||
       (params.wantedRelPaths && params.wantedRelPaths.size > 1),
   );
-
-  fd.append('tags', SQUASH_AUTO_TAG);
-  fd.append('category', SQUASH_CATEGORY);
-  fd.append('autoTMM', 'false');
-  fd.append('contentLayout', 'Original');
-  fd.append('ratioLimit', ratioLim);
-  fd.append('seedingTimeLimit', initialIsPublic ? '0' : '-2');
-  fd.append('shareLimitAction', initialIsPublic ? 'Stop' : 'Default');
-  if (initialIsPublic && pubPol.upLimitBytes > 0) {
-    fd.append('upLimit', String(pubPol.upLimitBytes));
-  }
-  if (initialIsPublic && params.settings.seedboxPublicSequential !== false && initWantMulti) {
-    fd.append('sequentialDownload', 'true');
-  }
-
   const hasTorrentBytes = Boolean(params.torrentB64);
-  if (hasTorrentBytes && params.torrentB64) {
-    const raw = fromBase64(params.torrentB64);
-    const ab = new ArrayBuffer(raw.byteLength);
-    new Uint8Array(ab).set(raw);
-    fd.append('stopped', 'true');
-    fd.append('paused', 'true');
-    fd.append('torrents', new Blob([ab], { type: 'application/x-bittorrent' }), 'target.torrent');
-  } else {
-    if (params.wantedIds1Based || (params.wantedRelPaths && params.wantedRelPaths.size > 0)) {
-      fd.append('stopCondition', 'MetadataReceived');
-    }
-    fd.append('urls', params.sourceUrl.trim());
-  }
+  const rawTorrentBytes = hasTorrentBytes && params.torrentB64 ? fromBase64(params.torrentB64) : null;
 
-  const addRes = await qbtFetch(cfg, '/api/v2/torrents/add', { method: 'POST', body: fd }, 15_000);
-  const addTxt = (await addRes.text().catch(() => '')).trim();
-  if (!addRes.ok || addTxt.toLowerCase().includes('fails')) {
-    throw new Error(`Seedbox rejected torrent (HTTP ${addRes.status}${addTxt ? `: ${addTxt.slice(0, 120)}` : ''})`);
+  const buildAddForm = (): FormData => {
+    const fd = new FormData();
+    fd.append('tags', SQUASH_AUTO_TAG);
+    fd.append('category', SQUASH_CATEGORY);
+    fd.append('autoTMM', 'false');
+    fd.append('contentLayout', 'Original');
+    fd.append('ratioLimit', ratioLim);
+    fd.append('seedingTimeLimit', initialIsPublic ? '0' : '-2');
+    fd.append('shareLimitAction', initialIsPublic ? 'Stop' : 'Default');
+    if (initialIsPublic && pubPol.upLimitBytes > 0) {
+      fd.append('upLimit', String(pubPol.upLimitBytes));
+    }
+    if (initialIsPublic && params.settings.seedboxPublicSequential !== false && initWantMulti) {
+      fd.append('sequentialDownload', 'true');
+    }
+    if (rawTorrentBytes) {
+      const ab = new ArrayBuffer(rawTorrentBytes.byteLength);
+      new Uint8Array(ab).set(rawTorrentBytes);
+      fd.append('stopped', 'true');
+      fd.append('paused', 'true');
+      fd.append('torrents', new Blob([ab], { type: 'application/x-bittorrent' }), 'target.torrent');
+    } else {
+      if (params.wantedIds1Based || (params.wantedRelPaths && params.wantedRelPaths.size > 0)) {
+        fd.append('stopCondition', 'MetadataReceived');
+      }
+      fd.append('urls', params.sourceUrl.trim());
+    }
+    return fd;
+  };
+
+  let addSucceeded = false;
+  let lastAddErr: Error | null = null;
+  for (let addTry = 1; addTry <= 2; addTry++) {
+    try {
+      const addRes = await qbtFetch(
+        cfg,
+        '/api/v2/torrents/add',
+        { method: 'POST' },
+        18_000,
+        { retries: 0, buildBody: buildAddForm },
+      );
+      const addTxt = (await addRes.text().catch(() => '')).trim();
+      if (addRes.ok && !addTxt.toLowerCase().includes('fails')) {
+        addSucceeded = true;
+        break;
+      }
+      lastAddErr = new Error(
+        `Seedbox rejected torrent (HTTP ${addRes.status}${addTxt ? `: ${addTxt.slice(0, 120)}` : ''})`,
+      );
+      if (!isRetryableStatus(addRes.status)) break;
+    } catch (err) {
+      lastAddErr = err instanceof Error ? err : new Error('Seedbox add request failed');
+      if (!isRetryableError(err)) break;
+    }
+    // Before retrying /torrents/add, check whether qBittorrent actually accepted it before a response drop!
+    if (knownHash) {
+      const already = await qbtJson<QbtRawTorrent[]>(
+        cfg,
+        `/api/v2/torrents/info?hashes=${encodeURIComponent(knownHash)}`,
+        {},
+        5000,
+      ).catch(() => []);
+      if (already?.[0]) {
+        addSucceeded = true;
+        break;
+      }
+    }
+    await sleepMs(600);
+  }
+  if (!addSucceeded) {
+    throw lastAddErr || new Error('Seedbox rejected torrent');
   }
 
   // Locate newly added torrent & wait briefly for file list so selective priority applies before downloading
   let addedInfo: QbtRawTorrent | null = null;
   let qFiles: QbtRawFile[] = [];
-  const waitDeadline = Date.now() + (hasTorrentBytes ? 7000 : 14_000);
+  const waitDeadline = Date.now() + (hasTorrentBytes ? 15_000 : 18_000);
   while (Date.now() < waitDeadline) {
     await new Promise((r) => setTimeout(r, 600));
     const qs = knownHash
       ? `/api/v2/torrents/info?hashes=${encodeURIComponent(knownHash)}`
       : `/api/v2/torrents/info?tag=${encodeURIComponent(SQUASH_AUTO_TAG)}&sort=added_on&reverse=true`;
-    const arr = await qbtJson<QbtRawTorrent[]>(cfg, qs, {}, 5000).catch(() => []);
+    const arr = await qbtJson<QbtRawTorrent[]>(cfg, qs, {}, 6000).catch(() => []);
     if (arr?.[0]) {
       addedInfo = arr[0];
       knownHash = String(addedInfo.hash || knownHash || '').toLowerCase();
@@ -1272,7 +1428,7 @@ export async function stageTorrentOnSeedbox(
           cfg,
           `/api/v2/torrents/files?hash=${encodeURIComponent(knownHash)}`,
           {},
-          5000,
+          6000,
         ).catch(() => []);
         if (qFiles.length > 0) break;
       }
@@ -1378,6 +1534,55 @@ export async function maybeAutoCleanupSeedboxHash(env: Env, hash: string): Promi
       `/api/v2/torrents/info?hashes=${encodeURIComponent(clean)}`,
       {},
       5000,
+    ).catch(() => []);
+    const live = infoArr?.[0];
+    if (!live || !parseTags(live.tags).includes(SQUASH_AUTO_TAG)) {
+      return false;
+    }
+
+    const del = await deleteSeedboxTorrent(env, clean, true);
+    return del.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safe cleanup when a user explicitly cancels a Squash-owned `delete_after` Seedbox job:
+ * removes the `squash-auto` torrent only if zero active sibling jobs still reference it.
+ */
+export async function maybeCleanupCancelledSeedboxHash(env: Env, hash: string, cancelledJobId: string): Promise<boolean> {
+  const clean = String(hash || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return false;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return false;
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT id, status, config_json
+       FROM jobs
+       WHERE id != ? AND source_type IN ('torrent','magnet') AND INSTR(LOWER(config_json), ?) > 0
+       ORDER BY created_at DESC LIMIT 80`,
+    )
+      .bind(cancelledJobId, clean)
+      .all<{ id: string; status: string; config_json: string }>();
+
+    const others = (results || [])
+      .map((r) => ({ ...r, cfg: safeJsonParse<Record<string, unknown>>(r.config_json, {}) }))
+      .filter((r) => String(r.cfg.seedboxHash || '').toLowerCase() === clean);
+
+    // Never touch if any other job using this hash is active or requested keep_seeding
+    if (others.some((r) => !['completed', 'failed', 'cancelled'].includes(r.status))) {
+      return false;
+    }
+    if (others.some((r) => r.cfg.seedboxCleanup === 'keep_seeding' || r.cfg.seedboxOwned === false)) {
+      return false;
+    }
+
+    const infoArr = await qbtJson<QbtRawTorrent[]>(
+      cfg,
+      `/api/v2/torrents/info?hashes=${encodeURIComponent(clean)}`,
+      {},
+      6000,
     ).catch(() => []);
     const live = infoArr?.[0];
     if (!live || !parseTags(live.tags).includes(SQUASH_AUTO_TAG)) {

@@ -3,10 +3,12 @@ import {
   Bell,
   Cloud,
   ExternalLink,
+  History,
   Loader2,
   LogOut,
   RefreshCw,
   Save,
+  Search,
   Send,
   Server,
   Shield,
@@ -14,7 +16,16 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import type { AppSettings, BunkrAlbum, PresetDefinition, SeedboxCleanupPolicy, SeedboxHealth, TelegramBotStatus } from '@shared/types.ts';
+import type {
+  ActivityLogEntry,
+  AppSettings,
+  BunkrAlbum,
+  PresetDefinition,
+  SeedboxCleanupPolicy,
+  SeedboxHealth,
+  TelegramBotStatus,
+  ToastLevel,
+} from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
 import { api, type BunkrHealth, type RepoInfo } from '../lib/api.ts';
 import { fmtBytes, fmtRelativeTime } from '../lib/format.ts';
@@ -31,7 +42,7 @@ interface SettingsViewProps {
   onLogout: () => Promise<void>;
   onLogoutAll: (includeCurrent: boolean) => Promise<void>;
   onRunsPurged?: () => void;
-  notify: (msg: string, type?: 'ok' | 'err' | 'info') => void;
+  notify: (msg: string, type?: ToastLevel) => void;
 }
 
 export function SettingsView({
@@ -61,6 +72,14 @@ export function SettingsView({
   const [showTgToken, setShowTgToken] = useState(false);
   const [newTgUserId, setNewTgUserId] = useState('');
   const [newTgUserLabel, setNewTgUserLabel] = useState('');
+  const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
+  const [logsTotal, setLogsTotal] = useState(0);
+  const [logsRetentionDays, setLogsRetentionDays] = useState(14);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState(false);
+  const [logCategory, setLogCategory] = useState<string>('all');
+  const [logIssuesOnly, setLogIssuesOnly] = useState(false);
+  const [logQuery, setLogQuery] = useState('');
 
   useEffect(() => {
     setDraft(settings);
@@ -87,6 +106,46 @@ export function SettingsView({
       setCheckingHealth(false);
     }
   }, [onSeedboxHealthChange]);
+
+  const loadLogs = useCallback(async () => {
+    setLogsLoading(true);
+    try {
+      const res = await api.listLogs({
+        category: logCategory,
+        level: logIssuesOnly ? 'issues' : 'all',
+        q: logQuery,
+        limit: 120,
+      });
+      setLogs(res.logs);
+      setLogsTotal(res.totalCount);
+      setLogsRetentionDays(res.retentionDays || 14);
+    } catch {
+      // ignore
+    } finally {
+      setLogsLoading(false);
+    }
+  }, [logCategory, logIssuesOnly, logQuery]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      void loadLogs();
+    }, logQuery ? 250 : 0);
+    return () => clearTimeout(t);
+  }, [loadLogs, logQuery]);
+
+  async function handleClearLogs() {
+    setClearingLogs(true);
+    try {
+      const res = await api.clearLogs();
+      setLogs([]);
+      setLogsTotal(0);
+      notify(res.deleted > 0 ? `Cleared ${res.deleted} log entries` : 'Activity log is already empty', 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to clear activity log', 'err');
+    } finally {
+      setClearingLogs(false);
+    }
+  }
 
   useEffect(() => {
     void loadHealth();
@@ -933,6 +992,144 @@ export function SettingsView({
           ) : (
             <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
               No workflow runs currently stored on GitHub Actions.
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Activity Log History (14-day auto-retention) */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 id="activity-log-title" className="panel-title">
+            <History size={14} />
+            Activity Log
+            <span className="badge">{logsRetentionDays}d auto-clear</span>
+            {logsTotal > 0 ? <span className="badge muted">{logsTotal}</span> : null}
+          </h2>
+          <div className="row-wrap" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={clearingLogs || logsLoading || logs.length === 0}
+              onClick={() => void handleClearLogs()}
+              title="Clear all stored activity log entries now"
+            >
+              {clearingLogs ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+              Clear
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={logsLoading}
+              onClick={() => void loadLogs()}
+            >
+              <RefreshCw size={12} className={logsLoading ? 'spin' : ''} /> Refresh
+            </button>
+          </div>
+        </div>
+        <div className="panel-body stack-md">
+          <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <div className="row-wrap" style={{ gap: 5 }}>
+              {(
+                [
+                  ['all', 'All'],
+                  ['job', 'Jobs'],
+                  ['seedbox', 'Seedbox'],
+                  ['github', 'GitHub'],
+                  ['telegram', 'Telegram'],
+                  ['auth', 'Auth'],
+                  ['system', 'System'],
+                ] as const
+              ).map(([cat, lbl]) => (
+                <button
+                  key={cat}
+                  type="button"
+                  className={`btn btn-xs${logCategory === cat ? ' btn-primary' : ''}`}
+                  onClick={() => setLogCategory(cat)}
+                >
+                  {lbl}
+                </button>
+              ))}
+              <button
+                type="button"
+                className={`btn btn-xs${logIssuesOnly ? ' btn-danger' : ''}`}
+                onClick={() => setLogIssuesOnly((v) => !v)}
+                title="Show only warnings and errors"
+              >
+                Warnings &amp; Errors
+              </button>
+            </div>
+            <div style={{ position: 'relative', minWidth: 190, flex: '0 1 240px' }}>
+              <Search
+                size={12}
+                style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-3)', pointerEvents: 'none' }}
+              />
+              <input
+                type="search"
+                className="input"
+                value={logQuery}
+                onChange={(e) => setLogQuery(e.target.value)}
+                placeholder="Filter logs…"
+                aria-label="Filter activity logs"
+                style={{ paddingLeft: 28, height: 28, fontSize: 12 }}
+              />
+            </div>
+          </div>
+
+          {logsLoading && logs.length === 0 ? (
+            <div className="stack-sm" aria-busy="true">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="skel" style={{ width: '100%', height: 28 }} aria-hidden="true" />
+              ))}
+            </div>
+          ) : logs.length > 0 ? (
+            <div tabIndex={0} role="region" aria-labelledby="activity-log-title" className="log-table-wrap">
+              <table className="data-table log-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Time</th>
+                    <th scope="col">Level</th>
+                    <th scope="col">Area</th>
+                    <th scope="col">Event</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {logs.map((entry) => {
+                    const lvlCls =
+                      entry.level === 'ok'
+                        ? 'green'
+                        : entry.level === 'err'
+                          ? 'rose'
+                          : entry.level === 'warn'
+                            ? 'amber'
+                            : 'cyan';
+                    return (
+                      <tr key={entry.id}>
+                        <th scope="row" className="mono log-col-time" title={new Date(entry.created_at).toLocaleString()}>
+                          {fmtRelativeTime(entry.created_at)}
+                        </th>
+                        <td>
+                          <span className={`badge ${lvlCls}`}>{entry.level}</span>
+                        </td>
+                        <td>
+                          <span className="badge">{entry.category}</span>
+                        </td>
+                        <td className="log-col-msg">
+                          <div>{entry.message}</div>
+                          <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)', marginTop: 2 }}>
+                            {entry.action}
+                            {entry.entity_id ? ` · ${entry.entity_id}` : ''}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+              No matching events recorded in the last {logsRetentionDays} days. Entries automatically expire after {logsRetentionDays} days.
             </div>
           )}
         </div>
