@@ -399,6 +399,7 @@ export interface InspectedFileItem {
   ext: string;
   directUrl?: string;
   progress?: number;
+  seedboxPriority?: number;
   history?: TorrentFileHistoryItem | null;
 }
 

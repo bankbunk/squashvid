@@ -20,8 +20,17 @@ import { packFilesIntoRunners } from '@shared/presets.ts';
 import type { InspectedFileItem, SeedboxCleanupPolicy, TorrentDownloadEngine, TorrentPackMode } from '@shared/types.ts';
 import { fmtBytes, fmtDuration } from '../lib/format.ts';
 
-type TypeFilter = 'all' | 'videos' | 'other' | 'undownloaded';
-type SortMode = 'default' | 'name' | 'size_desc' | 'size_asc';
+type TypeFilter = 'all' | 'on_box' | 'videos' | 'other' | 'undownloaded';
+type SortMode = 'default' | 'seedbox' | 'name' | 'size_desc' | 'size_asc';
+
+function isFileReadyOnBox(f: InspectedFileItem): boolean {
+  return typeof f.progress === 'number' && f.progress >= 0.999;
+}
+
+function isFileActiveOnBox(f: InspectedFileItem): boolean {
+  if (typeof f.progress !== 'number') return false;
+  return f.progress >= 0.999 || (typeof f.seedboxPriority === 'number' ? f.seedboxPriority > 0 : f.progress > 0);
+}
 
 export interface TorrentFileBrowserProps {
   scopeKey: string;
@@ -49,6 +58,8 @@ export interface TorrentFileBrowserProps {
   seedboxLocked?: boolean;
   alreadyOnSeedbox?: boolean;
   seedboxReason?: string | null;
+  seedboxExtraDownloadBytes?: number;
+  seedboxSpaceError?: string | null;
   downloadEngine?: TorrentDownloadEngine;
   onDownloadEngineChange?: (e: TorrentDownloadEngine) => void;
   seedboxCleanup?: SeedboxCleanupPolicy;
@@ -119,14 +130,23 @@ export function TorrentFileBrowser({
   seedboxLocked = false,
   alreadyOnSeedbox = false,
   seedboxReason = null,
+  seedboxExtraDownloadBytes = 0,
+  seedboxSpaceError = null,
   downloadEngine = 'runner',
   onDownloadEngineChange,
   seedboxCleanup = 'keep_seeding',
   onSeedboxCleanupChange,
 }: TorrentFileBrowserProps) {
+  const initialPartialOnBox = useMemo(() => {
+    const hasProg = files.some((f) => typeof f.progress === 'number');
+    if (!hasProg) return false;
+    const activeCnt = files.filter(isFileActiveOnBox).length;
+    return activeCnt > 0 && activeCnt < files.length;
+  }, [files]);
+
   const [search, setSearch] = useState('');
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
-  const [sortMode, setSortMode] = useState<SortMode>('default');
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>(() => (initialPartialOnBox ? 'on_box' : 'all'));
+  const [sortMode, setSortMode] = useState<SortMode>(() => (initialPartialOnBox ? 'seedbox' : 'default'));
   const [expanded, setExpanded] = useState(false);
   const [wrapNames, setWrapNames] = useState(false);
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
@@ -140,18 +160,39 @@ export function TorrentFileBrowser({
     let selNonVideo = 0;
     let selBytes = 0;
     let totalBytes = 0;
+    let hasSeedboxProg = false;
+    let onBoxReady = 0;
+    let onBoxActive = 0;
     for (const f of files) {
       totalBytes += f.sizeBytes || 0;
       if (f.isVideo) videos++;
       else other++;
       if (f.history?.status === 'completed') done++;
       else if (f.history?.status === 'active') running++;
+      if (typeof f.progress === 'number') {
+        hasSeedboxProg = true;
+        if (isFileReadyOnBox(f)) onBoxReady++;
+        if (isFileActiveOnBox(f)) onBoxActive++;
+      }
       if (selectedIds.has(f.id)) {
         selBytes += f.sizeBytes || 0;
         if (!f.isVideo) selNonVideo++;
       }
     }
-    return { videos, other, done, running, undownloaded: files.length - done, selNonVideo, selBytes, totalBytes };
+    return {
+      videos,
+      other,
+      done,
+      running,
+      undownloaded: files.length - done,
+      selNonVideo,
+      selBytes,
+      totalBytes,
+      hasSeedboxProg,
+      onBoxReady,
+      onBoxActive,
+      isPartialOnBox: hasSeedboxProg && onBoxActive > 0 && onBoxActive < files.length,
+    };
   }, [files, selectedIds]);
 
   const enriched = useMemo(() => {
@@ -167,6 +208,7 @@ export function TorrentFileBrowser({
     const q = search.trim().toLowerCase();
     const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
     const filtered = enriched.filter(({ file, rel }) => {
+      if (typeFilter === 'on_box' && !isFileActiveOnBox(file)) return false;
       if (typeFilter === 'videos' && !file.isVideo) return false;
       if (typeFilter === 'other' && file.isVideo) return false;
       if (typeFilter === 'undownloaded' && file.history?.status === 'completed') return false;
@@ -179,6 +221,15 @@ export function TorrentFileBrowser({
       return true;
     });
 
+    if (sortMode === 'seedbox') {
+      const rank = (f: InspectedFileItem) => (isFileReadyOnBox(f) ? 0 : isFileActiveOnBox(f) ? 1 : 2);
+      return [...filtered].sort((a, b) => {
+        const ra = rank(a.file);
+        const rb = rank(b.file);
+        if (ra !== rb) return ra - rb;
+        return a.origIdx - b.origIdx;
+      });
+    }
     if (sortMode === 'name') {
       return [...filtered].sort((a, b) => a.baseName.localeCompare(b.baseName, undefined, { numeric: true, sensitivity: 'base' }));
     }
@@ -307,7 +358,7 @@ export function TorrentFileBrowser({
     onSelectedIdsChange(next);
   }
 
-  function applyQuickSelect(mode: 'undownloaded' | 'videos' | 'all' | 'none') {
+  function applyQuickSelect(mode: 'on_box' | 'undownloaded' | 'videos' | 'all' | 'none') {
     if (mode === 'none') {
       onSelectedIdsChange(new Set());
       return;
@@ -316,12 +367,22 @@ export function TorrentFileBrowser({
       onSelectedIdsChange(new Set(visibleItems.map((x) => x.file.id)));
       return;
     }
-    if (mode === 'videos') {
-      onSelectedIdsChange(new Set(files.filter((f) => f.isVideo).map((f) => f.id)));
+    if (mode === 'on_box') {
+      const activeBox = files.filter(isFileActiveOnBox);
+      const boxVids = activeBox.filter((f) => f.isVideo);
+      const pool = boxVids.length ? boxVids : activeBox;
+      const fresh = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
+      onSelectedIdsChange(new Set((fresh.length ? fresh : pool).map((f) => f.id)));
       return;
     }
-    // undownloaded videos (or undownloaded files if no videos exist)
-    const pool = counts.videos > 0 ? files.filter((f) => f.isVideo) : files;
+    if (mode === 'videos') {
+      const base = typeFilter === 'on_box' ? files.filter(isFileActiveOnBox) : files;
+      onSelectedIdsChange(new Set(base.filter((f) => f.isVideo).map((f) => f.id)));
+      return;
+    }
+    // not-yet-compressed videos (scoped to on-box files when viewing On Box tab)
+    const base = typeFilter === 'on_box' ? files.filter(isFileActiveOnBox) : files;
+    const pool = base.some((f) => f.isVideo) ? base.filter((f) => f.isVideo) : base;
     onSelectedIdsChange(
       new Set(pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active').map((f) => f.id)),
     );
@@ -454,6 +515,21 @@ export function TorrentFileBrowser({
             ) : null}
           </div>
         ) : null}
+        {counts.hasSeedboxProg ? (
+          isFileReadyOnBox(f) ? (
+            <span className="badge green" title={`Already 100% downloaded on ${seedboxLabel} — 0 B torrent download, instant pull`}>
+              on box
+            </span>
+          ) : isFileActiveOnBox(f) ? (
+            <span className="badge cyan" title={`Currently downloading on ${seedboxLabel}`}>
+              DL {Math.round((f.progress || 0) * 100)}%
+            </span>
+          ) : (
+            <span className="badge" style={{ opacity: 0.6 }} title={`Not downloaded on ${seedboxLabel} yet — checking this will download it onto your Seedbox first`}>
+              not on box
+            </span>
+          )
+        ) : null}
         {f.isVideo ? <span className="badge green">vid</span> : <span className="badge">{f.ext || 'file'}</span>}
         {f.resolution ? <span className="badge">{f.resolution}</span> : null}
         {f.durationSec ? <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtDuration(f.durationSec)}</span> : null}
@@ -585,6 +661,26 @@ export function TorrentFileBrowser({
                   {seedboxReason}
                 </span>
               ) : null}
+              {downloadEngine === 'seedbox' && alreadyOnSeedbox && selectedIds.size > 0 ? (
+                seedboxExtraDownloadBytes > 0 ? (
+                  <span
+                    className={`badge ${seedboxSpaceError ? 'rose' : 'amber'}`}
+                    title={
+                      seedboxSpaceError ||
+                      `Includes un-downloaded files — ${seedboxLabel} will download ${fmtBytes(seedboxExtraDownloadBytes, 1)} before Squash pulls them`
+                    }
+                  >
+                    +{fmtBytes(seedboxExtraDownloadBytes, 1)} will DL
+                  </span>
+                ) : (
+                  <span
+                    className="badge green"
+                    title={`All selected files are already 100% on ${seedboxLabel} — zero torrent download, instant unmetered pull`}
+                  >
+                    0 B DL · instant pull
+                  </span>
+                )
+              ) : null}
             </div>
           ) : null}
 
@@ -675,7 +771,7 @@ export function TorrentFileBrowser({
       ) : null}
 
       {/* 2. Search, Filter Chips, Sort, Expand & Wrap */}
-      {files.length > 5 ? (
+      {files.length > 5 || counts.isPartialOnBox ? (
         <div className="file-picker-controls">
           <div className="file-picker-search">
             <Search
@@ -694,6 +790,17 @@ export function TorrentFileBrowser({
 
           <div className="row-wrap" style={{ gap: 5 }}>
             <div className="segmented">
+              {counts.isPartialOnBox ? (
+                <button
+                  type="button"
+                  className={`seg-btn accent ${typeFilter === 'on_box' ? 'active' : ''}`}
+                  style={{ padding: '2px 7px', fontSize: 11 }}
+                  onClick={() => setTypeFilter('on_box')}
+                  title={`Show only files already downloaded or downloading on ${seedboxLabel}`}
+                >
+                  On Box ({counts.onBoxActive})
+                </button>
+              ) : null}
               <button
                 type="button"
                 className={`seg-btn ${typeFilter === 'all' ? 'active' : ''}`}
@@ -741,6 +848,7 @@ export function TorrentFileBrowser({
               value={sortMode}
               onChange={(e) => setSortMode(e.target.value as SortMode)}
             >
+              {counts.hasSeedboxProg ? <option value="seedbox">On Box first</option> : null}
               <option value="default">Default order</option>
               <option value="name">Name A–Z</option>
               <option value="size_desc">Largest first</option>
@@ -814,14 +922,24 @@ export function TorrentFileBrowser({
               <ImagePlus size={11} /> +{matchingCompanionIds.length} matching
             </button>
           ) : null}
+          {counts.isPartialOnBox ? (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => applyQuickSelect('on_box')}
+              title={`Select only fresh files already downloaded on ${seedboxLabel}`}
+            >
+              On Box
+            </button>
+          ) : null}
           {counts.done > 0 ? (
             <button
               type="button"
               className="btn btn-xs"
               onClick={() => applyQuickSelect('undownloaded')}
-              title="Select only undownloaded videos"
+              title="Select only videos not yet compressed in Squash"
             >
-              Undownloaded
+              Not Done
             </button>
           ) : null}
           {counts.videos > 0 && counts.other > 0 ? (
@@ -837,6 +955,16 @@ export function TorrentFileBrowser({
           </button>
         </div>
       </div>
+
+      {seedboxSpaceError ? (
+        <div
+          className="alert err"
+          style={{ borderRadius: 0, borderLeft: 'none', borderRight: 'none', borderTop: 'none', padding: '6px 10px', fontSize: 11.5 }}
+        >
+          <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>{seedboxSpaceError}</span>
+        </div>
+      ) : null}
 
       {packed.streamingWarning ? (
         <div

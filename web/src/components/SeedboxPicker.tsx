@@ -216,14 +216,22 @@ export function SeedboxPicker({
               const alreadyLoaded = loadedHashes.has(t.hash);
               const isBusy = busyHash === t.hash;
               const isDel = deletingHash === t.hash;
+              const isPartial = t.totalSizeBytes > 0 && t.sizeBytes > 0 && t.totalSizeBytes > t.sizeBytes * 1.05;
               return (
                 <div key={t.hash} className="sb-row">
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div className="row-wrap" style={{ gap: 5 }}>
                       <span className={`badge ${st.cls}`}>{st.label}</span>
                       <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)' }}>
-                        {fmtBytes(t.sizeBytes, 1)}
+                        {isPartial
+                          ? `${fmtBytes(t.sizeBytes, 1)} / ${fmtBytes(t.totalSizeBytes, 1)}`
+                          : fmtBytes(t.sizeBytes, 1)}
                       </span>
+                      {isPartial ? (
+                        <span className="badge" title="Only a subset of files in this torrent is downloaded on your Seedbox">
+                          partial
+                        </span>
+                      ) : null}
                       {t.ratio > 0 ? (
                         <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
                           ratio {t.ratio.toFixed(2)}

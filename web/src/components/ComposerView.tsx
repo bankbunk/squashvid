@@ -349,11 +349,60 @@ export function ComposerView({
   const seedboxLabel = seedboxHealth?.label || 'Seedbox';
   const seedboxSafeFree = seedboxOk ? (seedboxHealth?.effectiveFreeBytes ?? seedboxHealth?.freeDiskBytes ?? 0) : 0;
 
-  function applyReadyInspection(url: string, next: InspectionResponse) {
-    const vids = next.files.filter((f) => f.isVideo);
-    const pool = vids.length ? vids : next.files;
+  function chooseInitialTorrentSelection(files: InspectedFileItem[]): Set<string> {
+    const hasProg = files.some((f) => typeof f.progress === 'number');
+    let base = files;
+    if (hasProg) {
+      const onBox = files.filter(
+        (f) =>
+          typeof f.progress === 'number' &&
+          (f.progress >= 0.999 || (typeof f.seedboxPriority === 'number' ? f.seedboxPriority > 0 : f.progress > 0)),
+      );
+      if (onBox.length > 0 && onBox.length < files.length) {
+        base = onBox;
+      }
+    }
+    const vids = base.filter((f) => f.isVideo);
+    const pool = vids.length ? vids : base;
     const fresh = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
-    const freshSet = new Set(fresh.map((f) => f.id));
+    return new Set(fresh.map((f) => f.id));
+  }
+
+  function calcExtraSeedboxBytes(
+    files: InspectedFileItem[] | undefined,
+    sel: Set<string> | undefined,
+    onBox: boolean,
+    fallbackTotal: number,
+  ): { totalRemainingBytes: number; newDiskBytes: number } {
+    if (files && sel) {
+      if (!onBox) {
+        const tot = files.filter((f) => sel.has(f.id)).reduce((a, f) => a + (f.sizeBytes || 0), 0);
+        return { totalRemainingBytes: tot, newDiskBytes: tot };
+      }
+      const hasProg = files.some((f) => typeof f.progress === 'number');
+      if (!hasProg) return { totalRemainingBytes: 0, newDiskBytes: 0 };
+      let totalRemainingBytes = 0;
+      let newDiskBytes = 0;
+      for (const f of files) {
+        if (!sel.has(f.id)) continue;
+        const sz = f.sizeBytes || 0;
+        const prog = Math.max(0, Math.min(1, typeof f.progress === 'number' ? f.progress : 0));
+        if (prog >= 0.999) continue;
+        const rem = Math.round(sz * (1 - prog));
+        totalRemainingBytes += rem;
+        // Files already priority>0 are already deducted inside qBittorrent's amount_left / effectiveFreeBytes
+        if ((f.seedboxPriority ?? 0) === 0) {
+          newDiskBytes += rem;
+        }
+      }
+      return { totalRemainingBytes, newDiskBytes };
+    }
+    const fallback = onBox ? 0 : Math.max(0, fallbackTotal || 0);
+    return { totalRemainingBytes: fallback, newDiskBytes: fallback };
+  }
+
+  function applyReadyInspection(url: string, next: InspectionResponse) {
+    const freshSet = chooseInitialTorrentSelection(next.files);
     setSelectedByUrl((prev) => ({ ...prev, [url]: freshSet }));
     setUrlTorrentOpts((prev) => {
       const cur = prev[url];
@@ -386,10 +435,13 @@ export function ComposerView({
   }) {
     const { torrent, files, alreadyDoneCount } = payload;
     const id = `sb_${torrent.hash}`;
-    const vids = files.filter((f) => f.isVideo);
-    const pool = vids.length ? vids : files;
-    const freshPool = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
-    const initialSel = new Set(freshPool.map((f) => f.id));
+    const initialSel = chooseInitialTorrentSelection(files);
+    const onBoxCnt = files.filter(
+      (f) =>
+        typeof f.progress === 'number' &&
+        (f.progress >= 0.999 || (typeof f.seedboxPriority === 'number' ? f.seedboxPriority > 0 : f.progress > 0)),
+    ).length;
+    const isPartial = onBoxCnt > 0 && onBoxCnt < files.length;
     const defaultPack = chooseDefaultTorrentPackMode(files, initialSel, {
       isPrivate: Boolean(torrent.isPrivate),
       noCompress: false,
@@ -430,8 +482,9 @@ export function ComposerView({
         },
       ];
     });
+    const partNote = isPartial ? `${onBoxCnt} on box / ${files.length} total` : `${files.length} files`;
     const doneSuffix = alreadyDoneCount > 0 ? ` · ${alreadyDoneCount} already done` : '';
-    notify(`Loaded "${torrent.name}" from ${seedboxLabel} (${files.length} files${doneSuffix})`, 'ok');
+    notify(`Loaded "${torrent.name}" from ${seedboxLabel} (${partNote}${doneSuffix})`, 'ok');
   }
 
   const allPresets = useMemo(() => [...BUILTIN_PRESETS, ...customPresets], [customPresets]);
@@ -482,8 +535,7 @@ export function ComposerView({
         const next = { ...prev };
         for (const it of res.items) {
           if (it.files?.length && !next[it.normalizedUrl]) {
-            const vids = it.files.filter((f) => f.isVideo);
-            next[it.normalizedUrl] = new Set((vids.length ? vids : it.files).map((f) => f.id));
+            next[it.normalizedUrl] = chooseInitialTorrentSelection(it.files);
           }
         }
         return next;
@@ -509,10 +561,7 @@ export function ComposerView({
       try {
         const res = await api.uploadTorrentFile(file);
         const insp = res.inspection;
-        const vids = insp.files.filter((f) => f.isVideo);
-        const pool = vids.length ? vids : insp.files;
-        const freshPool = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
-        const initialSel = new Set(freshPool.map((f) => f.id));
+        const initialSel = chooseInitialTorrentSelection(insp.files);
         const isPriv = Boolean(insp.is_private);
         const defaultPack = chooseDefaultTorrentPackMode(insp.files, initialSel, {
           isPrivate: isPriv,
@@ -706,7 +755,16 @@ export function ComposerView({
 
   // Cumulative Seedbox space allocation across all queued torrents (prevents overcommitting 125 GiB disk!)
   const seedboxDecisions = useMemo(() => {
-    const out: Record<string, { engine: TorrentDownloadEngine; reason: string | null; cleanup: SeedboxCleanupPolicy }> = {};
+    const out: Record<
+      string,
+      {
+        engine: TorrentDownloadEngine;
+        reason: string | null;
+        cleanup: SeedboxCleanupPolicy;
+        extraDownloadBytes: number;
+        spaceError: string | null;
+      }
+    > = {};
     let freeRemaining = seedboxSafeFree;
     const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
 
@@ -718,11 +776,13 @@ export function ComposerView({
       const uo = urlTorrentOpts[url];
       const files = rem?.status === 'ready' ? rem.files : pf?.files;
       const sel = selectedByUrl[url];
-      const selBytes =
-        files && sel
-          ? files.filter((f) => sel.has(f.id)).reduce((a, f) => a + (f.sizeBytes || 0), 0)
-          : (pf?.sizeBytes ?? rem?.total_size_bytes ?? 0);
       const onBox = Boolean(rem?.seedbox_match || pf?.seedboxMatch);
+      const { totalRemainingBytes, newDiskBytes } = calcExtraSeedboxBytes(
+        files,
+        sel,
+        onBox,
+        pf?.sizeBytes ?? rem?.total_size_bytes ?? 0,
+      );
       const isPriv = Boolean(rem?.is_private || pf?.isPrivate);
       const defaultClean: SeedboxCleanupPolicy = onBox
         ? 'keep_seeding'
@@ -732,31 +792,47 @@ export function ComposerView({
       const cleanup = uo?.cleanupManual && uo.cleanup ? uo.cleanup : defaultClean;
 
       if (!seedboxOk) {
-        out[`url::${url}`] = { engine: 'runner', reason: null, cleanup };
+        out[`url::${url}`] = { engine: 'runner', reason: null, cleanup, extraDownloadBytes: 0, spaceError: null };
         continue;
       }
       if (uo?.engineManual && uo.engine) {
-        if (uo.engine === 'seedbox' && !onBox && selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
-        out[`url::${url}`] = { engine: uo.engine, reason: null, cleanup };
+        const spaceErr =
+          uo.engine === 'seedbox' && newDiskBytes > freeRemaining
+            ? `Needs +${fmtBytes(newDiskBytes, 1)} new download, exceeding ${seedboxLabel}'s ${fmtBytes(freeRemaining, 1)} safe free space.`
+            : null;
+        if (uo.engine === 'seedbox' && newDiskBytes > 0 && !spaceErr) freeRemaining = Math.max(0, freeRemaining - newDiskBytes);
+        out[`url::${url}`] = {
+          engine: uo.engine,
+          reason: null,
+          cleanup,
+          extraDownloadBytes: totalRemainingBytes,
+          spaceError: spaceErr,
+        };
         continue;
       }
-      if (onBox) {
-        out[`url::${url}`] = { engine: 'seedbox', reason: null, cleanup };
-      } else if (selBytes <= 0 || selBytes <= freeRemaining) {
-        if (selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
-        out[`url::${url}`] = { engine: 'seedbox', reason: null, cleanup };
+      if (newDiskBytes <= 0 || newDiskBytes <= freeRemaining) {
+        if (newDiskBytes > 0) freeRemaining = Math.max(0, freeRemaining - newDiskBytes);
+        out[`url::${url}`] = {
+          engine: 'seedbox',
+          reason: null,
+          cleanup,
+          extraDownloadBytes: totalRemainingBytes,
+          spaceError: null,
+        };
       } else {
         out[`url::${url}`] = {
           engine: 'runner',
-          reason: `Exceeds ${fmtBytes(freeRemaining, 1)} safe free`,
+          reason: `Needs +${fmtBytes(newDiskBytes, 1)} > ${fmtBytes(freeRemaining, 1)} free`,
           cleanup,
+          extraDownloadBytes: totalRemainingBytes,
+          spaceError: null,
         };
       }
     }
 
     for (const lt of localTorrents) {
-      const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, f) => a + (f.sizeBytes || 0), 0);
       const onBox = Boolean(lt.fromSeedbox || lt.seedboxMatch);
+      const { totalRemainingBytes, newDiskBytes } = calcExtraSeedboxBytes(lt.files, lt.selectedIds, onBox, lt.totalSizeBytes);
       const defaultClean: SeedboxCleanupPolicy = onBox
         ? 'keep_seeding'
         : lt.isPrivate
@@ -765,28 +841,55 @@ export function ComposerView({
       const cleanup = lt.cleanupManual && lt.cleanup ? lt.cleanup : defaultClean;
 
       if (lt.fromSeedbox) {
-        out[`lt::${lt.id}`] = { engine: 'seedbox', reason: null, cleanup: 'keep_seeding' };
+        const spaceErr =
+          newDiskBytes > freeRemaining
+            ? `Selected non-downloaded files need +${fmtBytes(newDiskBytes, 1)}, exceeding ${seedboxLabel}'s ${fmtBytes(freeRemaining, 1)} safe free space — deselect un-downloaded files.`
+            : null;
+        if (newDiskBytes > 0 && !spaceErr) freeRemaining = Math.max(0, freeRemaining - newDiskBytes);
+        out[`lt::${lt.id}`] = {
+          engine: 'seedbox',
+          reason: null,
+          cleanup: 'keep_seeding',
+          extraDownloadBytes: totalRemainingBytes,
+          spaceError: spaceErr,
+        };
         continue;
       }
       if (!seedboxOk) {
-        out[`lt::${lt.id}`] = { engine: 'runner', reason: null, cleanup };
+        out[`lt::${lt.id}`] = { engine: 'runner', reason: null, cleanup, extraDownloadBytes: 0, spaceError: null };
         continue;
       }
       if (lt.engineManual && lt.engine) {
-        if (lt.engine === 'seedbox' && !onBox && selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
-        out[`lt::${lt.id}`] = { engine: lt.engine, reason: null, cleanup };
+        const spaceErr =
+          lt.engine === 'seedbox' && newDiskBytes > freeRemaining
+            ? `Needs +${fmtBytes(newDiskBytes, 1)} new download, exceeding ${seedboxLabel}'s ${fmtBytes(freeRemaining, 1)} safe free space — deselect files or switch to Runner.`
+            : null;
+        if (lt.engine === 'seedbox' && newDiskBytes > 0 && !spaceErr) freeRemaining = Math.max(0, freeRemaining - newDiskBytes);
+        out[`lt::${lt.id}`] = {
+          engine: lt.engine,
+          reason: null,
+          cleanup,
+          extraDownloadBytes: totalRemainingBytes,
+          spaceError: spaceErr,
+        };
         continue;
       }
-      if (onBox) {
-        out[`lt::${lt.id}`] = { engine: 'seedbox', reason: null, cleanup };
-      } else if (selBytes <= 0 || selBytes <= freeRemaining) {
-        if (selBytes > 0) freeRemaining = Math.max(0, freeRemaining - selBytes);
-        out[`lt::${lt.id}`] = { engine: 'seedbox', reason: null, cleanup };
+      if (newDiskBytes <= 0 || newDiskBytes <= freeRemaining) {
+        if (newDiskBytes > 0) freeRemaining = Math.max(0, freeRemaining - newDiskBytes);
+        out[`lt::${lt.id}`] = {
+          engine: 'seedbox',
+          reason: null,
+          cleanup,
+          extraDownloadBytes: totalRemainingBytes,
+          spaceError: null,
+        };
       } else {
         out[`lt::${lt.id}`] = {
           engine: 'runner',
-          reason: `Exceeds ${fmtBytes(freeRemaining, 1)} safe free`,
+          reason: `Needs +${fmtBytes(newDiskBytes, 1)} > ${fmtBytes(freeRemaining, 1)} free`,
           cleanup,
+          extraDownloadBytes: totalRemainingBytes,
+          spaceError: null,
         };
       }
     }
@@ -799,6 +902,7 @@ export function ComposerView({
     selectedByUrl,
     localTorrents,
     seedboxOk,
+    seedboxLabel,
     seedboxSafeFree,
     appSettings.seedboxDefaultPrivateCleanup,
     appSettings.seedboxDefaultPublicCleanup,
@@ -1046,6 +1150,11 @@ export function ComposerView({
   async function handleDispatch() {
     if (!dispatchItems.length) {
       notify('Add at least one valid URL or .torrent file (with ≥1 selected file).', 'err');
+      return;
+    }
+    const sbErrEntry = Object.values(seedboxDecisions).find((d) => d.engine === 'seedbox' && d.spaceError);
+    if (sbErrEntry?.spaceError) {
+      notify(sbErrEntry.spaceError, 'err');
       return;
     }
     if (state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
@@ -1618,6 +1727,8 @@ export function ComposerView({
                           seedboxLabel={seedboxLabel}
                           alreadyOnSeedbox={onBox}
                           seedboxReason={sbDec?.reason ?? null}
+                          seedboxExtraDownloadBytes={sbDec?.extraDownloadBytes ?? 0}
+                          seedboxSpaceError={sbDec?.spaceError ?? null}
                           downloadEngine={sbDec?.engine || 'runner'}
                           onDownloadEngineChange={(e) => updateUrlTorrentOpts(pf.normalizedUrl, { engine: e, engineManual: true })}
                           seedboxCleanup={sbDec?.cleanup || 'keep_seeding'}
@@ -1635,6 +1746,12 @@ export function ComposerView({
           {localTorrents.map((lt) => {
             const selBytes = lt.files.filter((f) => lt.selectedIds.has(f.id)).reduce((a, b) => a + (b.sizeBytes || 0), 0);
             const doneCnt = lt.alreadyDoneCount ?? lt.files.filter((f) => f.history?.status === 'completed').length;
+            const onBoxCnt = lt.files.filter(
+              (f) =>
+                typeof f.progress === 'number' &&
+                (f.progress >= 0.999 || (typeof f.seedboxPriority === 'number' ? f.seedboxPriority > 0 : f.progress > 0)),
+            ).length;
+            const isPartialOnBox = onBoxCnt > 0 && onBoxCnt < lt.files.length;
             const sbDec = seedboxDecisions[`lt::${lt.id}`];
             const onBox = Boolean(lt.fromSeedbox || lt.seedboxMatch);
             return (
@@ -1643,8 +1760,12 @@ export function ComposerView({
                   <div className="row-wrap">
                     <CheckCircle2 size={14} style={{ color: 'var(--accent)' }} />
                     <span className="badge green">{lt.fromSeedbox ? `Seedbox (${seedboxLabel})` : 'Local .torrent'}</span>
-                    {!lt.fromSeedbox && lt.seedboxMatch && seedboxOk ? (
-                      <span className="badge green" title={`Already on ${seedboxLabel} (${Math.round(lt.seedboxMatch.progress * 100)}%) — 0 extra disk space needed`}>
+                    {isPartialOnBox ? (
+                      <span className="badge cyan" title={`Partial torrent: ${onBoxCnt} of ${lt.files.length} files are downloaded on ${seedboxLabel}`}>
+                        {onBoxCnt} / {lt.files.length} on box
+                      </span>
+                    ) : !lt.fromSeedbox && lt.seedboxMatch && seedboxOk ? (
+                      <span className="badge green" title={`Already on ${seedboxLabel} (${Math.round(lt.seedboxMatch.progress * 100)}%)`}>
                         On {seedboxLabel} ({Math.round(lt.seedboxMatch.progress * 100)}%)
                       </span>
                     ) : null}
@@ -1735,6 +1856,8 @@ export function ComposerView({
                   seedboxLocked={Boolean(lt.fromSeedbox)}
                   alreadyOnSeedbox={onBox}
                   seedboxReason={sbDec?.reason ?? null}
+                  seedboxExtraDownloadBytes={sbDec?.extraDownloadBytes ?? 0}
+                  seedboxSpaceError={sbDec?.spaceError ?? null}
                   downloadEngine={sbDec?.engine || 'runner'}
                   onDownloadEngineChange={(e) => updateLocalTorrent(lt.id, { engine: e, engineManual: true })}
                   seedboxCleanup={sbDec?.cleanup || 'keep_seeding'}

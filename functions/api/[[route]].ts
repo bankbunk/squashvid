@@ -64,6 +64,7 @@ import {
   setTelegramAuthConfig,
 } from '../_lib/telegram.ts';
 import {
+  annotateFilesWithSeedboxProgress,
   buildRunnerSeedboxPayload,
   deleteSeedboxTorrent,
   extractMagnetInfoHashHex,
@@ -1872,7 +1873,11 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
               const h = it.infoHash || (it.sourceType === 'magnet' ? extractMagnetInfoHashHex(it.normalizedUrl) : null);
               if (!h) return it;
               const match = await findSeedboxTorrentByHash(env, h, 1800);
-              return match ? { ...it, infoHash: h, seedboxMatch: match } : { ...it, infoHash: h };
+              if (!match) return { ...it, infoHash: h };
+              const nextFiles = it.files?.length
+                ? await annotateFilesWithSeedboxProgress(env, h, it.files, 1800)
+                : it.files;
+              return { ...it, infoHash: h, seedboxMatch: match, ...(nextFiles ? { files: nextFiles } : {}) };
             }),
           )
         : rawItems;
@@ -1902,10 +1907,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const infoHash = await computeTorrentInfoHash(parsed);
       const appSettings = await getAppSettings(env);
       const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
-      const [{ files: annotatedFiles, alreadyDoneCount }, seedboxMatch] = await Promise.all([
+      const [{ files: annotatedFilesRaw, alreadyDoneCount }, seedboxMatch] = await Promise.all([
         annotateTorrentFilesWithHistory(env, infoHash, parsed.files),
         checkSeedbox ? findSeedboxTorrentByHash(env, infoHash, 1800) : Promise.resolve(null),
       ]);
+      const annotatedFiles = seedboxMatch
+        ? await annotateFilesWithSeedboxProgress(env, infoHash, annotatedFilesRaw, 2000)
+        : annotatedFilesRaw;
       const id = randomId('insp');
       const safeTorrentUri = `torrent://${id}/${encodeURIComponent(fileName)}`;
       const ts = nowIso();
@@ -2127,6 +2135,10 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           : Promise.resolve({ files: rawFiles, alreadyDoneCount: 0 }),
         checkSb && inspHash ? findSeedboxTorrentByHash(env, inspHash, 1500) : Promise.resolve(null),
       ]);
+      const finalFiles =
+        seedboxMatch && inspHash && histRes.files.length > 0
+          ? await annotateFilesWithSeedboxProgress(env, inspHash, histRes.files, 1800)
+          : histRes.files;
       return withCookie(
         json({
           ok: true,
@@ -2141,7 +2153,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             already_done_count: histRes.alreadyDoneCount,
             seedbox_match: seedboxMatch,
             error_message: row.error_message,
-            files: histRes.files,
+            files: finalFiles,
             created_at: row.created_at,
           },
         }),

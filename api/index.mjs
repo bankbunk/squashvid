@@ -2151,7 +2151,7 @@ async function findSeedboxTorrentByHash(env, infoHash, timeoutMs = 2200) {
     return null;
   }
 }
-function mapQbtFilesToInspected(rootName, qFiles) {
+function mapQbtFilesToInspected(rootName, qFiles, includeProgress = true) {
   const out = [];
   const multi = qFiles.length > 1;
   for (let i = 0; i < qFiles.length; i++) {
@@ -2174,7 +2174,8 @@ function mapQbtFilesToInspected(rootName, qFiles) {
       sizeBytes: Number(f.size || 0),
       isVideo: VIDEO_EXTENSIONS.has(ext),
       ext,
-      progress: typeof f.progress === "number" ? f.progress : void 0
+      ...includeProgress && typeof f.progress === "number" ? { progress: f.progress } : {},
+      ...includeProgress && typeof f.priority === "number" ? { seedboxPriority: f.priority } : {}
     });
   }
   return out;
@@ -2222,6 +2223,50 @@ async function getSeedboxTorrentFiles(env, hash) {
   const torrent = { ...mapRawTorrent(clean, raw), isPrivate };
   const files = mapQbtFilesToInspected(torrent.name, qFiles || []);
   return { torrent, files };
+}
+async function annotateFilesWithSeedboxProgress(env, hash, files, timeoutMs = 2e3) {
+  if (!files.length) return files;
+  const clean = String(hash || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) return files;
+  const cfg = getSeedboxConfig(env);
+  if (!cfg) return files;
+  try {
+    const qFiles = await qbtJson(
+      cfg,
+      `/api/v2/torrents/files?hash=${encodeURIComponent(clean)}`,
+      {},
+      timeoutMs
+    );
+    if (!Array.isArray(qFiles) || !qFiles.length) return files;
+    const byFull = /* @__PURE__ */ new Map();
+    const byStripped = /* @__PURE__ */ new Map();
+    const byIdx1 = /* @__PURE__ */ new Map();
+    for (let i = 0; i < qFiles.length; i++) {
+      const qf = qFiles[i];
+      const idx0 = typeof qf.index === "number" ? qf.index : i;
+      const fullNorm = normalizeRelPath(String(qf.name || ""));
+      const slash = fullNorm.indexOf("/");
+      const strippedNorm = slash > 0 ? fullNorm.slice(slash + 1) : fullNorm;
+      if (fullNorm) byFull.set(fullNorm, qf);
+      if (strippedNorm && !byStripped.has(strippedNorm)) byStripped.set(strippedNorm, qf);
+      byIdx1.set(String(idx0 + 1), qf);
+    }
+    return files.map((f) => {
+      const pNorm = normalizeRelPath(f.path || f.name);
+      const rNorm = normalizeRelPath(f.relPath || "");
+      const pSlash = pNorm.indexOf("/");
+      const pStripped = pSlash > 0 ? pNorm.slice(pSlash + 1) : pNorm;
+      const match = byFull.get(pNorm) || (rNorm ? byFull.get(rNorm) || byStripped.get(rNorm) : void 0) || byStripped.get(pStripped) || byIdx1.get(f.id);
+      if (!match) return f;
+      return {
+        ...f,
+        progress: typeof match.progress === "number" ? match.progress : f.progress,
+        seedboxPriority: typeof match.priority === "number" ? match.priority : f.seedboxPriority
+      };
+    });
+  } catch {
+    return files;
+  }
 }
 async function deleteSeedboxTorrent(env, hash, deleteFiles = true) {
   const clean = String(hash || "").trim().toLowerCase();
@@ -2271,7 +2316,7 @@ async function setQbtFilePrio(cfg, hash, indices0, priority) {
 }
 async function exportAndBuildMagnetResult(cfg, hash, infoRaw, qFiles, isExisting) {
   const title = String(infoRaw.name || "Torrent");
-  const files = mapQbtFilesToInspected(title, qFiles);
+  const files = mapQbtFilesToInspected(title, qFiles, isExisting);
   const totalSizeBytes = files.reduce((a, f) => a + (f.sizeBytes || 0), 0);
   const isPrivate = await detectQbtTorrentPrivate(cfg, hash, infoRaw, 4e3);
   let torrentB64 = null;
@@ -2445,7 +2490,7 @@ async function stageTorrentOnSeedbox(env, params) {
       }
     }
   }
-  const resolveWantedIndices = (qFiles2) => {
+  const resolveWantedIndices = (qFiles2, existingTorrent = false) => {
     const wanted = [];
     const unwanted = [];
     let needsDownload = false;
@@ -2474,7 +2519,7 @@ async function stageTorrentOnSeedbox(env, params) {
     for (const e of entries) {
       let isWanted = false;
       if (!idSet && !normPaths) {
-        isWanted = true;
+        isWanted = existingTorrent ? Number(e.f.progress || 0) >= 0.9999 || Number(e.f.priority ?? 1) > 0 : true;
       } else if (matchedIdxSet) {
         isWanted = matchedIdxSet.has(e.idx0);
       } else if (idSet) {
@@ -2500,11 +2545,36 @@ async function stageTorrentOnSeedbox(env, params) {
       8e3
     ).catch(() => []);
     if (qFiles2.length > 0) {
-      const { wanted, needsDownload } = resolveWantedIndices(qFiles2);
-      const toUpgrade = wanted.filter((idx0) => {
-        const entry = qFiles2.find((f, i) => (typeof f.index === "number" ? f.index : i) === idx0);
-        return entry && Number(entry.priority ?? 1) === 0;
-      });
+      const { wanted, needsDownload } = resolveWantedIndices(qFiles2, true);
+      const qByIdx = /* @__PURE__ */ new Map();
+      for (let i = 0; i < qFiles2.length; i++) {
+        const idx0 = typeof qFiles2[i].index === "number" ? qFiles2[i].index : i;
+        qByIdx.set(idx0, qFiles2[i]);
+      }
+      const toUpgrade = [];
+      let newUpgradeBytes = 0;
+      for (const idx0 of wanted) {
+        const entry = qByIdx.get(idx0);
+        if (!entry) continue;
+        const prog = Math.max(0, Math.min(1, Number(entry.progress || 0)));
+        if (prog < 0.9999 && Number(entry.priority ?? 1) === 0) {
+          toUpgrade.push(idx0);
+          newUpgradeBytes += Math.round(Number(entry.size || 0) * (1 - prog));
+        }
+      }
+      if (newUpgradeBytes > 0) {
+        const health2 = await getSeedboxHealth(env, { timeoutMs: 5e3, settings: params.settings });
+        if (!health2.ok) {
+          throw new Error(health2.error || "Seedbox is offline");
+        }
+        if (typeof health2.effectiveFreeBytes === "number" && newUpgradeBytes > health2.effectiveFreeBytes) {
+          const freeGb = (health2.effectiveFreeBytes / GIB2).toFixed(1);
+          const needGb = (newUpgradeBytes / GIB2).toFixed(1);
+          throw new Error(
+            `Not enough Seedbox free space (${freeGb} GiB safe free < ${needGb} GiB new download). Select already-downloaded files or switch Download to Runner.`
+          );
+        }
+      }
       if (toUpgrade.length > 0) {
         await setQbtFilePrio(cfg, knownHash, toUpgrade, 1);
       }
@@ -7228,7 +7298,9 @@ var onRequest = async (ctx) => {
           const h = it.infoHash || (it.sourceType === "magnet" ? extractMagnetInfoHashHex(it.normalizedUrl) : null);
           if (!h) return it;
           const match = await findSeedboxTorrentByHash(env, h, 1800);
-          return match ? { ...it, infoHash: h, seedboxMatch: match } : { ...it, infoHash: h };
+          if (!match) return { ...it, infoHash: h };
+          const nextFiles = it.files?.length ? await annotateFilesWithSeedboxProgress(env, h, it.files, 1800) : it.files;
+          return { ...it, infoHash: h, seedboxMatch: match, ...nextFiles ? { files: nextFiles } : {} };
         })
       ) : rawItems;
       return withCookie(json({ ok: true, bunkrHealth, items }), slidingCookie);
@@ -7255,10 +7327,11 @@ var onRequest = async (ctx) => {
       const infoHash = await computeTorrentInfoHash(parsed);
       const appSettings = await getAppSettings(env);
       const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
-      const [{ files: annotatedFiles, alreadyDoneCount }, seedboxMatch] = await Promise.all([
+      const [{ files: annotatedFilesRaw, alreadyDoneCount }, seedboxMatch] = await Promise.all([
         annotateTorrentFilesWithHistory(env, infoHash, parsed.files),
         checkSeedbox ? findSeedboxTorrentByHash(env, infoHash, 1800) : Promise.resolve(null)
       ]);
+      const annotatedFiles = seedboxMatch ? await annotateFilesWithSeedboxProgress(env, infoHash, annotatedFilesRaw, 2e3) : annotatedFilesRaw;
       const id = randomId("insp");
       const safeTorrentUri = `torrent://${id}/${encodeURIComponent(fileName)}`;
       const ts = nowIso();
@@ -7435,6 +7508,7 @@ var onRequest = async (ctx) => {
         isTorInsp && row.status === "ready" && rawFiles.length > 0 ? annotateTorrentFilesWithHistory(env, inspHash, rawFiles) : Promise.resolve({ files: rawFiles, alreadyDoneCount: 0 }),
         checkSb && inspHash ? findSeedboxTorrentByHash(env, inspHash, 1500) : Promise.resolve(null)
       ]);
+      const finalFiles = seedboxMatch && inspHash && histRes.files.length > 0 ? await annotateFilesWithSeedboxProgress(env, inspHash, histRes.files, 1800) : histRes.files;
       return withCookie(
         json({
           ok: true,
@@ -7449,7 +7523,7 @@ var onRequest = async (ctx) => {
             already_done_count: histRes.alreadyDoneCount,
             seedbox_match: seedboxMatch,
             error_message: row.error_message,
-            files: histRes.files,
+            files: finalFiles,
             created_at: row.created_at
           }
         }),
