@@ -75,6 +75,7 @@ export interface TorrentFileBrowserProps {
   seedboxRatioLimit?: number | null;
   onSeedboxRatioLimitChange?: (r: number | null) => void;
   defaultPrivateRatio?: number;
+  outputContainer?: string;
 }
 
 function defaultStemForRename(name: string): string {
@@ -152,6 +153,7 @@ export function TorrentFileBrowser({
   seedboxRatioLimit = null,
   onSeedboxRatioLimitChange,
   defaultPrivateRatio = 1,
+  outputContainer = 'mp4',
 }: TorrentFileBrowserProps) {
   const initialPartialOnBox = useMemo(() => {
     const hasProg = files.some((f) => typeof f.progress === 'number');
@@ -417,7 +419,9 @@ export function TorrentFileBrowser({
     const isEd = editingNameKey === rowKey;
     const customVal = (customNames[f.id] || '').trim();
     const isChecked = selectedIds.has(f.id);
-    const displayText = customVal || (useFolders ? baseName : rel);
+    const lockedExt = f.isVideo && !noCompress ? `.${outputContainer}` : (f.ext || '');
+    const cleanStem = customVal ? defaultStemForRename(customVal) : '';
+    const displayText = cleanStem ? `${cleanStem}${lockedExt}` : (useFolders ? baseName : rel);
     const hist = f.history;
 
     return (
@@ -455,11 +459,26 @@ export function TorrentFileBrowser({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === 'Escape') {
                   e.preventDefault();
+                  const cur = (customNames[f.id] || '').trim();
+                  if (cur) onSetCustomName(f.id, defaultStemForRename(cur));
                   onEditingNameKeyChange(null);
                 }
               }}
-              onBlur={() => onEditingNameKeyChange(null)}
+              onBlur={() => {
+                const cur = (customNames[f.id] || '').trim();
+                if (cur) onSetCustomName(f.id, defaultStemForRename(cur));
+                onEditingNameKeyChange(null);
+              }}
             />
+            {lockedExt ? (
+              <span
+                className="badge"
+                style={{ flexShrink: 0 }}
+                title="Extension is locked to prevent accidental changes (change Container under Video tab for .mp4 / .mkv / .webm)"
+              >
+                {lockedExt}
+              </span>
+            ) : null}
             <button
               type="button"
               className="btn btn-ghost btn-xs file-rename-btn"

@@ -284,10 +284,11 @@ export function ComposerView({
   }
 
   async function handleSaveTgRename(id: string) {
+    const cleanStem = tgEditDraft.trim() ? defaultStemForRename(tgEditDraft) : '';
     try {
-      await api.telegramRenameItem(id, tgEditDraft);
+      await api.telegramRenameItem(id, cleanStem);
       setTgInbox((prev) =>
-        prev.map((it) => (it.id === id ? { ...it, custom_name: tgEditDraft.trim() || null } : it)),
+        prev.map((it) => (it.id === id ? { ...it, custom_name: cleanStem || null } : it)),
       );
       setTgEditId(null);
       setTgEditDraft('');
@@ -1419,6 +1420,11 @@ export function ComposerView({
           <div className="panel-body stack-sm">
             {tgInbox.map((it) => {
               const isEd = tgEditId === it.id;
+              const origExtMatch = it.title.match(/(\.[a-z0-9]{2,5})$/i);
+              const origExt = origExtMatch ? origExtMatch[1].toLowerCase() : '';
+              const isArchiveOrAudio = /\.(zip|7z|rar|tar|gz|mp3|m4a|opus|flac|wav|aac|ogg)$/i.test(origExt);
+              const lockedExt = isArchiveOrAudio ? origExt : `.${state.config.container}`;
+              const stemPlaceholder = defaultStemForRename(it.title);
               return (
                 <div key={it.id} className="pf-item" style={{ padding: '7px 10px' }}>
                   <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -1437,7 +1443,8 @@ export function ComposerView({
                             className="input mono"
                             style={{ height: 26, fontSize: 11.5, flex: 1 }}
                             value={tgEditDraft}
-                            placeholder={it.title}
+                            placeholder={stemPlaceholder}
+                            aria-label={`Rename ${it.title}`}
                             autoFocus
                             onChange={(e) => setTgEditDraft(e.target.value)}
                             onKeyDown={(e) => {
@@ -1445,6 +1452,13 @@ export function ComposerView({
                               if (e.key === 'Escape') setTgEditId(null);
                             }}
                           />
+                          <span
+                            className="badge"
+                            style={{ flexShrink: 0 }}
+                            title="Extension is locked to prevent accidental changes (change Container under Video tab if you want .mp4 / .mkv / .webm)"
+                          >
+                            {lockedExt}
+                          </span>
                           <button type="button" className="btn btn-xs btn-primary" onClick={() => void handleSaveTgRename(it.id)}>
                             <Check size={11} />
                           </button>
@@ -1456,7 +1470,10 @@ export function ComposerView({
                         <div className="mono" style={{ fontSize: 12, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={it.title}>
                           {it.custom_name ? (
                             <>
-                              <strong>{it.custom_name}</strong>{' '}
+                              <strong style={{ color: 'var(--accent-bright)' }}>
+                                {defaultStemForRename(it.custom_name)}
+                                {lockedExt}
+                              </strong>{' '}
                               <span style={{ color: 'var(--text-3)', fontSize: 11 }}>({it.title})</span>
                             </>
                           ) : (
@@ -1470,10 +1487,10 @@ export function ComposerView({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          title="Rename output file"
+                          title="Rename output file (stem only — extension stays locked)"
                           onClick={() => {
                             setTgEditId(it.id);
-                            setTgEditDraft(it.custom_name || '');
+                            setTgEditDraft(it.custom_name ? defaultStemForRename(it.custom_name) : stemPlaceholder);
                           }}
                         >
                           <Pencil size={10} />
@@ -1906,6 +1923,7 @@ export function ComposerView({
                           seedboxRatioLimit={uo.ratioLimit ?? null}
                           onSeedboxRatioLimitChange={(r) => updateUrlTorrentOpts(pf.normalizedUrl, { ratioLimit: r })}
                           defaultPrivateRatio={appSettings.seedboxPrivateMaxRatio}
+                          outputContainer={state.config.container}
                         />
                       );
                     })() : null}
@@ -2054,6 +2072,7 @@ export function ComposerView({
                   seedboxRatioLimit={lt.ratioLimit ?? null}
                   onSeedboxRatioLimitChange={(r) => updateLocalTorrent(lt.id, { ratioLimit: r })}
                   defaultPrivateRatio={appSettings.seedboxPrivateMaxRatio}
+                  outputContainer={state.config.container}
                 />
               </div>
             );
