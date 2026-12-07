@@ -24,6 +24,18 @@ export function fmtDuration(sec?: number | null): string {
   return `${r}s`;
 }
 
+/** Video-style clock: 45:12 or 1:05:12 (used for media duration, not for elapsed/ETA). */
+export function fmtClock(sec?: number | null): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec) || sec <= 0) return '';
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const mm = String(m).padStart(2, '0');
+  const rr = String(r).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${rr}` : `${m}:${rr}`;
+}
+
 export function fmtRelativeTime(iso?: string | null): string {
   if (!iso) return '—';
   const ts = new Date(iso).getTime();

@@ -208,6 +208,7 @@ input[type='checkbox'][switch]:focus-visible{outline:2px solid var(--accent-brig
 .job-title-ext{flex-shrink:0;color:var(--text-3);opacity:0.6;transition:color var(--t-fast),opacity var(--t-fast)}
 .job-title-link:hover .job-title-ext{color:var(--accent-bright);opacity:1}
 .job-url{font-family:var(--font-mono);font-size:11px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.job-meta{font-size:11.5px;color:var(--text-2);overflow-wrap:anywhere;margin-top:2px}
 .out-file-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm)}
 .out-files-scroll{max-height:340px;overflow-y:auto;padding-right:4px}
 .out-files-toggle{align-self:flex-start;color:var(--text-2);font-family:var(--font-mono);font-size:11px;border:1px solid var(--border);background:var(--bg-input)}

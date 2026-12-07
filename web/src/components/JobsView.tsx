@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import type { BunkrAlbum, DashboardStats, DeliveryMode, JobRecord, JobStatus } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
-import { copyToClipboard, fmtBytes, fmtDuration, fmtRelativeTime, fmtSourceDisplay, sourceLabel } from '../lib/format.ts';
+import { copyToClipboard, fmtBytes, fmtClock, fmtDuration, fmtRelativeTime, fmtSourceDisplay, sourceLabel } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
 import { PreviewLightbox } from './PreviewLightbox.tsx';
 
@@ -638,6 +638,43 @@ export function JobsView({
             const skipAlreadyRequested = Boolean(job.config?.skipEncodeRequested);
 
             const isSelected = active && selectedIds.has(job.id);
+            const isTorrentSrc = job.source_type === 'torrent' || job.source_type === 'magnet';
+            const routeName = isTorrentSrc
+              ? job.output_info?.torrentRoute ||
+                (job.config?.torrentEngine === 'seedbox' ? 'Seedbox' : job.config?.torrentWarp !== false ? 'WARP' : 'Direct')
+              : '';
+            const sourceText = routeName && routeName !== 'Direct' ? `${sourceLabel(job.source_type)} · ${routeName}` : sourceLabel(job.source_type);
+            const isTgSource = job.source_type === 'telegram';
+            const destText =
+              job.destination === 'github_release'
+                ? 'GitHub Release fallback'
+                : job.destination === 'both'
+                  ? 'Bunkr + Telegram'
+                  : job.destination === 'telegram' && !isTgSource
+                    ? '→ Telegram'
+                    : '';
+            const fileCount = Math.max(1, job.total_files_count || 1);
+            const infoH = job.input_info?.height || 0;
+            const infoFps = job.input_info?.fps ? Math.round(job.input_info.fps) : 0;
+            const metaParts = [
+              fileCount > 1 ? `${fileCount} files` : '',
+              job.input_info?.codec ? job.input_info.codec : '',
+              infoH ? `${infoH}p${infoFps ? ` ${infoFps}fps` : ''}` : '',
+              job.duration_sec ? `${fmtClock(job.duration_sec)}${fileCount > 1 ? ' total' : ''}` : '',
+              job.input_size_bytes ? fmtBytes(job.input_size_bytes, job.status === 'completed' ? 2 : 1) : '',
+            ].filter(Boolean);
+            const showSourceLine = /^https?:\/\//i.test(job.source_url || '');
+            const isSeedboxStage = /^Giga-Rapid:/i.test(job.stage_label || '');
+            const stageText = (job.stage_label || '').replace(/^(Encoding[^(]*?)\s*\(\d+%\)\s*$/, fileCount > 1 ? '$&' : '$1');
+            const speedText = (job.speed_text || '').replace(isSeedboxStage ? /\s*·\s*Giga-Rapid\s*$/i : /$^/, '');
+            const etaClock =
+              job.eta_sec && job.eta_sec > 0
+                ? new Date(Date.now() + job.eta_sec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                : '';
+            const estPct =
+              job.probe_est && job.input_size_bytes && job.input_size_bytes > 0 && job.probe_est.estSizeBytes > 0
+                ? Math.round((1 - job.probe_est.estSizeBytes / job.input_size_bytes) * 100)
+                : null;
             const staleMin =
               active && job.updated_at ? Math.floor((Date.now() - Date.parse(job.updated_at)) / 60_000) : 0;
 
@@ -720,7 +757,16 @@ export function JobsView({
                       ) : (
                         <span className="badge">cancelled</span>
                       )}
-                      <span className="badge">{sourceLabel(job.source_type)}</span>
+                       <span
+                         className="badge"
+                         title={
+                           routeName
+                             ? `Torrent route: ${routeName === 'Seedbox' ? 'Seedbox (unmetered exempt pull)' : routeName === 'WARP' ? 'Cloudflare WARP (isolated inside runner)' : routeName}`
+                             : undefined
+                         }
+                       >
+                         {sourceText}
+                       </span>
                       {job.config?.torrentNoCompress ? (
                         <>
                           <span className="badge amber" title="Direct Leech: uploaded raw without FFmpeg compression">Direct Leech</span>
@@ -731,23 +777,7 @@ export function JobsView({
                       ) : skipAlreadyRequested && active ? (
                         <span className="badge amber" title="Compression will be skipped and the raw file uploaded directly">Sending Raw</span>
                       ) : null}
-                      {(job.source_type === 'torrent' || job.source_type === 'magnet') &&
-                      (job.output_info?.torrentRoute
-                        ? job.output_info.torrentRoute !== 'Direct'
-                        : job.config?.torrentEngine === 'seedbox' || job.config?.torrentWarp !== false) ? (
-                        <span
-                          className="badge cyan"
-                          title={`Torrent route: ${
-                            job.output_info?.torrentRoute ||
-                            (job.config?.torrentEngine === 'seedbox'
-                              ? 'Seedbox (unmetered exempt pull)'
-                              : 'Cloudflare WARP (isolated inside runner)')
-                          }`}
-                        >
-                          {job.output_info?.torrentRoute ||
-                            (job.config?.torrentEngine === 'seedbox' ? 'Seedbox' : 'WARP')}
-                        </span>
-                      ) : null}
+
                       {active && job.config?.seedboxDeferred && !job.gh_run_id ? (
                         <span
                           className="badge"
@@ -756,7 +786,7 @@ export function JobsView({
                           Runner auto-starts at 100%
                         </span>
                       ) : null}
-                      {typeof job.output_info?.torrentUploadedBytes === 'number' ? (() => {
+                      {typeof job.output_info?.torrentUploadedBytes === 'number' && job.output_info.torrentUploadedBytes > 0 ? (() => {
                         const upB = job.output_info.torrentUploadedBytes;
                         const ratio = typeof job.output_info.torrentRatio === 'number' ? job.output_info.torrentRatio : 0;
                         const seedSec = typeof job.output_info.torrentSeedingSec === 'number' ? job.output_info.torrentSeedingSec : 0;
@@ -774,20 +804,19 @@ export function JobsView({
                           </span>
                         );
                       })() : null}
-                      {!job.config?.torrentNoCompress ? <span className="badge">{job.preset_name}</span> : null}
-                      {job.runner_cores ? <span className="badge">{job.runner_cores}c</span> : null}
+                       {!job.config?.torrentNoCompress ? (
+                         <span className="badge" title={job.runner_cores ? `${job.preset_name} · ${job.runner_cores}-core runner` : job.preset_name}>
+                           {job.preset_name}
+                         </span>
+                       ) : null}
                       {job.disk_cleaned ? (
                         <span className="badge amber">
                           <HardDrive size={10} /> disk cleaned
                         </span>
                       ) : null}
-                      {job.destination === 'github_release' ? (
-                        <span className="badge amber">GitHub Release fallback</span>
-                      ) : job.destination === 'telegram' ? (
-                        <span className="badge cyan">Telegram DM</span>
-                      ) : job.destination === 'both' ? (
-                        <span className="badge cyan">Bunkr + Telegram</span>
-                      ) : null}
+                       {destText ? (
+                         <span className={`badge ${job.destination === 'github_release' ? 'amber' : 'cyan'}`}>{destText}</span>
+                       ) : null}
                       <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
                         {fmtRelativeTime(job.created_at)}
                         {job.gh_duration_sec ? ` · ran ${fmtDuration(job.gh_duration_sec)}` : ''}
@@ -807,7 +836,14 @@ export function JobsView({
                     ) : (
                       <div className="job-title">{job.title}</div>
                     )}
-                    <div className="job-url" title={fmtSourceDisplay(job.source_url)}>{fmtSourceDisplay(job.source_url)}</div>
+                    {metaParts.length > 0 ? (
+                     <div className="job-meta mono" title={`Source: ${fmtSourceDisplay(job.source_url)}`}>
+                       {metaParts.join(' · ')}
+                     </div>
+                     ) : null}
+                     {showSourceLine ? (
+                       <div className="job-url" title={fmtSourceDisplay(job.source_url)}>{fmtSourceDisplay(job.source_url)}</div>
+                     ) : null}
                   </div>
 
                   {/* Action Buttons */}
@@ -961,7 +997,7 @@ export function JobsView({
                     </div>
                     <div className="row-between mono" style={{ fontSize: 11.5, color: 'var(--text-2)', flexWrap: 'wrap', gap: 8 }}>
                       <span>
-                        <strong style={{ color: 'var(--cyan)' }}>{job.progress_pct.toFixed(1)}%</strong> · {job.stage_label}
+                        <strong style={{ color: 'var(--cyan)' }}>{job.progress_pct.toFixed(1)}%</strong> · {stageText}
                         {staleMin >= 3 ? (
                           <span style={{ color: '#fbbf24', marginLeft: 8 }} title="No heartbeat received recently — click Refresh to sync with GitHub Actions">
                             · updated {staleMin}m ago
@@ -969,17 +1005,18 @@ export function JobsView({
                         ) : null}
                       </span>
                       <span className="row" style={{ gap: 10 }}>
-                        {job.speed_text ? <span>{job.speed_text}</span> : null}
-                        {job.eta_sec !== null && job.eta_sec !== undefined ? (
-                          <span>ETA {fmtDuration(job.eta_sec)}</span>
-                        ) : null}
-                        {job.input_size_bytes ? <span>in {fmtBytes(job.input_size_bytes)}</span> : null}
+{speedText ? <span>{speedText}</span> : null}
+{job.eta_sec !== null && job.eta_sec !== undefined && job.eta_sec > 0 ? (
+  <span title={etaClock ? `Expected finish ~${etaClock}` : undefined}>
+    ETA {fmtDuration(job.eta_sec)}{etaClock ? ` · ~${etaClock}` : ''}
+  </span>
+) : null}
                       </span>
                     </div>
                     {job.probe_est && job.probe_est.estTimeSec > 0 ? (
                       <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                        8s probe: {job.probe_est.sampleSpeed}x ({job.probe_est.sampleFps} fps) · est{' '}
-                        {fmtDuration(job.probe_est.estTimeSec)} · est output {fmtBytes(job.probe_est.estSizeBytes)}
+Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
+{estPct !== null && estPct > 0 ? ` (−${estPct}%)` : ''} · total ~{fmtDuration(job.probe_est.estTimeSec)}
                         {job.probe_est.adjustedPreset ? ` · auto-preset → ${job.probe_est.adjustedPreset}` : ''}
                       </div>
                     ) : null}
@@ -1001,12 +1038,9 @@ export function JobsView({
                         ) : null}
                       </span>
                       <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                        {job.input_info?.codec ? `${job.input_info.codec} ${job.input_info.height || ''}p` : ''}
-                        {job.input_info?.codec && job.output_info?.codec ? ' → ' : ''}
-                        {job.output_info?.codec
-                          ? `${job.output_info.codec} ${job.output_info.height || ''}p @ ${job.output_info.bitrateKbps || '?'}k`
-                          : ''}
-                        {job.duration_sec ? ` · ${fmtDuration(job.duration_sec)}` : ''}
+{job.output_info?.codec
+? `→ ${job.output_info.codec} ${job.output_info.height || ''}p @ ${job.output_info.bitrateKbps || '?'}k`
+: ''}
                       </span>
                     </div>
                     <div className="bar-track" title={`Output is ${outRatioPct.toFixed(1)}% of original size`}>
