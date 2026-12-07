@@ -1611,7 +1611,19 @@ export async function stageTorrentOnSeedbox(
       if (params.wantedIds1Based || (params.wantedRelPaths && params.wantedRelPaths.size > 0)) {
         fd.append('stopCondition', 'MetadataReceived');
       }
-      fd.append('urls', params.sourceUrl.trim());
+      let addUrl = params.sourceUrl.trim();
+      // For bare/trackerless PUBLIC magnets added without prior inspect, attach public trackers so metadata resolves even with DHT OFF
+      if (initialIsPublic && !params.isPrivateHint && addUrl.toLowerCase().startsWith('magnet:')) {
+        const curTrs = extractMagnetTrackers(addUrl);
+        if (curTrs.length < 2) {
+          const curSet = new Set(curTrs.map((t) => t.toLowerCase()));
+          const extra = PUBLIC_TRACKERS_SEEDBOX.filter((t) => !curSet.has(t.toLowerCase()))
+            .map((t) => `&tr=${encodeURIComponent(t)}`)
+            .join('');
+          addUrl = `${addUrl}${extra}`;
+        }
+      }
+      fd.append('urls', addUrl);
     }
     return fd;
   };
