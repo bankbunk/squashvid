@@ -75,7 +75,6 @@ export interface TorrentFileBrowserProps {
   seedboxRatioLimit?: number | null;
   onSeedboxRatioLimitChange?: (r: number | null) => void;
   defaultPrivateRatio?: number;
-  outputContainer?: string;
 }
 
 function defaultStemForRename(name: string): string {
@@ -153,7 +152,6 @@ export function TorrentFileBrowser({
   seedboxRatioLimit = null,
   onSeedboxRatioLimitChange,
   defaultPrivateRatio = 1,
-  outputContainer = 'mp4',
 }: TorrentFileBrowserProps) {
   const initialPartialOnBox = useMemo(() => {
     const hasProg = files.some((f) => typeof f.progress === 'number');
@@ -419,9 +417,9 @@ export function TorrentFileBrowser({
     const isEd = editingNameKey === rowKey;
     const customVal = (customNames[f.id] || '').trim();
     const isChecked = selectedIds.has(f.id);
-    const lockedExt = f.isVideo && !noCompress ? `.${outputContainer}` : (f.ext || '');
+    const lockedExt = f.ext || '';
     const cleanStem = customVal ? defaultStemForRename(customVal) : '';
-    const displayText = cleanStem ? `${cleanStem}${lockedExt}` : (useFolders ? baseName : rel);
+    const displayText = cleanStem || (useFolders ? baseName : rel);
     const hist = f.history;
 
     return (
@@ -474,7 +472,7 @@ export function TorrentFileBrowser({
               <span
                 className="badge"
                 style={{ flexShrink: 0 }}
-                title="Extension is locked to prevent accidental changes (change Container under Video tab for .mp4 / .mkv / .webm)"
+                title="Original file extension stays locked while renaming"
               >
                 {lockedExt}
               </span>

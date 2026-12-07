@@ -848,9 +848,16 @@ export function ComposerView({
     return trimmed;
   }
 
-  function formatOutputPreview(custom: string, fallbackExt: string): string {
-    const stem = defaultStemForRename(custom);
-    return `${stem}.${fallbackExt}`;
+  function extractKnownExt(name: string): string {
+    const trimmed = name.trim();
+    const dot = trimmed.lastIndexOf('.');
+    if (dot > 0) {
+      const ext = trimmed.slice(dot).toLowerCase();
+      if (/^\.(mp4|m4v|mkv|webm|mov|avi|wmv|flv|ts|m2ts|mts|mpg|mpeg|m4a|opus|ogg|flac|mp3|wav|aac|zip|7z|rar|jpg|jpeg|png|webp)$/.test(ext)) {
+        return ext;
+      }
+    }
+    return '';
   }
 
   // Cumulative Seedbox space allocation across all queued torrents (prevents overcommitting 125 GiB disk!)
@@ -1420,10 +1427,7 @@ export function ComposerView({
           <div className="panel-body stack-sm">
             {tgInbox.map((it) => {
               const isEd = tgEditId === it.id;
-              const origExtMatch = it.title.match(/(\.[a-z0-9]{2,5})$/i);
-              const origExt = origExtMatch ? origExtMatch[1].toLowerCase() : '';
-              const isArchiveOrAudio = /\.(zip|7z|rar|tar|gz|mp3|m4a|opus|flac|wav|aac|ogg)$/i.test(origExt);
-              const lockedExt = isArchiveOrAudio ? origExt : `.${state.config.container}`;
+              const origExt = extractKnownExt(it.title);
               const stemPlaceholder = defaultStemForRename(it.title);
               return (
                 <div key={it.id} className="pf-item" style={{ padding: '7px 10px' }}>
@@ -1452,13 +1456,15 @@ export function ComposerView({
                               if (e.key === 'Escape') setTgEditId(null);
                             }}
                           />
-                          <span
-                            className="badge"
-                            style={{ flexShrink: 0 }}
-                            title="Extension is locked to prevent accidental changes (change Container under Video tab if you want .mp4 / .mkv / .webm)"
-                          >
-                            {lockedExt}
-                          </span>
+                          {origExt ? (
+                            <span
+                              className="badge"
+                              style={{ flexShrink: 0 }}
+                              title="File extension stays locked while renaming the filename stem"
+                            >
+                              {origExt}
+                            </span>
+                          ) : null}
                           <button type="button" className="btn btn-xs btn-primary" onClick={() => void handleSaveTgRename(it.id)}>
                             <Check size={11} />
                           </button>
@@ -1470,10 +1476,7 @@ export function ComposerView({
                         <div className="mono" style={{ fontSize: 12, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={it.title}>
                           {it.custom_name ? (
                             <>
-                              <strong style={{ color: 'var(--accent-bright)' }}>
-                                {defaultStemForRename(it.custom_name)}
-                                {lockedExt}
-                              </strong>{' '}
+                              <strong>{defaultStemForRename(it.custom_name)}</strong>{' '}
                               <span style={{ color: 'var(--text-3)', fontSize: 11 }}>({it.title})</span>
                             </>
                           ) : (
@@ -1686,14 +1689,22 @@ export function ComposerView({
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' || e.key === 'Escape') {
                                   e.preventDefault();
+                                  const cur = (customNameByUrl[pf.normalizedUrl] || '').trim();
+                                  if (cur) setCustomNameByUrl((prev) => ({ ...prev, [pf.normalizedUrl]: defaultStemForRename(cur) }));
                                   setEditingNameKey(null);
                                 }
                               }}
-                              onBlur={() => setEditingNameKey(null)}
+                              onBlur={() => {
+                                const cur = (customNameByUrl[pf.normalizedUrl] || '').trim();
+                                if (cur) setCustomNameByUrl((prev) => ({ ...prev, [pf.normalizedUrl]: defaultStemForRename(cur) }));
+                                setEditingNameKey(null);
+                              }}
                             />
-                            <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                              .{state.config.container}
-                            </span>
+                            {extractKnownExt(pf.filename || '') ? (
+                              <span className="badge" style={{ flexShrink: 0 }} title="File extension stays locked while renaming">
+                                {extractKnownExt(pf.filename || '')}
+                              </span>
+                            ) : null}
                             <button
                               type="button"
                               className="btn btn-xs btn-ghost file-rename-btn"
@@ -1721,12 +1732,12 @@ export function ComposerView({
                               }}
                               title={
                                 !(pickerFiles && pickerFiles.length > 0) && customNameByUrl[pf.normalizedUrl]?.trim()
-                                  ? `Output: ${formatOutputPreview(customNameByUrl[pf.normalizedUrl], state.config.container)} (original: ${pf.filename || pf.normalizedUrl})`
+                                  ? `Renamed: ${defaultStemForRename(customNameByUrl[pf.normalizedUrl])} (original: ${pf.filename || pf.normalizedUrl})`
                                   : pf.filename || pf.normalizedUrl
                               }
                             >
                               {!(pickerFiles && pickerFiles.length > 0) && customNameByUrl[pf.normalizedUrl]?.trim()
-                                ? formatOutputPreview(customNameByUrl[pf.normalizedUrl], state.config.container)
+                                ? defaultStemForRename(customNameByUrl[pf.normalizedUrl])
                                 : rem?.status === 'ready'
                                   ? rem.title
                                   : pf.filename || pf.normalizedUrl}
@@ -1923,7 +1934,6 @@ export function ComposerView({
                           seedboxRatioLimit={uo.ratioLimit ?? null}
                           onSeedboxRatioLimitChange={(r) => updateUrlTorrentOpts(pf.normalizedUrl, { ratioLimit: r })}
                           defaultPrivateRatio={appSettings.seedboxPrivateMaxRatio}
-                          outputContainer={state.config.container}
                         />
                       );
                     })() : null}
@@ -2072,7 +2082,6 @@ export function ComposerView({
                   seedboxRatioLimit={lt.ratioLimit ?? null}
                   onSeedboxRatioLimitChange={(r) => updateLocalTorrent(lt.id, { ratioLimit: r })}
                   defaultPrivateRatio={appSettings.seedboxPrivateMaxRatio}
-                  outputContainer={state.config.container}
                 />
               </div>
             );
