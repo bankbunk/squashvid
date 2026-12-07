@@ -23,6 +23,8 @@ import tempfile
 import time
 from typing import Any
 
+from crypto_util import is_public_repo
+
 FULL_COLS = 4
 FULL_ROWS = 3
 FULL_FRAMES = FULL_COLS * FULL_ROWS  # 12 frames
@@ -449,7 +451,8 @@ def generate_video_collage(
             "height": full_h,
         }
     except Exception as exc:
-        print(f"[preview] collage generation skipped: {exc}", flush=True)
+        err_info = exc.__class__.__name__ if is_public_repo() else str(exc)
+        print(f"[preview] collage generation skipped ({err_info})", flush=True)
         return None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

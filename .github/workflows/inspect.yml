@@ -41,4 +41,5 @@ jobs:
           WEBHOOK_BASE_URL: ${{ secrets.WEBHOOK_BASE_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           PAYLOAD_SECRET: ${{ secrets.PAYLOAD_SECRET }}
+          REPO_IS_PRIVATE: ${{ github.event.repository.private }}
         run: python -u runner/main.py --mode inspect --job-id "${{ inputs.inspection_id }}"

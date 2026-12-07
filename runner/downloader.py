@@ -116,6 +116,10 @@ def _ensure_apt_tool(binary: str, package: str) -> None:
     print(f"[deps] installing {package} on demand...", flush=True)
     subprocess.run(
         ["bash", "-c", f"sudo apt-get update -qq && sudo apt-get install -y -qq {package}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
         check=True,
     )
 
@@ -682,7 +686,13 @@ def resolve_torrent_metadata(
             "--console-log-level=warn",
             url,
         ]
-        subprocess.run(cmd, check=False, timeout=timeout_sec + 30)
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout_sec + 30,
+        )
         for name in os.listdir(out_dir):
             if name.lower().endswith(".torrent"):
                 return os.path.join(out_dir, name)

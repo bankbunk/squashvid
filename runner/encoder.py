@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable
 
 from bunkr import BUNKR_SAFE_MAX_BYTES, sanitize_filename
+from crypto_util import is_public_repo, mask_path
 
 X26X_PRESETS = [
     "ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -903,13 +904,30 @@ def enforce_size_limit(
         split_dir = os.path.join(out_dir, subdir)
         os.makedirs(split_dir, exist_ok=True)
         zip_target = os.path.join(split_dir, f"{stem}.zip")
+        mask_path(output_path)
+        mask_path(zip_target)
         try:
-            subprocess.run(["zip", "-0", "-j", "-s", f"{part_mib}m", zip_target, output_path], check=True)
+            subprocess.run(
+                ["zip", "-0", "-q", "-j", "-s", f"{part_mib}m", zip_target, output_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                check=True,
+            )
         except Exception as z_exc:
             shutil.rmtree(split_dir, ignore_errors=True)
             os.makedirs(split_dir, exist_ok=True)
-            print(f"[size-guard] zip split failed ({z_exc}); falling back to 7z stored split zip", flush=True)
-            subprocess.run(["7z", "a", "-tzip", "-mx=0", f"-v{part_mib}m", zip_target, output_path], check=True)
+            z_info = z_exc.__class__.__name__ if is_public_repo() else str(z_exc)
+            print(f"[size-guard] zip split failed ({z_info}); falling back to 7z stored split zip", flush=True)
+            subprocess.run(
+                ["7z", "a", "-tzip", "-mx=0", f"-v{part_mib}m", zip_target, output_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                check=True,
+            )
         if delete_source:
             os.remove(output_path)
         return sorted(
@@ -941,7 +959,14 @@ def enforce_size_limit(
             "-reset_timestamps", "1",
             pattern,
         ]
-        subprocess.run(cmd, check=True)
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            check=True,
+        )
         parts = sorted(os.path.join(part_dir, f) for f in os.listdir(part_dir) if os.path.isfile(os.path.join(part_dir, f)))
         if parts and all(os.path.getsize(p) <= bunkr_max_bytes for p in parts):
             if delete_source:

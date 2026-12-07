@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 import requests
 
-from crypto_util import mask_value
+from crypto_util import mask_path, mask_url, mask_value
 
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".m4v",
@@ -206,12 +206,17 @@ def parse_torrent_file(torrent_path: str) -> dict[str, Any]:
 
 
 def extract_and_mask_torrent_secrets(meta: dict[str, Any]) -> list[str]:
-    """Register all tracker URLs & passkeys with GitHub Actions ::add-mask:: and return values to scrub."""
+    """Register tracker URLs, passkeys, torrent title, infohash, and file names with ::add-mask::."""
     secrets: list[str] = []
+    mask_value(meta.get("name"))
+    mask_value(meta.get("info_hash"))
+    for f in (meta.get("files") or [])[:250]:
+        if isinstance(f, dict):
+            mask_path(f.get("path") or f.get("name"))
     for tr in meta.get("trackers") or []:
         if not tr:
             continue
-        mask_value(tr)
+        mask_url(tr)
         secrets.append(tr)
         try:
             parsed = urllib.parse.urlparse(tr)

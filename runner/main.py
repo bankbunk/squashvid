@@ -16,7 +16,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bunkr import BUNKR_SAFE_MAX_BYTES, BunkrClient, sanitize_filename
-from crypto_util import mask_value
+from crypto_util import is_public_repo, mask_path, mask_url, mask_value
 from disk import ensure_space
 from downloader import (
     detect_source_type,
@@ -116,20 +116,51 @@ def _bundle_files_zip(
         zip_cmd.extend(["-s", f"{part_mib}m"])
     try:
         if rel_cwd and rels:
-            subprocess.run([*zip_cmd, zip_target, *rels], cwd=rel_cwd, check=True)
+            subprocess.run(
+                [*zip_cmd, zip_target, *rels],
+                cwd=rel_cwd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                check=True,
+            )
         else:
-            subprocess.run([*zip_cmd, "-j", zip_target, *valid_files], check=True)
+            subprocess.run(
+                [*zip_cmd, "-j", zip_target, *valid_files],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                check=True,
+            )
     except Exception as z_exc:
         shutil.rmtree(zip_dir, ignore_errors=True)
         os.makedirs(zip_dir, exist_ok=True)
-        print(f"[zip] zip pack failed ({z_exc}); falling back to 7z stored split zip", flush=True)
+        z_info = z_exc.__class__.__name__ if is_public_repo() else str(z_exc)
+        print(f"[zip] zip pack failed ({z_info}); falling back to 7z stored split zip", flush=True)
         sz_cmd = ["7z", "a", "-tzip", "-mx=0"]
         if needs_split:
             sz_cmd.append(f"-v{part_mib}m")
         if rel_cwd and rels:
-            subprocess.run([*sz_cmd, zip_target, *rels], cwd=rel_cwd, check=True)
+            subprocess.run(
+                [*sz_cmd, zip_target, *rels],
+                cwd=rel_cwd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                check=True,
+            )
         else:
-            subprocess.run([*sz_cmd, zip_target, *valid_files], check=True)
+            subprocess.run(
+                [*sz_cmd, zip_target, *valid_files],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                check=True,
+            )
 
     return sorted(
         os.path.join(zip_dir, f)
@@ -204,7 +235,7 @@ def run_inspect(job_id: str, client: WebhookClient) -> int:
         payload = client.fetch_job_payload(kind="inspect")
         url = (payload.get("source_url") or "").strip()
         cookies_text = payload.get("cookies")
-        mask_value(url)
+        mask_url(url)
         mask_value(cookies_text)
 
         result = inspect_source(
@@ -214,12 +245,25 @@ def run_inspect(job_id: str, client: WebhookClient) -> int:
             config=payload.get("config") or {},
             cookies_text=cookies_text,
         )
+        mask_value(result.get("title"))
+        for f in (result.get("files") or [])[:250]:
+            if isinstance(f, dict):
+                mask_path(f.get("path") or f.get("name") or f.get("title"))
         client.complete_inspection({"status": "ready", **result})
         print(f"[inspect] completed: {len(result.get('files') or [])} item(s)", flush=True)
         return 0
     except Exception as exc:
         err = str(exc)[:600]
-        print(f"[inspect] failed: {err}", flush=True)
+        try:
+            from torrent_io import scrub_tracker_secrets
+
+            err = scrub_tracker_secrets(err)
+        except Exception:
+            pass
+        if is_public_repo():
+            print(f"[inspect] failed ({exc.__class__.__name__}); details sent to dashboard.", flush=True)
+        else:
+            print(f"[inspect] failed: {err}", flush=True)
         client.complete_inspection({"status": "failed", "error_message": err})
         return 1
     finally:
@@ -268,20 +312,20 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         # Mask sensitive inputs from logs (safe on public repos)
         mask_value(os.environ.get("GOFILE_TOKEN"))
         get_telegram_env()  # masks TG_API_ID, TG_API_HASH, TG_BOT_TOKEN, TG_OWNER_ID
-        mask_value(url)
+        mask_url(url)
         mask_value(cookies_text)
-        mask_value(config.get("referer"))
+        mask_url(config.get("referer"))
         mask_value(job_title)
         mask_value(album_name)
-        mask_value(album_url)
+        mask_url(album_url)
         mask_value(config.get("customName"))
         if tg_meta:
             mask_value(str(tg_meta.get("chatId") or ""))
             mask_value(str(tg_meta.get("fileId") or ""))
-            mask_value(str(tg_meta.get("fileName") or ""))
+            mask_path(str(tg_meta.get("fileName") or ""))
         for _fk, _fv in file_names_map.items():
-            mask_value(str(_fk))
-            mask_value(str(_fv))
+            mask_path(str(_fk))
+            mask_path(str(_fv))
 
         cfg_override = str(config.get("sourceOverride") or "").strip()
         effective_override = cfg_override if (cfg_override and cfg_override != "auto") else (payload.get("source_type") or "auto")
@@ -448,7 +492,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         preview_uploaded = True
                         print("[preview] collage uploaded to dashboard", flush=True)
             except Exception as p_exc:
-                print(f"[preview] ignored preview error: {p_exc}", flush=True)
+                p_info = p_exc.__class__.__name__ if is_public_repo() else str(p_exc)
+                print(f"[preview] ignored preview error ({p_info})", flush=True)
 
         def _apply_skip_encode_delivery(delivery_override: str | None) -> None:
             nonlocal delivery, used_destination, wants_bunkr, wants_telegram
@@ -658,7 +703,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 idx = global_item_counter
                 total_items = max(total_planned_items, idx)
                 orig_name = os.path.basename(src_path)
-                mask_value(orig_name)
+                mask_path(src_path)
                 in_size = os.path.getsize(src_path)
                 mapped_name = _lookup_custom_file_name(file_names_map, orig_name)
                 disambig_name = disambig_map.get(os.path.abspath(src_path))
@@ -1093,7 +1138,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                 raise
 
                     assert up_result is not None
-                    mask_value(up_result["url"])
+                    mask_url(up_result["url"])
+                    mask_path(up_result.get("name"))
                     uploaded_records.append({
                         "file_name": up_result["name"],
                         "original_name": orig_name,
@@ -1398,6 +1444,7 @@ def main() -> int:
     if not base_url or not webhook_secret or not payload_secret:
         print("FATAL: Missing WEBHOOK_BASE_URL, WEBHOOK_SECRET, or PAYLOAD_SECRET", file=sys.stderr)
         return 2
+    mask_url(base_url)
 
     run_id_raw = os.environ.get("GITHUB_RUN_ID", "")
     run_id = int(run_id_raw) if run_id_raw.isdigit() else None

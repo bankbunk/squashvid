@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from crypto_util import decrypt_payload, encrypt_payload, hmac_sign
+from crypto_util import decrypt_payload, encrypt_payload, hmac_sign, is_public_repo
 
 
 class JobCancelledError(Exception):
@@ -216,9 +216,13 @@ class WebhookClient:
                 resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=25)
                 if 200 <= resp.status_code < 300:
                     return True
-                print(f"[preview] webhook upload HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+                if is_public_repo():
+                    print(f"[preview] webhook upload HTTP {resp.status_code}", flush=True)
+                else:
+                    print(f"[preview] webhook upload HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
             except Exception as exc:
-                print(f"[preview] webhook upload attempt {attempt} failed: {exc}", flush=True)
+                err_info = exc.__class__.__name__ if is_public_repo() else str(exc)
+                print(f"[preview] webhook upload attempt {attempt} failed ({err_info})", flush=True)
             time.sleep(2 * attempt)
         return False
 
