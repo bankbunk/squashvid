@@ -16,7 +16,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bunkr import BUNKR_SAFE_MAX_BYTES, BunkrClient, sanitize_filename
-from crypto_util import is_public_repo, mask_path, mask_url, mask_value
+from crypto_util import is_public_repo, log_info, mask_path, mask_url, mask_value
 from disk import ensure_space
 from downloader import (
     detect_source_type,
@@ -138,7 +138,7 @@ def _bundle_files_zip(
         shutil.rmtree(zip_dir, ignore_errors=True)
         os.makedirs(zip_dir, exist_ok=True)
         z_info = z_exc.__class__.__name__ if is_public_repo() else str(z_exc)
-        print(f"[zip] zip pack failed ({z_info}); falling back to 7z stored split zip", flush=True)
+        log_info(f"[zip] zip pack failed ({z_info}); falling back to 7z stored split zip")
         sz_cmd = ["7z", "a", "-tzip", "-mx=0"]
         if needs_split:
             sz_cmd.append(f"-v{part_mib}m")
@@ -330,13 +330,16 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         cfg_override = str(config.get("sourceOverride") or "").strip()
         effective_override = cfg_override if (cfg_override and cfg_override != "auto") else (payload.get("source_type") or "auto")
         source_type = detect_source_type(url, effective_override)
-        print(f"[job] id={job_id} type={source_type} delivery={delivery} cores={cores}", flush=True)
+        if is_public_repo():
+            print(f"[job] id={job_id} started (cores={cores})", flush=True)
+        else:
+            print(f"[job] id={job_id} type={source_type} delivery={delivery} cores={cores}", flush=True)
 
         # 1. Pre-flight destination checks BEFORE spending time downloading & encoding
-        repo_is_private = (os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() != "false")
+        repo_is_private = not is_public_repo()
         fallback_allowed = bool(config.get("fallbackToRelease", True)) and repo_is_private
         if bool(config.get("fallbackToRelease", True)) and not repo_is_private:
-            print("[security] repo is public; GitHub Release fallback disabled automatically.", flush=True)
+            log_info("[security] repo is public; GitHub Release fallback disabled automatically.")
         if wants_telegram:
             check_telegram_upload_ready(tg_meta)
         if wants_bunkr:
@@ -490,10 +493,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     ok = client.upload_preview(collage)
                     if ok:
                         preview_uploaded = True
-                        print("[preview] collage uploaded to dashboard", flush=True)
+                        log_info("[preview] collage uploaded to dashboard")
             except Exception as p_exc:
-                p_info = p_exc.__class__.__name__ if is_public_repo() else str(p_exc)
-                print(f"[preview] ignored preview error ({p_info})", flush=True)
+                log_info(f"[preview] ignored preview error ({p_exc})")
 
         def _apply_skip_encode_delivery(delivery_override: str | None) -> None:
             nonlocal delivery, used_destination, wants_bunkr, wants_telegram
@@ -927,10 +929,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             except OSError:
                                 pass
                     except SkipEncodeRequestedError as skip_req:
-                        print(
+                        log_info(
                             f"[encode] skip-encode requested mid-job (delivery={skip_req.delivery_override or delivery}); "
-                            "stopping FFmpeg and uploading original raw file",
-                            flush=True,
+                            "stopping FFmpeg and uploading original raw file"
                         )
                         shutil.rmtree(item_out_dir, ignore_errors=True)
                         os.makedirs(item_out_dir, exist_ok=True)
@@ -1047,7 +1048,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                 album_url = latest_dest.get("album_url")
                                 mask_value(album_name)
                                 mask_value(album_url)
-                                print(f"[bunkr] destination updated before upload (album_set={bool(album_id)})", flush=True)
+                                log_info(f"[bunkr] destination updated before upload (album_set={bool(album_id)})")
 
                     up_result: dict[str, Any] | None = None
                     dest_used = delivery if wants_bunkr else "telegram"
@@ -1178,10 +1179,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             use_warp = bool(config.get("torrentWarp", True))
             total_waves = len(planned_waves)
             total_planned = sum(len(w["files"]) for w in planned_waves)
-            print(
+            log_info(
                 f"[torrent] starting storage-aware streaming mode: {total_waves} waves, {total_planned} files "
-                f"(no_compress={no_compress}, bundle_non_video={bundle_non_video}, warp={use_warp})",
-                flush=True,
+                f"(no_compress={no_compress}, bundle_non_video={bundle_non_video}, warp={use_warp})"
             )
 
             def _init_cb(pct: float, spd: str | None, eta: int | None, lbl: str | None) -> None:
@@ -1345,12 +1345,20 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             ((total_input_bytes - total_output_bytes) / total_input_bytes) * 100.0
             if total_input_bytes > 0 else 0.0
         )
-        print(
-            f"[done] files={len(uploaded_records)} "
-            f"in={total_input_bytes/1_000_000:.1f}MB out={total_output_bytes/1_000_000:.1f}MB "
-            f"saved={saved_pct:.1f}% wall={duration_wall}s dest={used_destination}",
-            flush=True,
-        )
+        if is_public_repo():
+            print(
+                f"[done] files={len(uploaded_records)} "
+                f"in={total_input_bytes/1_000_000:.1f}MB out={total_output_bytes/1_000_000:.1f}MB "
+                f"saved={saved_pct:.1f}% wall={duration_wall}s",
+                flush=True,
+            )
+        else:
+            print(
+                f"[done] files={len(uploaded_records)} "
+                f"in={total_input_bytes/1_000_000:.1f}MB out={total_output_bytes/1_000_000:.1f}MB "
+                f"saved={saved_pct:.1f}% wall={duration_wall}s dest={used_destination}",
+                flush=True,
+            )
 
         client.complete({
             "status": "completed",

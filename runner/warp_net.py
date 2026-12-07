@@ -36,7 +36,7 @@ import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from crypto_util import mask_value
+from crypto_util import log_info, mask_value
 
 WARP_API_VERSIONS = ("v0a2158", "v0a2483", "v0a4005")
 WARP_API_HEADERS = {
@@ -207,7 +207,7 @@ def _ensure_wireguard_tools() -> bool:
         return True
     if os.name != "posix":
         return False
-    print("[warp] installing wireguard-tools on demand...", flush=True)
+    log_info("[warp] installing wireguard-tools on demand...", flush=True)
     res = subprocess.run(
         ["bash", "-c", "sudo -n apt-get update -qq && DEBIAN_FRONTEND=noninteractive sudo -n apt-get install -y -qq wireguard-tools"],
         stdout=subprocess.DEVNULL,
@@ -224,7 +224,7 @@ def _ensure_cloudflare_warp_cli() -> bool:
         return True
     if os.name != "posix":
         return False
-    print("[warp] installing official cloudflare-warp CLI...", flush=True)
+    log_info("[warp] installing official cloudflare-warp CLI...", flush=True)
     install_script = (
         "set -e; "
         "curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg "
@@ -298,7 +298,7 @@ class WarpTunnel:
         if not self._netns_blocked:
             try:
                 self._start_wireguard_netns()
-                print(
+                log_info(
                     f"[warp] isolated WireGuard tunnel ready (mode=netns, warp=on, colo={self.colo or '?'}, "
                     f"loc={self.loc or '?'}, ipv6={'on' if self.ipv6_ok else 'off'})",
                     flush=True,
@@ -308,19 +308,19 @@ class WarpTunnel:
                 msg = str(exc)
                 if "kernel wireguard unsupported" in msg.lower() or "unavailable" in msg.lower():
                     self._netns_blocked = True
-                print(f"[warp] isolated WireGuard netns failed ({msg}); trying warp-cli proxy...", flush=True)
+                log_info(f"[warp] isolated WireGuard netns failed ({msg}); trying warp-cli proxy...", flush=True)
                 self._cleanup_netns()
 
         try:
             self._start_warp_cli_proxy(force_fresh_reg=force_fresh_cli_reg)
-            print(
+            log_info(
                 f"[warp] warp-cli SOCKS5 proxy ready on 127.0.0.1:{self.proxy_port} "
                 f"(mode=socks5, warp=on, colo={self.colo or '?'}, loc={self.loc or '?'})",
                 flush=True,
             )
             return True
         except Exception as exc:
-            print(f"[warp] warp-cli proxy attempt failed ({exc})", flush=True)
+            log_info(f"[warp] warp-cli proxy attempt failed ({exc})", flush=True)
             self._cleanup_warp_cli()
             self.mode = "direct"
             return False
@@ -328,7 +328,7 @@ class WarpTunnel:
     def start(self) -> bool:
         """Single-shot start (used only when non-strict)."""
         if os.name != "posix":
-            print("[warp] non-Linux host detected; skipping WARP tunnel.", flush=True)
+            log_info("[warp] non-Linux host detected; skipping WARP tunnel.", flush=True)
             return False
         return self._try_connect_once(force_fresh_cli_reg=False)
 
@@ -370,7 +370,7 @@ class WarpTunnel:
                 )
 
             wait_s = min(60, 10 * min(attempt, 6))
-            print(f"[warp] strict kill-switch active: waiting {wait_s}s before rotating keys (attempt {attempt + 1})...", flush=True)
+            log_info(f"[warp] strict kill-switch active: waiting {wait_s}s before rotating keys (attempt {attempt + 1})...", flush=True)
             if progress_cb:
                 progress_cb(0.0, None, None, f"WARP waiting {wait_s}s before rotating keys (attempt {attempt + 1})...")
             slept = 0.0
@@ -438,14 +438,14 @@ class WarpTunnel:
             try:
                 if self.mode == "netns" and self.ns_name and self.wg_if:
                     self._rotate_wireguard_netns_inplace()
-                    print(f"[warp] in-place WireGuard key rotation succeeded (colo={self.colo or '?'})", flush=True)
+                    log_info(f"[warp] in-place WireGuard key rotation succeeded (colo={self.colo or '?'})", flush=True)
                     return
                 if self.mode == "socks5":
                     self._start_warp_cli_proxy(force_fresh_reg=True)
-                    print(f"[warp] warp-cli key rotation succeeded (colo={self.colo or '?'})", flush=True)
+                    log_info(f"[warp] warp-cli key rotation succeeded (colo={self.colo or '?'})", flush=True)
                     return
             except Exception as exc:
-                print(f"[warp] key-rotation attempt {attempt} failed ({exc})", flush=True)
+                log_info(f"[warp] key-rotation attempt {attempt} failed ({exc})", flush=True)
 
             elapsed = time.monotonic() - started
             if elapsed >= max_wait_sec:

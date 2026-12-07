@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from crypto_util import decrypt_payload, encrypt_payload, hmac_sign, is_public_repo
+from crypto_util import decrypt_payload, encrypt_payload, hmac_sign, log_info
 
 
 class JobCancelledError(Exception):
@@ -216,13 +216,9 @@ class WebhookClient:
                 resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=25)
                 if 200 <= resp.status_code < 300:
                     return True
-                if is_public_repo():
-                    print(f"[preview] webhook upload HTTP {resp.status_code}", flush=True)
-                else:
-                    print(f"[preview] webhook upload HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+                log_info(f"[preview] webhook upload HTTP {resp.status_code}: {resp.text[:160]}")
             except Exception as exc:
-                err_info = exc.__class__.__name__ if is_public_repo() else str(exc)
-                print(f"[preview] webhook upload attempt {attempt} failed ({err_info})", flush=True)
+                log_info(f"[preview] webhook upload attempt {attempt} failed ({exc})")
             time.sleep(2 * attempt)
         return False
 
@@ -258,9 +254,9 @@ class WebhookClient:
                 last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
             except Exception as exc:
                 last_err = str(exc)
-            print(f"[webhook] complete retry {idx}/{len(delays)} failed: {last_err}", flush=True)
+            log_info(f"[webhook] complete retry {idx}/{len(delays)} failed: {last_err}")
             time.sleep(delay)
-        print(f"[webhook] WARNING: unable to report final state: {last_err}", flush=True)
+        log_info(f"[webhook] WARNING: unable to report final state: {last_err}")
 
     def tg_lease(self, action: str = "acquire", ttl_sec: int = 240, **extra: Any) -> dict[str, Any] | None:
         """Coordinate atomic 3-slot Telegram MTProto semaphore, session pool & cooldown across runners."""
@@ -297,7 +293,7 @@ class WebhookClient:
                 resp = self._session.post(f"{self.base_url}{path}", data=body, headers=headers, timeout=45)
                 if 200 <= resp.status_code < 300:
                     return
-                print(f"[webhook] inspect retry {idx} HTTP {resp.status_code}", flush=True)
+                log_info(f"[webhook] inspect retry {idx} HTTP {resp.status_code}")
             except Exception as exc:
-                print(f"[webhook] inspect retry {idx} err: {exc}", flush=True)
+                log_info(f"[webhook] inspect retry {idx} err: {exc}")
             time.sleep(delay)

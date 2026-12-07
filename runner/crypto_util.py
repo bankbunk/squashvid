@@ -26,6 +26,13 @@ def is_public_repo() -> bool:
     return os.environ.get("REPO_IS_PRIVATE", "true").strip().lower() == "false"
 
 
+def log_info(*args: Any, **kwargs: Any) -> None:
+    """Print verbose runner diagnostics on private/local runs; keep public Actions logs minimal."""
+    if not is_public_repo():
+        kwargs.setdefault("flush", True)
+        print(*args, **kwargs)
+
+
 def _b64url_decode(data: str) -> bytes:
     pad = "=" * ((4 - len(data) % 4) % 4)
     return base64.urlsafe_b64decode(data + pad)

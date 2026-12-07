@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 import requests
 
+from crypto_util import log_info
+
 BUNKR_API_BASE = "https://dash.bunkr.cr/api"
 BUNKR_SAFE_MAX_BYTES = 1_950_000_000  # 50 MB buffer below 2000MB hard limit
 RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530}
@@ -176,7 +178,7 @@ class BunkrClient:
                         if verify_health:
                             ok, reason = self.probe_node(url)
                             if not ok:
-                                print(
+                                log_info(
                                     f"[bunkr] skipping unhealthy node {_node_host(url)} ({reason})",
                                     flush=True,
                                 )
@@ -270,7 +272,7 @@ class BunkrClient:
 
         bad_nodes: set[str] = set()
         upload_url = self.get_upload_node(exclude=bad_nodes, verify_health=True, use_cache=True)
-        print(
+        log_info(
             f"[bunkr] uploading {file_size / 1_000_000:.1f} MB via {_node_host(upload_url)} "
             f"(chunk={chunk_bytes // 1_000_000} MB, mode={'single' if file_size <= chunk_bytes else 'chunked'})",
             flush=True,
@@ -298,7 +300,7 @@ class BunkrClient:
         # Every rotated node failed; reset pool so we can retry after outage backoff
         bad_nodes.clear()
         wait_s = min(90, 15 * round_idx)
-        print(f"[bunkr] all upload nodes unhealthy; waiting {wait_s}s before retrying pool...", flush=True)
+        log_info(f"[bunkr] all upload nodes unhealthy; waiting {wait_s}s before retrying pool...", flush=True)
         time.sleep(wait_s)
         return self.get_upload_node(exclude=bad_nodes, verify_health=True), True
 
@@ -354,7 +356,7 @@ class BunkrClient:
                     pool_reset = False
                 if not pool_reset:
                     wait_s = 2 if current_url != prev else min(45, 4 * attempt)
-                    print(
+                    log_info(
                         f"[bunkr] single retry {attempt}/{max_attempts - 1} -> {_node_host(current_url)} "
                         f"in {wait_s}s ({last_err})",
                         flush=True,
@@ -392,7 +394,7 @@ class BunkrClient:
             node_failed = False
 
             if round_idx > 1:
-                print(
+                log_info(
                     f"[bunkr] failover round {round_idx}/{max_rounds} via {_node_host(current_url)} "
                     f"(chunk={cur_chunk_bytes // 1_000_000} MB, chunks={total_chunks})",
                     flush=True,
@@ -450,7 +452,7 @@ class BunkrClient:
 
                         if attempt < max_chunk_tries:
                             wait_s = min(30, 3 * (2 ** (attempt - 1)))
-                            print(
+                            log_info(
                                 f"[bunkr] chunk {idx + 1}/{total_chunks} retry {attempt}/{max_chunk_tries - 1} "
                                 f"in {wait_s}s ({last_err})",
                                 flush=True,
@@ -510,7 +512,7 @@ class BunkrClient:
                         fin_err = f"finishchunks {_node_host(current_url)}: {exc}"
                         fin_retryable = True
                     wait_s = min(35, 4 * attempt)
-                    print(f"[bunkr] finishchunks retry {attempt}/4 in {wait_s}s ({fin_err})", flush=True)
+                    log_info(f"[bunkr] finishchunks retry {attempt}/4 in {wait_s}s ({fin_err})", flush=True)
                     time.sleep(wait_s)
 
                 last_round_err = f"Bunkr finishchunks failed: {fin_err}"
@@ -519,7 +521,7 @@ class BunkrClient:
 
             if round_idx < max_rounds:
                 prev = current_url
-                print(f"[bunkr] rotating off {_node_host(prev)} ({last_round_err})", flush=True)
+                log_info(f"[bunkr] rotating off {_node_host(prev)} ({last_round_err})", flush=True)
                 try:
                     current_url, pool_reset = self._next_node(prev, bad_nodes, round_idx)
                 except Exception:

@@ -15,6 +15,8 @@ from typing import Any, Callable
 import requests
 from bs4 import BeautifulSoup
 
+from crypto_util import log_info
+
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".m4v",
     ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob", ".ogv", ".3gp",
@@ -113,7 +115,7 @@ def _ensure_apt_tool(binary: str, package: str) -> None:
         return
     if os.name != "posix":
         raise RuntimeError(f"Required tool '{binary}' is not installed")
-    print(f"[deps] installing {package} on demand...", flush=True)
+    log_info(f"[deps] installing {package} on demand...", flush=True)
     subprocess.run(
         ["bash", "-c", f"sudo apt-get update -qq && sudo apt-get install -y -qq {package}"],
         stdout=subprocess.DEVNULL,
@@ -505,7 +507,7 @@ def _run_aria2_http(
         return files
 
     # Fallback to streaming requests (handles servers rejecting range/aria2c)
-    print(f"[download] aria2c exited {rc}; attempting HTTP stream fallback...", flush=True)
+    log_info(f"[download] aria2c exited {rc}; attempting HTTP stream fallback...", flush=True)
     resp = requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=(30, 180))
     if resp.status_code >= 400:
         raise RuntimeError(f"Download failed with HTTP {resp.status_code}")
@@ -984,7 +986,7 @@ def download_source(
             downloaded = _run_aria2_http(url, raw_dir, dl_headers, cookies_file=cookies_file, progress_cb=progress_cb, **aria_kw)
         except RuntimeError as exc:
             if "HTML webpage" in str(exc) and not is_gf and config.get("sourceOverride", "auto") == "auto":
-                print("[download] direct link served HTML; retrying with yt-dlp...", flush=True)
+                log_info("[download] direct link served HTML; retrying with yt-dlp...", flush=True)
                 downloaded = _run_ytdlp(
                     url, raw_dir, config, cookies_file=cookies_file,
                     cookies_text=cookies_text, selected_files=selected_files, progress_cb=progress_cb
@@ -1008,7 +1010,7 @@ def download_source(
         if b"<!doctype html" in head or b"<html" in head:
             if config.get("sourceOverride", "auto") == "auto" and source_type == "direct":
                 os.remove(unique[0])
-                print("[download] detected HTML response; falling back to yt-dlp...", flush=True)
+                log_info("[download] detected HTML response; falling back to yt-dlp...", flush=True)
                 return _run_ytdlp(
                     url, raw_dir, config, cookies_file=cookies_file,
                     cookies_text=cookies_text, selected_files=selected_files, progress_cb=progress_cb
@@ -1021,7 +1023,7 @@ def download_source(
         for idx, fpath in enumerate(unique):
             if is_archive_file(fpath):
                 ext_dir = os.path.join(work_dir, f"unpacked_{idx}")
-                print(f"[download] unpacking archive {idx + 1}...", flush=True)
+                log_info(f"[download] unpacking archive {idx + 1}...", flush=True)
                 expanded.extend(unpack_archive_file(fpath, ext_dir))
             else:
                 expanded.append(fpath)

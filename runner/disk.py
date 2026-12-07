@@ -8,6 +8,8 @@ import subprocess
 import time
 from typing import Callable
 
+from crypto_util import log_info
+
 GIB = 1024**3
 
 # Heavy pre-installed toolchains safe to purge on GitHub ubuntu-latest runners
@@ -81,15 +83,14 @@ def free_runner_disk(log_cb: Callable[[str], None] | None = None) -> tuple[int, 
         "sudo rm -rf " + " ".join(CLEANUP_TARGETS) + " 2>/dev/null || true; "
         "if command -v docker >/dev/null 2>&1; then sudo docker system prune -af --volumes >/dev/null 2>&1 || true; fi"
     )
-    subprocess.run(["bash", "-c", shell_cmd], check=False)
+    subprocess.run(["bash", "-c", shell_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
     after = get_free_bytes(".")
     elapsed = time.monotonic() - t0
     reclaimed = max(0, after - before)
-    print(
+    log_info(
         f"[disk] cleanup finished in {elapsed:.1f}s: "
-        f"{fmt_gb(before)} -> {fmt_gb(after)} (+{fmt_gb(reclaimed)})",
-        flush=True,
+        f"{fmt_gb(before)} -> {fmt_gb(after)} (+{fmt_gb(reclaimed)})"
     )
     return before, after
 
@@ -107,11 +108,10 @@ def ensure_space(
     free_now = get_free_bytes(work_dir)
     required = estimate_required_bytes(input_bytes, is_archive=is_archive, audio_only=audio_only)
 
-    print(
+    log_info(
         f"[disk] free={fmt_gb(free_now)} "
         f"input={fmt_gb(input_bytes) if input_bytes else 'unknown'} "
-        f"required={fmt_gb(required) if required else 'unknown'}",
-        flush=True,
+        f"required={fmt_gb(required) if required else 'unknown'}"
     )
 
     should_clean = False

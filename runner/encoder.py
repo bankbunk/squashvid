@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable
 
 from bunkr import BUNKR_SAFE_MAX_BYTES, sanitize_filename
-from crypto_util import is_public_repo, mask_path
+from crypto_util import is_public_repo, log_info, mask_path
 
 X26X_PRESETS = [
     "ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -517,7 +517,7 @@ def estimate_via_sample(
     est_audio_bytes = (audio_kbps * 1000 / 8) * dur
     est_size_bytes = int((est_video_bytes + est_audio_bytes) * 1.03)
 
-    print(
+    log_info(
         f"[probe] preset={preset} sample={sample_len:.0f}s in {elapsed:.1f}s ({speed:.2f}x) -> "
         f"est_time={est_time_sec/60:.1f}m, est_size={est_size_bytes/1_000_000:.0f}MB",
         flush=True,
@@ -555,7 +555,7 @@ def estimate_via_sample(
                 sample_fps = speed * out_fps
                 est_time_sec = int((dur / max(0.01, speed)) * pass_mult)
                 est_size_bytes = int(((c_bytes / 5.0) * dur + est_audio_bytes) * 1.03)
-                print(
+                log_info(
                     f"[probe] confirm preset={cur_p} scale=bicubic sample=5s in {c_elapsed:.1f}s "
                     f"({speed:.2f}x) -> est_time={est_time_sec/60:.1f}m, est_size={est_size_bytes/1_000_000:.0f}MB",
                     flush=True,
@@ -755,7 +755,7 @@ def encode_video(
         else:
             audio_args.extend(["-c:a", "aac", "-b:a", f"{audio_br}k"])
         if audio_note:
-            print(f"[audio] {audio_note}", flush=True)
+            log_info(f"[audio] {audio_note}", flush=True)
         if config.get("audioCodec", "copy") != "copy":
             sr = str(config.get("audioSampleRate") or "source")
             if sr in ("48000", "44100") and audio_enc != "copy":
@@ -839,7 +839,7 @@ def encode_video(
         and in_size <= bunkr_max_bytes
         and out_size >= int(in_size * 0.96)
     ):
-        print(f"[encode] output ({out_size}) >= 96% of source ({in_size}); keeping untouched original!", flush=True)
+        log_info(f"[encode] output ({out_size}) >= 96% of source ({in_size}); keeping untouched original!", flush=True)
         os.remove(out_path)
         orig_ext = os.path.splitext(input_path)[1].lower() or f".{container}"
         kept = os.path.join(out_dir, f"{safe_stem}{orig_ext}")
@@ -879,7 +879,7 @@ def enforce_size_limit(
         return [output_path]
 
     policy = config.get("overLimitPolicy", "reencode_1900")
-    print(f"[size-guard] output is {size / 1_000_000:.1f} MB > {bunkr_max_bytes / 1_000_000:.0f} MB; policy={policy}", flush=True)
+    log_info(f"[size-guard] output is {size / 1_000_000:.1f} MB > {bunkr_max_bytes / 1_000_000:.0f} MB; policy={policy}", flush=True)
 
     if policy == "reencode_1900" and not already_capped and input_path and os.path.isfile(input_path):
         try:
@@ -919,7 +919,7 @@ def enforce_size_limit(
             shutil.rmtree(split_dir, ignore_errors=True)
             os.makedirs(split_dir, exist_ok=True)
             z_info = z_exc.__class__.__name__ if is_public_repo() else str(z_exc)
-            print(f"[size-guard] zip split failed ({z_info}); falling back to 7z stored split zip", flush=True)
+            log_info(f"[size-guard] zip split failed ({z_info}); falling back to 7z stored split zip", flush=True)
             subprocess.run(
                 ["7z", "a", "-tzip", "-mx=0", f"-v{part_mib}m", zip_target, output_path],
                 stdout=subprocess.DEVNULL,

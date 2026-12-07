@@ -23,7 +23,7 @@ import tempfile
 import time
 from typing import Any
 
-from crypto_util import is_public_repo
+from crypto_util import log_info
 
 FULL_COLS = 4
 FULL_ROWS = 3
@@ -335,7 +335,7 @@ def generate_video_collage(
 
     # Skip tiny blank stubs (< 2s, such as DVD VIDEO_TS.VOB lead-ins)
     if dur < 2.0:
-        print(f"[preview] skipping ultra-short video ({dur:.2f}s)", flush=True)
+        log_info(f"[preview] skipping ultra-short video ({dur:.2f}s)")
         return None
 
     # Sample 12 evenly spaced timestamps between 5% and 95% of actual duration
@@ -363,9 +363,8 @@ def generate_video_collage(
 
         # Reject blank/black videos (e.g. black DVD stubs, audio-only with black screen, broken streams)
         if len(real_indices) < 3:
-            print(
-                f"[preview] rejected blank/black preview ({len(real_indices)}/{FULL_FRAMES} visible frames, dur={dur:.1f}s)",
-                flush=True,
+            log_info(
+                f"[preview] rejected blank/black preview ({len(real_indices)}/{FULL_FRAMES} visible frames, dur={dur:.1f}s)"
             )
             return None
 
@@ -437,11 +436,10 @@ def generate_video_collage(
         full_w = FULL_COLS * FULL_TILE_W + (FULL_COLS - 1) * FULL_PAD + 2 * FULL_MARGIN
         full_h = FULL_ROWS * FULL_TILE_H + (FULL_ROWS - 1) * FULL_PAD + 2 * FULL_MARGIN
         elapsed = time.monotonic() - t0
-        print(
+        log_info(
             f"[preview] generated {full_w}x{full_h} collage in {elapsed:.1f}s "
             f"({len(real_indices)}/{FULL_FRAMES} visible, thumb={len(thumb_bytes)/1024:.1f} KB, "
-            f"full={len(full_bytes)/1024:.1f} KB, {full_mime})",
-            flush=True,
+            f"full={len(full_bytes)/1024:.1f} KB, {full_mime})"
         )
         return {
             "mime_type": full_mime,
@@ -451,8 +449,7 @@ def generate_video_collage(
             "height": full_h,
         }
     except Exception as exc:
-        err_info = exc.__class__.__name__ if is_public_repo() else str(exc)
-        print(f"[preview] collage generation skipped ({err_info})", flush=True)
+        log_info(f"[preview] collage generation skipped ({exc})")
         return None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

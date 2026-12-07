@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 import requests
 
-from crypto_util import mask_path, mask_url, mask_value
+from crypto_util import log_info, mask_path, mask_url, mask_value
 
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".m4v",
@@ -291,7 +291,7 @@ def _ensure_qbittorrent_nox() -> bool:
         return True
     if os.name != "posix":
         return False
-    print("[torrent] installing qbittorrent-nox (libtorrent 2.0) on demand...", flush=True)
+    log_info("[torrent] installing qbittorrent-nox (libtorrent 2.0) on demand...", flush=True)
     res = subprocess.run(
         ["bash", "-c", "sudo apt-get update -qq && DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq qbittorrent-nox"],
         stdout=subprocess.DEVNULL,
@@ -301,7 +301,7 @@ def _ensure_qbittorrent_nox() -> bool:
         check=False,
     )
     if res.returncode != 0:
-        print(f"[torrent] qbittorrent-nox install failed (rc={res.returncode}); trying fallback.", flush=True)
+        log_info(f"[torrent] qbittorrent-nox install failed (rc={res.returncode}); trying fallback.", flush=True)
         return False
     return bool(shutil.which("qbittorrent-nox"))
 
@@ -311,7 +311,7 @@ def _ensure_transmission_daemon() -> bool:
         return True
     if os.name != "posix":
         return False
-    print("[torrent] installing transmission-daemon on demand...", flush=True)
+    log_info("[torrent] installing transmission-daemon on demand...", flush=True)
     res = subprocess.run(
         ["bash", "-c", "sudo apt-get update -qq && DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq transmission-daemon"],
         stdout=subprocess.DEVNULL,
@@ -480,7 +480,7 @@ class QBittorrentSession:
                     if is_socks5:
                         self._configure_socks5_proxy()
                     route_lbl = self.warp_tunnel.label if (self.warp_tunnel and self.warp_tunnel.active) else "Direct"
-                    print(
+                    log_info(
                         f"[torrent] started qBittorrent {r.text.strip()} (private={self.is_private}, route={route_lbl})",
                         flush=True,
                     )
@@ -759,7 +759,7 @@ class QBittorrentSession:
                         consec_warp_fail = 0
                     else:
                         consec_warp_fail += 1
-                        print(f"[warp] mid-download health check failed ({consec_warp_fail}/2)", flush=True)
+                        log_info(f"[warp] mid-download health check failed ({consec_warp_fail}/2)", flush=True)
                         if consec_warp_fail >= 2:
                             self._stop_or_pause(t_hash)
                             self.warp_tunnel.rotate_and_reconnect(
@@ -897,7 +897,7 @@ class QBittorrentSession:
                 seed_s = int(final_stats.get("seedingSec") or 0)
                 route = str(final_stats.get("route") or "Direct")
                 if dl_b > 0 or up_b > 0 or self.is_private:
-                    print(
+                    log_info(
                         f"[torrent] session summary (private={self.is_private}, route={route}): "
                         f"seeded {up_b / 1_048_576:.1f} MB / downloaded {dl_b / 1_048_576:.1f} MB "
                         f"(ratio {max(0.0, ratio):.2f}, background_seed={seed_s}s)",
@@ -1015,7 +1015,7 @@ def _download_via_qbittorrent(
         if is_private and keep_private_seeding:
             session.seeding_started_at = time.monotonic()
             keep_alive = True
-            print(
+            log_info(
                 "[torrent] private torrent downloaded — keeping qBittorrent seeding in background "
                 "during encode/upload to help maintain your tracker ratio.",
                 flush=True,
@@ -1187,7 +1187,7 @@ def download_torrent_smart(
         meta = parse_torrent_file(target)
         is_private = bool(meta["is_private"])
         known_secrets = extract_and_mask_torrent_secrets(meta)
-        print(
+        log_info(
             f"[torrent] parsed .torrent: files={len(meta['files'])} total={meta['total_size_bytes'] / 1_048_576:.1f} MB "
             f"private={is_private} v2_only={meta.get('is_v2_only', False)} trackers={len(meta['trackers'])} warp={use_warp}",
             flush=True,

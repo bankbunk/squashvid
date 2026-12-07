@@ -24,7 +24,7 @@ from typing import Any, Callable
 import requests
 
 from bunkr import sanitize_filename
-from crypto_util import mask_value
+from crypto_util import log_info, mask_value
 from webhook import JobCancelledError
 
 BOT_API_BASE = "https://api.telegram.org"
@@ -226,7 +226,7 @@ def _run_with_mtproto_slot(
         if res is None:
             consecutive_err += 1
             if consecutive_err == 1 or consecutive_err % 6 == 0:
-                print(
+                log_info(
                     f"[telegram] lease endpoint temporarily unreachable (attempt {consecutive_err}); retrying safely...",
                     flush=True,
                 )
@@ -278,7 +278,7 @@ def _run_with_mtproto_slot(
 
         if attempt > 1 or pooled_session_str:
             mode_txt = "warm pooled session" if pooled_session_str else "fresh login slot"
-            print(f"[telegram] acquired slot #{slot_id} ({mode_txt}) after {attempt} check(s)", flush=True)
+            log_info(f"[telegram] acquired slot #{slot_id} ({mode_txt}) after {attempt} check(s)", flush=True)
 
         last_renew = time.monotonic()
         pending_session_enc: dict[str, Any] = {"enc": None, "invalidate": False}
@@ -333,7 +333,7 @@ def _run_with_mtproto_slot(
         except _AuthFloodWaitSignal as fw:
             cooldown_attempts += 1
             wait_s = fw.seconds + 5
-            print(
+            log_info(
                 f"[telegram] auth FloodWait {fw.seconds}s — broadcasting shared cooldown & releasing slot #{slot_id}",
                 flush=True,
             )
@@ -364,7 +364,7 @@ def _run_with_mtproto_slot(
             continue
         except _InvalidPooledSession as inv:
             session_heal_attempts += 1
-            print(
+            log_info(
                 f"[telegram] pooled slot #{slot_id} invalidated ({inv}); clearing slot & retrying ({session_heal_attempts}/2)",
                 flush=True,
             )
@@ -432,7 +432,7 @@ def _try_bot_api_small_download(
         return None
     if progress_cb:
         progress_cb(100.0, None, 0, "Downloaded from Telegram")
-    print(f"[telegram] small file fetched via Bot API ({done / 1_000_000:.1f} MB)", flush=True)
+    log_info(f"[telegram] small file fetched via Bot API ({done / 1_000_000:.1f} MB)", flush=True)
     return out_path
 
 
@@ -495,7 +495,7 @@ async def _start_bot_client(
                 return client
             except FloodWaitError as fw:
                 wait_s = int(getattr(fw, "seconds", 10))
-                print(f"[telegram] auth FloodWait {wait_s}s (attempt {attempt}/2)...", flush=True)
+                log_info(f"[telegram] auth FloodWait {wait_s}s (attempt {attempt}/2)...", flush=True)
                 if wait_s <= 45 and attempt == 1:
                     await asyncio.sleep(wait_s + 2)
                     continue
@@ -632,7 +632,7 @@ async def _parallel_download_document(
                     return
                 except FloodWaitError as fw:
                     wait_s = int(getattr(fw, "seconds", 5)) + 1
-                    print(f"[telegram] chunk FloodWait {wait_s}s", flush=True)
+                    log_info(f"[telegram] chunk FloodWait {wait_s}s", flush=True)
                     await asyncio.sleep(min(wait_s, 120))
                     offsets.put_nowait(off)
                 except FileReferenceExpiredError:
@@ -642,7 +642,7 @@ async def _parallel_download_document(
                             fresh_msg, _ = await _fetch_message_by_id(client, msg_id)
                             if fresh_msg and getattr(fresh_msg, "media", None) and getattr(fresh_msg.media, "document", None):
                                 ref_state["file_reference"] = bytes(fresh_msg.media.document.file_reference)
-                                print("[telegram] refreshed expired file_reference", flush=True)
+                                log_info("[telegram] refreshed expired file_reference", flush=True)
                             else:
                                 raise
                     cnt = retries_by_off.get(off, 0) + 1
@@ -710,7 +710,7 @@ async def _mtproto_download_async(
         mask_value(safe_name)
         out_path = os.path.join(out_dir, safe_name)
 
-        print(f"[telegram] starting MTProto download ({total / 1_000_000:.1f} MB, dc={doc.dc_id})", flush=True)
+        log_info(f"[telegram] starting MTProto download ({total / 1_000_000:.1f} MB, dc={doc.dc_id})", flush=True)
         started = time.monotonic()
         used_parallel = False
         if total >= 8 * 1024 * 1024 and hasattr(client, "_borrow_exported_sender"):
@@ -722,7 +722,7 @@ async def _mtproto_download_async(
             except Exception as exc:
                 if slot.is_pooled and _is_session_invalid_error(exc):
                     raise _InvalidPooledSession(exc.__class__.__name__) from exc
-                print(f"[telegram] parallel download fallback ({exc.__class__.__name__}); using standard stream", flush=True)
+                log_info(f"[telegram] parallel download fallback ({exc.__class__.__name__}); using standard stream", flush=True)
                 try:
                     if os.path.exists(out_path):
                         os.remove(out_path)
@@ -750,7 +750,7 @@ async def _mtproto_download_async(
             raise RuntimeError("Telegram download produced an empty file.")
         elapsed = max(0.1, time.monotonic() - started)
         final_sz = os.path.getsize(out_path)
-        print(
+        log_info(
             f"[telegram] downloaded {final_sz / 1_000_000:.1f} MB in {elapsed:.1f}s "
             f"({final_sz / elapsed / 1_000_000:.1f} MB/s, mode={'parallel' if used_parallel else 'stream'})",
             flush=True,
@@ -928,7 +928,7 @@ def _try_bot_api_small_upload(
         resp = requests.post(f"{BOT_API_BASE}/bot{bot_token}/{method}", data=data, files=files, timeout=300)
         j = resp.json()
         if j.get("ok") and j.get("result", {}).get("message_id"):
-            print(f"[telegram] uploaded small file via Bot API ({size / 1_000_000:.1f} MB)", flush=True)
+            log_info(f"[telegram] uploaded small file via Bot API ({size / 1_000_000:.1f} MB)", flush=True)
             return int(j["result"]["message_id"])
     except Exception:
         return None
@@ -1009,7 +1009,7 @@ async def _parallel_upload_file(
                     return
                 except FloodWaitError as fw:
                     wait_s = int(getattr(fw, "seconds", 5)) + 1
-                    print(f"[telegram] upload FloodWait {wait_s}s", flush=True)
+                    log_info(f"[telegram] upload FloodWait {wait_s}s", flush=True)
                     await asyncio.sleep(min(wait_s, 120))
                     queue.put_nowait(part_idx)
                 except Exception as exc:
@@ -1100,7 +1100,7 @@ async def _mtproto_upload_async(
 
         total = os.path.getsize(file_path)
         started = time.monotonic()
-        print(f"[telegram] starting MTProto upload ({total / 1_000_000:.1f} MB)", flush=True)
+        log_info(f"[telegram] starting MTProto upload ({total / 1_000_000:.1f} MB)", flush=True)
 
         uploaded_handle: Any = None
         used_parallel = False
@@ -1113,7 +1113,7 @@ async def _mtproto_upload_async(
             except Exception as exc:
                 if slot.is_pooled and _is_session_invalid_error(exc):
                     raise _InvalidPooledSession(exc.__class__.__name__) from exc
-                print(f"[telegram] parallel upload fallback ({exc.__class__.__name__}); using standard stream", flush=True)
+                log_info(f"[telegram] parallel upload fallback ({exc.__class__.__name__}); using standard stream", flush=True)
 
         if uploaded_handle is None:
             last_rep = 0.0
@@ -1159,7 +1159,7 @@ async def _mtproto_upload_async(
             mime_type="video/mp4" if (is_video and display_name.lower().endswith(".mp4")) else None,
         )
         el = max(0.1, time.monotonic() - started)
-        print(
+        log_info(
             f"[telegram] uploaded {total / 1_000_000:.1f} MB in {el:.1f}s "
             f"({total / el / 1_000_000:.1f} MB/s, mode={'parallel' if used_parallel else 'stream'})",
             flush=True,
