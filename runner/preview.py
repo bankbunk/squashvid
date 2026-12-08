@@ -315,6 +315,7 @@ def generate_video_collage(
     video_path: str,
     duration_sec: float = 0.0,
     work_dir: str | None = None,
+    tg_out_path: str | None = None,
 ) -> dict[str, Any] | None:
     """Create a 2-tier collage (lightweight 2x2 card thumb + sharp 4x3 full contact sheet).
 
@@ -401,6 +402,27 @@ def generate_video_collage(
             return None
         full_bytes, full_mime = full_res
 
+        # Optional high-quality JPEG of the SAME 12-frame sheet for Telegram delivery (Telegram photos: JPEG <= 10 MB)
+        tg_jpeg_path: str | None = None
+        if tg_out_path:
+            try:
+                tg_res = _encode_tiled_image(
+                    input_pattern=os.path.join(tmp_dir, "f_%02d.png"),
+                    tile_expr=full_tile,
+                    pre_vf="",
+                    out_base=os.path.join(tmp_dir, "collage_tg"),
+                    use_webp=False,
+                    max_raw_bytes=9_000_000,
+                    webp_qualities=(),
+                    jpeg_qscales=(2, 3, 5, 8),
+                )
+                if tg_res:
+                    with open(tg_out_path, "wb") as tg_fh:
+                        tg_fh.write(tg_res[0])
+                    tg_jpeg_path = tg_out_path
+            except Exception as tg_exc:
+                log_info(f"[preview] telegram sheet JPEG skipped ({tg_exc})")
+
         thumb_tile = f"tile=2x2:padding={THUMB_PAD}:margin=0:color=0x090a0d"
         thumb_pre = f"scale={THUMB_TILE_W}:{THUMB_TILE_H}:flags=lanczos"
         thumb_res = _encode_tiled_image(
@@ -447,6 +469,7 @@ def generate_video_collage(
             "full_b64": base64.b64encode(full_bytes).decode("ascii"),
             "width": full_w,
             "height": full_h,
+            "tg_jpeg_path": tg_jpeg_path,
         }
     except Exception as exc:
         log_info(f"[preview] collage generation skipped ({exc})")

@@ -490,6 +490,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         custom_name = (config.get("customName") or "").strip()
         global_item_counter = 0
         preview_uploaded = False
+        latest_sheet_path: str | None = None
         skip_encode_active = bool(config.get("skipEncodeRequested", False))
         skip_warning_added = False
         if skip_encode_active:
@@ -503,24 +504,37 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             duration_sec: float,
             file_size_bytes: int = 0,
             allow_small_stub: bool = True,
-        ) -> None:
-            nonlocal preview_uploaded
-            if preview_uploaded or not is_video_file(video_path):
-                return
+            save_sheet_path: str | None = None,
+        ) -> str | None:
+            nonlocal preview_uploaded, latest_sheet_path
+            if not is_video_file(video_path):
+                return None
+            if preview_uploaded and not save_sheet_path:
+                return latest_sheet_path
             # In multi-file / streaming-wave jobs (e.g. DVD5 VIDEO_TS.VOB menus + main movie),
             # defer preview on tiny <15 MB or <15s stubs until a real video arrives.
-            if not allow_small_stub:
-                if (file_size_bytes > 0 and file_size_bytes < 15_000_000) or (0.0 < duration_sec < 15.0):
-                    return
+            is_small_stub = (file_size_bytes > 0 and file_size_bytes < 15_000_000) or (0.0 < duration_sec < 15.0)
+            if not allow_small_stub and not save_sheet_path and is_small_stub:
+                return None
             try:
-                collage = generate_video_collage(video_path, duration_sec=duration_sec, work_dir=work_dir)
+                collage = generate_video_collage(
+                    video_path,
+                    duration_sec=duration_sec,
+                    work_dir=work_dir,
+                    tg_out_path=save_sheet_path,
+                )
                 if collage:
-                    ok = client.upload_preview(collage)
-                    if ok:
-                        preview_uploaded = True
-                        log_info("[preview] collage uploaded to dashboard")
+                    if save_sheet_path and collage.get("tg_jpeg_path"):
+                        latest_sheet_path = str(collage["tg_jpeg_path"])
+                    if not preview_uploaded and (allow_small_stub or not is_small_stub):
+                        ok = client.upload_preview(collage)
+                        if ok:
+                            preview_uploaded = True
+                            log_info("[preview] collage uploaded to dashboard")
+                    return collage.get("tg_jpeg_path")
             except Exception as p_exc:
                 log_info(f"[preview] ignored preview error ({p_exc})")
+            return None
 
         def _apply_skip_encode_delivery(
             delivery_override: str | None,
@@ -612,7 +626,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             c_dur = float(probe_media(c_path).get("durationSec") or 0.0)
                         except Exception:
                             c_dur = 0.0
-                        _maybe_upload_preview(c_path, c_dur, file_size_bytes=c_sz, allow_small_stub=True)
+                        pack_sheet_dest = os.path.join(work_dir, "pack_tg_sheet.jpg") if wants_telegram else None
+                        _maybe_upload_preview(c_path, c_dur, file_size_bytes=c_sz, allow_small_stub=True, save_sheet_path=pack_sheet_dest)
 
                 pack_bytes = sum(os.path.getsize(p) for p in files_batch)
                 if not disk_cleaned and (pack_bytes + 2_000_000_000) > shutil.disk_usage(work_dir).free:
@@ -781,6 +796,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 effective_should_encode = should_encode and not skip_encode_active
                 is_vid_item = is_video_file(src_path)
                 info: dict[str, Any] = {}
+                item_sheet_path: str | None = None
 
                 if effective_should_encode or (is_vid_item and (not preview_uploaded or wants_telegram)):
                     try:
@@ -802,14 +818,19 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             "audioBitrateKbps": info.get("audioBitrateKbps"),
                             "audioSampleRate": info.get("audioSampleRate"),
                         }
-                    if is_vid_item and not preview_uploaded:
+                    if is_vid_item and (not preview_uploaded or wants_telegram):
                         is_last_possible = (not defer_raw_delete) and (idx >= total_items)
-                        _maybe_upload_preview(
+                        need_item_sheet = wants_telegram and not pack_all_zip
+                        sheet_target = os.path.join(item_out_dir, "tg_sheet.jpg") if need_item_sheet else None
+                        item_sheet_path = _maybe_upload_preview(
                             src_path,
                             item_dur,
                             file_size_bytes=in_size,
-                            allow_small_stub=is_last_possible or (total_items == 1),
+                            allow_small_stub=is_last_possible or (total_items == 1) or bool(sheet_target),
+                            save_sheet_path=sheet_target,
                         )
+                if pack_all_zip and not item_sheet_path:
+                    item_sheet_path = latest_sheet_path
 
                 if effective_should_encode:
                     try:
@@ -972,6 +993,16 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         _apply_skip_encode_delivery(skip_req.delivery_override, skip_req.recipients_override)
                         effective_should_encode = False
                         files_to_upload = []
+
+                # If Send Raw switched destination to Telegram mid-job after initial probe, generate contact sheet now if missing
+                if wants_telegram and is_vid_item and not item_sheet_path and not pack_all_zip and os.path.isfile(src_path):
+                    item_sheet_path = _maybe_upload_preview(
+                        src_path,
+                        item_dur,
+                        file_size_bytes=in_size,
+                        allow_small_stub=True,
+                        save_sheet_path=os.path.join(item_out_dir, "tg_sheet.jpg"),
+                    )
 
                 if not effective_should_encode:
                     # Direct Leech (No Compression), Mid-Encode Send Raw, or Non-Video passthrough upload
@@ -1154,6 +1185,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                 album_url=album_url if wants_bunkr else None,
                                 tg_meta=tg_meta,
                                 recipients=telegram_recipients or None,
+                                contact_sheet_path=(
+                                    item_sheet_path if (p_idx == 1 or is_video_file(up_path)) else None
+                                ),
                                 webhook_client=client,
                                 progress_cb=_tg_up_progress,
                             )

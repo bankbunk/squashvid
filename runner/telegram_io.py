@@ -938,38 +938,54 @@ def _is_permanent_recipient_error(desc: str) -> bool:
     return any(k in low for k in ("blocked", "chat not found", "deactivated", "user_is_blocked", "can't initiate", "forbidden"))
 
 
-def _copy_message_to_recipients(
+def _copy_messages_to_recipients(
     bot_token: str,
     from_chat_id: str,
-    message_id: int,
+    message_ids: list[int],
     extra_chat_ids: list[str],
     *,
     bunkr_url: str | None = None,
     album_url: str | None = None,
 ) -> tuple[dict[str, int], dict[str, str]]:
-    """Instantly deliver an already-uploaded bot message to additional recipients via Bot API copyMessage (zero re-upload, no 'Forwarded from' header)."""
+    """Instantly deliver already-uploaded bot message(s) to more recipients (zero re-upload, no 'Forwarded from' header).
+
+    One message -> copyMessage (keeps inline link buttons). Several messages (video + contact-sheet album,
+    or photo + document) -> copyMessages, which keeps Telegram album grouping intact.
+    """
     delivered: dict[str, int] = {}
     failed: dict[str, str] = {}
-    markup = _build_inline_reply_markup(bunkr_url, album_url)
+    ids = [int(m) for m in message_ids if int(m or 0) > 0]
+    if not ids:
+        return delivered, {c: "no source message to copy" for c in extra_chat_ids}
+    single = len(ids) == 1
+    method = "copyMessage" if single else "copyMessages"
+    markup = _build_inline_reply_markup(bunkr_url, album_url) if single else None
 
     for target_cid in extra_chat_ids:
-        payload: dict[str, Any] = {
-            "chat_id": target_cid,
-            "from_chat_id": from_chat_id,
-            "message_id": int(message_id),
-        }
-        if markup:
-            payload["reply_markup"] = markup
+        payload: dict[str, Any] = {"chat_id": target_cid, "from_chat_id": from_chat_id}
+        if single:
+            payload["message_id"] = ids[0]
+            if markup:
+                payload["reply_markup"] = markup
+        else:
+            payload["message_ids"] = ids
 
-        last_err = "copyMessage failed"
+        last_err = f"{method} failed"
         ok = False
         for attempt in range(1, 3):
-            res = _bot_api_post(bot_token, "copyMessage", payload, timeout=25)
-            if res.get("ok") and res.get("result", {}).get("message_id"):
-                delivered[target_cid] = int(res["result"]["message_id"])
+            res = _bot_api_post(bot_token, method, payload, timeout=40)
+            result = res.get("result")
+            first_new: Any = None
+            if res.get("ok"):
+                if isinstance(result, dict):
+                    first_new = result.get("message_id")
+                elif isinstance(result, list) and result and isinstance(result[0], dict):
+                    first_new = result[0].get("message_id")
+            if first_new:
+                delivered[target_cid] = int(first_new)
                 ok = True
                 break
-            last_err = str(res.get("description") or "copyMessage failed").strip()
+            last_err = str(res.get("description") or f"{method} failed").strip()
             retry_after = int(((res.get("parameters") or {}).get("retry_after") or 0))
             if _is_permanent_recipient_error(last_err):
                 break
@@ -1040,6 +1056,122 @@ def _try_bot_api_small_upload(
         fh.close()
         if tfh is not None:
             tfh.close()
+
+
+SHEET_MAX_BYTES = 9_900_000  # Telegram photo cap is 10 MB
+
+
+def _sheet_usable(sheet_path: str | None) -> bool:
+    try:
+        return bool(sheet_path and os.path.isfile(sheet_path) and 0 < os.path.getsize(sheet_path) <= SHEET_MAX_BYTES)
+    except OSError:
+        return False
+
+
+def _reply_parameters(reply_to: int | None) -> str | None:
+    if reply_to and reply_to > 0:
+        return json.dumps({"message_id": int(reply_to), "allow_sending_without_reply": True})
+    return None
+
+
+def _try_bot_api_photo(
+    bot_token: str,
+    chat_id: str,
+    photo_path: str,
+    reply_to: int | None,
+) -> tuple[int | None, str | None]:
+    """Send the contact sheet as a standalone photo (used in front of document/zip deliveries)."""
+    try:
+        if not _sheet_usable(photo_path):
+            return None, "contact sheet missing or too large"
+        data: dict[str, Any] = {"chat_id": chat_id}
+        rp = _reply_parameters(reply_to)
+        if rp:
+            data["reply_parameters"] = rp
+        with open(photo_path, "rb") as fh:
+            resp = requests.post(
+                f"{BOT_API_BASE}/bot{bot_token}/sendPhoto",
+                data=data,
+                files={"photo": ("contact_sheet.jpg", fh, "image/jpeg")},
+                timeout=120,
+            )
+        j = resp.json()
+        if j.get("ok") and j.get("result", {}).get("message_id"):
+            return int(j["result"]["message_id"]), None
+        return None, str(j.get("description") or f"HTTP {resp.status_code}").strip()
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _try_bot_api_album(
+    bot_token: str,
+    chat_id: str,
+    file_path: str,
+    caption: str,
+    width: int,
+    height: int,
+    duration: int,
+    thumb_path: str | None,
+    sheet_path: str,
+    reply_to: int | None,
+) -> tuple[list[int] | None, str | None]:
+    """Send [video + 12-frame contact sheet] as ONE Telegram album (caption lives on the video)."""
+    try:
+        if not _sheet_usable(sheet_path):
+            return None, "contact sheet missing or too large"
+        if os.path.getsize(file_path) + os.path.getsize(sheet_path) > BOT_API_UP_LIMIT:
+            return None, None
+        vid_item: dict[str, Any] = {
+            "type": "video",
+            "media": "attach://vid",
+            "caption": caption,
+            "parse_mode": "HTML",
+            "supports_streaming": True,
+        }
+        if duration > 0:
+            vid_item["duration"] = int(duration)
+        if width > 0:
+            vid_item["width"] = int(width)
+        if height > 0:
+            vid_item["height"] = int(height)
+        has_thumb = bool(thumb_path and os.path.isfile(thumb_path))
+        if has_thumb:
+            vid_item["thumbnail"] = "attach://thumb"
+        media = [vid_item, {"type": "photo", "media": "attach://sheet"}]
+        data: dict[str, Any] = {"chat_id": chat_id, "media": json.dumps(media)}
+        rp = _reply_parameters(reply_to)
+        if rp:
+            data["reply_parameters"] = rp
+        handles: list[Any] = []
+        try:
+            files: dict[str, Any] = {}
+            fv = open(file_path, "rb")
+            handles.append(fv)
+            files["vid"] = (os.path.basename(file_path), fv, "video/mp4")
+            fs = open(sheet_path, "rb")
+            handles.append(fs)
+            files["sheet"] = ("contact_sheet.jpg", fs, "image/jpeg")
+            if has_thumb:
+                ft = open(thumb_path, "rb")  # type: ignore[arg-type]
+                handles.append(ft)
+                files["thumb"] = ("thumb.jpg", ft, "image/jpeg")
+            resp = requests.post(f"{BOT_API_BASE}/bot{bot_token}/sendMediaGroup", data=data, files=files, timeout=300)
+            j = resp.json()
+        finally:
+            for h in handles:
+                try:
+                    h.close()
+                except Exception:
+                    pass
+        result = j.get("result")
+        if j.get("ok") and isinstance(result, list) and len(result) >= 1:
+            ids = [int(m["message_id"]) for m in result if isinstance(m, dict) and m.get("message_id")]
+            if ids:
+                log_info(f"[telegram] sent video + contact-sheet album via Bot API ({len(ids)} items)", flush=True)
+                return ids, None
+        return None, str(j.get("description") or f"HTTP {resp.status_code}").strip()
+    except Exception as exc:
+        return None, str(exc)
 
 
 async def _parallel_upload_file(
@@ -1210,12 +1342,18 @@ async def _mtproto_upload_async(
     duration: int,
     thumb_path: str | None,
     is_video: bool,
+    sheet_path: str | None,
     bunkr_url: str | None,
     album_url: str | None,
     progress_cb: UploadProgressFn | None,
     slot: _AcquiredSlot,
 ) -> tuple[str, int, dict[str, int], dict[str, str]]:
-    from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
+    from telethon.tl.types import (
+        DocumentAttributeFilename,
+        DocumentAttributeVideo,
+        InputMediaUploadedDocument,
+        InputMediaUploadedPhoto,
+    )
 
     renew_cb = slot.renew_cb
     client = await _start_bot_client(api_id, api_hash, bot_token, slot=slot)
@@ -1255,7 +1393,7 @@ async def _mtproto_upload_async(
             first_err = next(iter(failed.values()), "Could not reach any selected Telegram recipient")
             raise RuntimeError(f"Telegram delivery failed for all {len(chat_ids)} recipient(s): {first_err}")
 
-        # 2. Upload file ONCE via MTProto
+        # 2. Upload primary file ONCE via MTProto
         started = time.monotonic()
         log_info(
             f"[telegram] starting MTProto upload ({total / 1_000_000:.1f} MB for {len(chat_ids)} recipient(s))",
@@ -1321,30 +1459,104 @@ async def _mtproto_upload_async(
             log_info(f"[telegram] inline buttons unavailable ({btn_exc.__class__.__name__}); sending without buttons", flush=True)
             mt_markup = None
 
-        primary_reply = reply_to if (reply_to and reply_to_chat_id and primary_cid == reply_to_chat_id) else None
-        send_kwargs: dict[str, Any] = dict(
-            caption=caption,
-            parse_mode="html",
-            thumb=thumb_path if (thumb_path and os.path.isfile(thumb_path)) else None,
-            attributes=attrs,
-            supports_streaming=is_video,
-            force_document=not is_video,
-            reply_to=primary_reply,
-            mime_type="video/mp4" if (is_video and display_name.lower().endswith(".mp4")) else None,
-        )
-        try:
-            sent = await client.send_file(
-                primary_peer,
-                uploaded_handle,
-                **({**send_kwargs, "buttons": mt_markup} if mt_markup else send_kwargs),
+        has_sheet = _sheet_usable(sheet_path)
+        sheet_handle: Any = None
+        if has_sheet and sheet_path:
+            try:
+                sheet_handle = await client.upload_file(sheet_path, file_name="contact_sheet.jpg")
+            except Exception as sh_exc:
+                log_info(f"[telegram] contact-sheet upload skipped ({sh_exc})", flush=True)
+                sheet_handle = None
+
+        thumb_handle: Any = None
+        if thumb_path and os.path.isfile(thumb_path):
+            try:
+                thumb_handle = await client.upload_file(thumb_path, file_name="thumb.jpg")
+            except Exception:
+                thumb_handle = None
+
+        mime_guess = "video/mp4" if (is_video and display_name.lower().endswith(".mp4")) else (
+            "video/x-matroska" if (is_video and display_name.lower().endswith(".mkv")) else (
+                "video/webm" if (is_video and display_name.lower().endswith(".webm")) else "video/mp4"
             )
-        except (TypeError, ValueError, AttributeError) as btn_err:
-            if not mt_markup:
+        )
+
+        primary_reply = reply_to if (reply_to and reply_to_chat_id and primary_cid == reply_to_chat_id) else None
+        sent_msgs: list[Any] = []
+        sent_as_album = False
+
+        # Case A: Streamable video + contact sheet -> send as ONE Telegram album [video, photo].
+        # Note: Telegram SendMultiMedia does not render inline URL buttons, so the caption already includes 🔗/📂 URLs.
+        if is_video and sheet_handle is not None:
+            try:
+                v_media = InputMediaUploadedDocument(
+                    file=uploaded_handle,
+                    mime_type=mime_guess,
+                    attributes=attrs,
+                    thumb=thumb_handle,
+                    nosound_video=True,
+                )
+                p_media = InputMediaUploadedPhoto(file=sheet_handle)
+                res_alb = await client.send_file(
+                    primary_peer,
+                    [v_media, p_media],
+                    caption=[caption, ""],
+                    parse_mode="html",
+                    reply_to=primary_reply,
+                )
+                sent_msgs = list(res_alb) if isinstance(res_alb, (list, tuple)) else [res_alb]
+                sent_as_album = len(sent_msgs) >= 1
+                log_info(f"[telegram] sent video + contact-sheet album ({len(sent_msgs)} items)", flush=True)
+            except JobCancelledError:
                 raise
-            log_info(f"[telegram] send_file with buttons failed ({btn_err.__class__.__name__}); retrying without buttons", flush=True)
-            mt_markup = None
-            sent = await client.send_file(primary_peer, uploaded_handle, **send_kwargs)
-        primary_msg_id = int(getattr(sent, "id", 0))
+            except Exception as alb_exc:
+                log_info(f"[telegram] album send failed ({alb_exc}); sending video + separate sheet", flush=True)
+                sent_msgs = []
+                sent_as_album = False
+
+        # Case B: Non-video (e.g. .zip, split archive) or album unavailable ->
+        # send contact sheet photo first if we have one, then send the file cleanly.
+        if not sent_as_album:
+            if sheet_handle is not None:
+                try:
+                    sh_msg = await client.send_file(
+                        primary_peer,
+                        sheet_handle,
+                        reply_to=primary_reply,
+                        force_document=False,
+                    )
+                    if sh_msg and getattr(sh_msg, "id", 0):
+                        sent_msgs.append(sh_msg)
+                except Exception as sh_send_exc:
+                    log_info(f"[telegram] contact-sheet photo skipped ({sh_send_exc})", flush=True)
+
+            send_kwargs: dict[str, Any] = dict(
+                caption=caption,
+                parse_mode="html",
+                thumb=thumb_path if (thumb_path and os.path.isfile(thumb_path)) else None,
+                attributes=attrs,
+                supports_streaming=is_video,
+                force_document=not is_video,
+                reply_to=primary_reply,
+                mime_type=mime_guess if is_video else None,
+            )
+            try:
+                main_sent = await client.send_file(
+                    primary_peer,
+                    uploaded_handle,
+                    **({**send_kwargs, "buttons": mt_markup} if mt_markup else send_kwargs),
+                )
+            except (TypeError, ValueError, AttributeError) as btn_err:
+                if not mt_markup:
+                    raise
+                log_info(f"[telegram] send_file with buttons failed ({btn_err.__class__.__name__}); retrying without buttons", flush=True)
+                mt_markup = None
+                main_sent = await client.send_file(primary_peer, uploaded_handle, **send_kwargs)
+            sent_msgs.append(main_sent)
+
+        primary_msg_ids = [int(getattr(m, "id", 0)) for m in sent_msgs if int(getattr(m, "id", 0)) > 0]
+        main_msg_obj = sent_msgs[0] if sent_as_album and sent_msgs else (sent_msgs[-1] if sent_msgs else None)
+        primary_msg_id = int(getattr(main_msg_obj, "id", 0)) if main_msg_obj else (primary_msg_ids[0] if primary_msg_ids else 0)
         delivered[str(primary_cid)] = primary_msg_id
         el = max(0.1, time.monotonic() - started)
         log_info(
@@ -1353,22 +1565,22 @@ async def _mtproto_upload_async(
             flush=True,
         )
 
-        # 3. Fan out instantly to all remaining recipients (zero re-upload)
-        if remaining_ids and primary_msg_id > 0:
+        # 3. Fan out instantly to all remaining recipients (zero re-upload; copyMessages preserves album grouping!)
+        if remaining_ids and primary_msg_ids:
             extra_strs = [str(x) for x in remaining_ids]
-            copied_ok, copied_err = _copy_message_to_recipients(
+            copied_ok, copied_err = _copy_messages_to_recipients(
                 bot_token,
                 str(primary_cid),
-                primary_msg_id,
+                primary_msg_ids,
                 extra_strs,
                 bunkr_url=bunkr_url,
                 album_url=album_url,
             )
             delivered.update(copied_ok)
 
-            # For any non-permanent copyMessage error, fall back to in-session MTProto media reference (still zero re-upload)
+            # For any non-permanent copy error, fall back to in-session MTProto media references (still zero re-upload)
             for fail_cid, fail_desc in copied_err.items():
-                if _is_permanent_recipient_error(fail_desc) or not getattr(sent, "media", None):
+                if _is_permanent_recipient_error(fail_desc) or not sent_msgs:
                     failed[fail_cid] = fail_desc
                     continue
                 try:
@@ -1383,16 +1595,32 @@ async def _mtproto_upload_async(
                     )
                     if other_probe:
                         temp_probes.append((fail_cid, other_probe))
-                    extra_kwargs: dict[str, Any] = dict(
-                        caption=caption,
-                        parse_mode="html",
-                        supports_streaming=is_video,
-                        reply_to=other_reply,
-                    )
-                    if mt_markup:
-                        extra_kwargs["buttons"] = mt_markup
-                    sent_extra = await client.send_file(other_peer, sent.media, **extra_kwargs)
-                    delivered[fail_cid] = int(getattr(sent_extra, "id", 0))
+                    medias = [getattr(m, "media", None) for m in sent_msgs if getattr(m, "media", None) is not None]
+                    if sent_as_album and len(medias) >= 2:
+                        ex = await client.send_file(
+                            other_peer,
+                            medias,
+                            caption=[caption] + [""] * (len(medias) - 1),
+                            parse_mode="html",
+                            reply_to=other_reply,
+                        )
+                        ex_list = list(ex) if isinstance(ex, (list, tuple)) else [ex]
+                        delivered[fail_cid] = int(getattr(ex_list[0], "id", 0))
+                    else:
+                        last_id = 0
+                        for m_idx, m_obj in enumerate(sent_msgs):
+                            med = getattr(m_obj, "media", None)
+                            if med is None:
+                                continue
+                            is_main = m_idx == len(sent_msgs) - 1
+                            ex_kw: dict[str, Any] = dict(reply_to=other_reply)
+                            if is_main:
+                                ex_kw.update(caption=caption, parse_mode="html", supports_streaming=is_video)
+                                if mt_markup:
+                                    ex_kw["buttons"] = mt_markup
+                            sent_extra = await client.send_file(other_peer, med, **ex_kw)
+                            last_id = int(getattr(sent_extra, "id", 0))
+                        delivered[fail_cid] = last_id
                 except Exception as fb_exc:
                     failed[fail_cid] = f"{fail_desc}; MTProto fallback: {fb_exc}"
 
@@ -1423,10 +1651,11 @@ def upload_telegram_output(
     album_url: str | None = None,
     tg_meta: dict[str, Any] | None = None,
     recipients: list[str] | tuple[str, ...] | None = None,
+    contact_sheet_path: str | None = None,
     webhook_client: Any = None,
     progress_cb: UploadProgressFn | None = None,
 ) -> dict[str, Any]:
-    """Upload compressed media once (up to 2 GB) and fan out instantaneously to all selected Telegram recipients."""
+    """Upload media once (up to 2 GB), pair with 12-frame contact sheet when available, and fan out to all selected recipients."""
     api_id, api_hash, bot_token, _owner_id = get_telegram_env()
     meta = tg_meta or {}
     target_ids = resolve_telegram_recipients(meta, recipients)
@@ -1446,6 +1675,7 @@ def upload_telegram_output(
     origin_chat_int = int(origin_chat_id) if origin_chat_id.isdigit() else None
     reply_to_raw = meta.get("replyToMessageId") or meta.get("messageId")
     reply_to = int(reply_to_raw) if reply_to_raw and str(reply_to_raw).isdigit() else None
+    has_sheet = _sheet_usable(contact_sheet_path)
 
     caption = _build_upload_caption(
         display_name=display_name,
@@ -1464,14 +1694,47 @@ def upload_telegram_output(
         thumb_path = _make_video_thumbnail(file_path, duration_sec, thumb_path)
 
     try:
-        # Fast path for <= 48 MiB: upload ONCE via Bot API, then copyMessage to remaining recipients
-        if size <= BOT_API_UP_LIMIT:
+        # Fast path for <= 48 MiB: upload ONCE via Bot API, then copyMessage/copyMessages to remaining recipients
+        sheet_bytes = os.path.getsize(contact_sheet_path) if (has_sheet and contact_sheet_path) else 0
+        if size + sheet_bytes <= BOT_API_UP_LIMIT:
             bot_failed: dict[str, str] = {}
             primary_cid: str | None = None
-            primary_mid: int | None = None
+            primary_mids: list[int] = []
             remaining_cids: list[str] = []
             for idx_t, cid in enumerate(target_ids):
                 use_reply = reply_to if (reply_to and origin_chat_id and cid == origin_chat_id) else None
+                if is_video and has_sheet and contact_sheet_path:
+                    mids, err = _try_bot_api_album(
+                        bot_token=bot_token,
+                        chat_id=cid,
+                        file_path=file_path,
+                        caption=caption,
+                        width=width,
+                        height=height,
+                        duration=int(round(duration_sec)),
+                        thumb_path=thumb_path,
+                        sheet_path=contact_sheet_path,
+                        reply_to=use_reply,
+                    )
+                    if mids:
+                        primary_cid = cid
+                        primary_mids = mids
+                        remaining_cids = target_ids[idx_t + 1 :]
+                        break
+                    if err and _is_permanent_recipient_error(err):
+                        bot_failed[cid] = err
+                        continue
+                    # Fall back to single sendVideo or MTProto below if sendMediaGroup failed transiently
+
+                sent_mids: list[int] = []
+                if not is_video and has_sheet and contact_sheet_path:
+                    sh_id, sh_err = _try_bot_api_photo(bot_token, cid, contact_sheet_path, use_reply)
+                    if sh_id:
+                        sent_mids.append(sh_id)
+                    elif sh_err and _is_permanent_recipient_error(sh_err):
+                        bot_failed[cid] = sh_err
+                        continue
+
                 mid, err = _try_bot_api_small_upload(
                     bot_token=bot_token,
                     chat_id=cid,
@@ -1488,24 +1751,25 @@ def upload_telegram_output(
                     album_url=album_url,
                 )
                 if mid:
+                    sent_mids.append(mid)
                     primary_cid = cid
-                    primary_mid = mid
+                    primary_mids = sent_mids
                     remaining_cids = target_ids[idx_t + 1 :]
                     break
                 if err and _is_permanent_recipient_error(err):
                     bot_failed[cid] = err
                 else:
-                    # Non-permanent Bot API error — fall through to MTProto upload path
                     primary_cid = None
                     break
 
-            if primary_cid and primary_mid:
-                delivered: dict[str, int] = {primary_cid: primary_mid}
+            if primary_cid and primary_mids:
+                lead_mid = primary_mids[0] if (is_video and len(primary_mids) > 1) else primary_mids[-1]
+                delivered: dict[str, int] = {primary_cid: lead_mid}
                 if remaining_cids:
-                    c_ok, c_err = _copy_message_to_recipients(
+                    c_ok, c_err = _copy_messages_to_recipients(
                         bot_token,
                         primary_cid,
-                        primary_mid,
+                        primary_mids,
                         remaining_cids,
                         bunkr_url=bunkr_url,
                         album_url=album_url,
@@ -1516,12 +1780,12 @@ def upload_telegram_output(
                     progress_cb(size, size, 0.0)
                 if len(target_ids) > 1:
                     log_info(
-                        f"[telegram] delivered to {len(delivered)}/{len(target_ids)} recipient(s) via Bot API + copyMessage",
+                        f"[telegram] delivered to {len(delivered)}/{len(target_ids)} recipient(s) via Bot API",
                         flush=True,
                     )
                 return {
-                    "message_id": primary_mid,
-                    "url": f"telegram://{primary_cid}/{primary_mid}",
+                    "message_id": lead_mid,
+                    "url": f"telegram://{primary_cid}/{lead_mid}",
                     "name": display_name,
                     "size": size,
                     "delivered_chat_ids": list(delivered.keys()),
@@ -1557,6 +1821,7 @@ def upload_telegram_output(
                     duration=int(round(duration_sec)),
                     thumb_path=thumb_path,
                     is_video=is_video,
+                    sheet_path=contact_sheet_path if has_sheet else None,
                     bunkr_url=bunkr_url,
                     album_url=album_url,
                     progress_cb=progress_cb,
@@ -1566,7 +1831,7 @@ def upload_telegram_output(
         )
         if len(target_ids) > 1:
             log_info(
-                f"[telegram] delivered to {len(delivered_mt)}/{len(target_ids)} recipient(s) via MTProto + copyMessage",
+                f"[telegram] delivered to {len(delivered_mt)}/{len(target_ids)} recipient(s) via MTProto",
                 flush=True,
             )
         return {
