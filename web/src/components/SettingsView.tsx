@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Bell,
+  Check,
   Cloud,
   ExternalLink,
   History,
   Loader2,
   LogOut,
+  Pencil,
   RefreshCw,
   Save,
   Search,
@@ -15,6 +17,7 @@ import {
   Trash2,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   ActivityLogEntry,
@@ -24,6 +27,7 @@ import type {
   SeedboxCleanupPolicy,
   SeedboxHealth,
   TelegramBotStatus,
+  TelegramRecipientOption,
   ToastLevel,
 } from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
@@ -39,6 +43,7 @@ interface SettingsViewProps {
   repoInfo: RepoInfo | null;
   seedboxHealth: SeedboxHealth | null;
   onSeedboxHealthChange?: (h: SeedboxHealth) => void;
+  onTelegramRecipientsChange?: (recipients: TelegramRecipientOption[], configured?: boolean) => void;
   onLogout: () => Promise<void>;
   onLogoutAll: (includeCurrent: boolean) => Promise<void>;
   onRunsPurged?: () => void;
@@ -54,6 +59,7 @@ export function SettingsView({
   repoInfo: initialRepo,
   seedboxHealth: initialSeedbox,
   onSeedboxHealthChange,
+  onTelegramRecipientsChange,
   onLogout,
   onLogoutAll,
   onRunsPurged,
@@ -73,6 +79,8 @@ export function SettingsView({
   const [showTgToken, setShowTgToken] = useState(false);
   const [newTgUserId, setNewTgUserId] = useState('');
   const [newTgUserLabel, setNewTgUserLabel] = useState('');
+  const [editingTgUserId, setEditingTgUserId] = useState<string | null>(null);
+  const [editingTgLabel, setEditingTgLabel] = useState('');
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [logsTotal, setLogsTotal] = useState(0);
   const [logsRetentionDays, setLogsRetentionDays] = useState(14);
@@ -100,7 +108,25 @@ export function SettingsView({
         onSeedboxHealthChange?.(res.seedboxHealth);
       }
       setRuns(res.recentRuns);
-      if (tgRes?.ok) setTgStatus(tgRes.status);
+      if (tgRes?.ok) {
+        setTgStatus(tgRes.status);
+        const st = tgRes.status;
+        const recs: TelegramRecipientOption[] = [];
+        if (st.ownerId && /^\d{5,16}$/.test(st.ownerId)) {
+          recs.push({
+            id: st.ownerId,
+            label: st.ownerLabel || undefined,
+            username: st.ownerUsername || undefined,
+            firstName: st.ownerFirstName || undefined,
+            isOwner: true,
+          });
+        }
+        for (const u of st.allowedUsers || []) {
+          if (st.ownerId && u.id === st.ownerId) continue;
+          recs.push({ id: u.id, label: u.label, username: u.username, firstName: u.firstName, isOwner: false });
+        }
+        onTelegramRecipientsChange?.(recs, Boolean(st.configured));
+      }
     } catch {
       // ignore
     } finally {
@@ -241,6 +267,7 @@ export function SettingsView({
     try {
       const res = await api.telegramAddUser(cleanId, newTgUserLabel.trim() || undefined);
       setTgStatus((prev) => (prev ? { ...prev, allowedUsers: res.users } : prev));
+      if (res.recipients) onTelegramRecipientsChange?.(res.recipients);
       setNewTgUserId('');
       setNewTgUserLabel('');
       notify(`Allowed Telegram user ${cleanId}`, 'ok');
@@ -251,11 +278,41 @@ export function SettingsView({
     }
   }
 
+  async function handleRenameTgUser(id: string) {
+    setTgBusy(`ren-${id}`);
+    try {
+      const clean = editingTgLabel.trim();
+      const res = await api.telegramRenameUser(id, clean);
+      setTgStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              allowedUsers: res.users,
+              ...(res.isOwner ? { ownerLabel: res.ownerLabel } : {}),
+            }
+          : prev,
+      );
+      if (res.recipients) onTelegramRecipientsChange?.(res.recipients);
+      setEditingTgUserId(null);
+      setEditingTgLabel('');
+      notify(clean ? `Renamed Telegram account to "${clean}"` : 'Cleared custom label', 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to rename account', 'err');
+    } finally {
+      setTgBusy(null);
+    }
+  }
+
   async function handleRemoveTgUser(id: string) {
     setTgBusy(`rm-${id}`);
     try {
       const res = await api.telegramRemoveUser(id);
       setTgStatus((prev) => (prev ? { ...prev, allowedUsers: res.users } : prev));
+      if (res.recipients) onTelegramRecipientsChange?.(res.recipients);
+      if (editingTgUserId === id) {
+        setEditingTgUserId(null);
+        setEditingTgLabel('');
+      }
       notify(`Revoked Telegram access for ${id}`, 'info');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to remove user', 'err');
@@ -713,47 +770,202 @@ export function SettingsView({
               </div>
 
               <div className="stack-sm" style={{ gap: 5 }}>
-                {(tgStatus?.ownerId || draft.telegramChatId.trim()) ? (
-                  <div className="out-file-row" style={{ padding: '5px 9px' }}>
-                    <div className="row-wrap" style={{ gap: 6, minWidth: 0 }}>
-                      <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                        {tgStatus?.ownerId || draft.telegramChatId.trim()}
-                      </span>
-                      <span className="badge green">owner</span>
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                        permanent · admin commands
-                      </span>
+                {(tgStatus?.ownerId || draft.telegramChatId.trim()) ? (() => {
+                  const ownerId = tgStatus?.ownerId || draft.telegramChatId.trim();
+                  const isEditingOwner = editingTgUserId === ownerId;
+                  const ownerDisplay =
+                    tgStatus?.ownerLabel ||
+                    tgStatus?.ownerFirstName ||
+                    (tgStatus?.ownerUsername ? `@${tgStatus.ownerUsername}` : '');
+                  return (
+                    <div className="out-file-row" style={{ padding: '5px 9px' }}>
+                      {isEditingOwner ? (
+                        <div className="row" style={{ gap: 5, flex: 1, minWidth: 0 }}>
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)', flexShrink: 0 }}>
+                            {ownerId}
+                          </span>
+                          <input
+                            type="text"
+                            className="input"
+                            style={{ height: 26, fontSize: 12, flex: 1, minWidth: 120 }}
+                            placeholder={tgStatus?.ownerFirstName || 'Display name (e.g. Me / Main)'}
+                            aria-label={`Rename owner account ${ownerId}`}
+                            maxLength={60}
+                            autoFocus
+                            value={editingTgLabel}
+                            onChange={(e) => setEditingTgLabel(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleRenameTgUser(ownerId);
+                              if (e.key === 'Escape') {
+                                setEditingTgUserId(null);
+                                setEditingTgLabel('');
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-primary"
+                            disabled={tgBusy !== null}
+                            onClick={() => void handleRenameTgUser(ownerId)}
+                            title="Save display name"
+                          >
+                            {tgBusy === `ren-${ownerId}` ? <Loader2 size={10} className="spin" /> : <Check size={10} />}
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={tgBusy !== null}
+                            onClick={() => {
+                              setEditingTgUserId(null);
+                              setEditingTgLabel('');
+                            }}
+                            aria-label="Cancel rename"
+                          >
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                            <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{ownerId}</span>
+                            {ownerDisplay ? (
+                              <span style={{ fontSize: 12, color: 'var(--text-1)', fontWeight: 500 }}>{ownerDisplay}</span>
+                            ) : null}
+                            {tgStatus?.ownerLabel &&
+                            tgStatus?.ownerFirstName &&
+                            tgStatus.ownerFirstName.toLowerCase() !== tgStatus.ownerLabel.toLowerCase() ? (
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                                ({tgStatus.ownerFirstName})
+                              </span>
+                            ) : null}
+                            {tgStatus?.ownerUsername && !ownerDisplay.includes(`@${tgStatus.ownerUsername}`) ? (
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                                @{tgStatus.ownerUsername}
+                              </span>
+                            ) : null}
+                            <span className="badge green">owner</span>
+                            <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                              permanent · admin commands
+                            </span>
+                          </div>
+                          {tgStatus?.ownerId ? (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              disabled={tgBusy !== null}
+                              onClick={() => {
+                                setEditingTgUserId(ownerId);
+                                setEditingTgLabel(tgStatus.ownerLabel || '');
+                              }}
+                              title="Set or change display name for owner account"
+                            >
+                              <Pencil size={10} /> Rename
+                            </button>
+                          ) : null}
+                        </>
+                      )}
                     </div>
-                  </div>
-                ) : null}
+                  );
+                })() : null}
 
                 {(tgStatus?.allowedUsers || []).map((u) => {
+                  const isEditing = editingTgUserId === u.id;
                   const display = u.label || u.firstName || (u.username ? `@${u.username}` : 'Allowed user');
                   return (
                     <div key={u.id} className="out-file-row" style={{ padding: '5px 9px' }}>
-                      <div className="row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
-                        <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{u.id}</span>
-                        <span style={{ fontSize: 12, color: 'var(--text-1)' }}>{display}</span>
-                        {u.username && !display.includes(`@${u.username}`) ? (
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>@{u.username}</span>
-                        ) : null}
-                        <span className={`badge ${u.addedVia === 'password' ? 'cyan' : ''}`}>
-                          {u.addedVia === 'password' ? 'via password' : 'added manually'}
-                        </span>
-                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
-                          {fmtRelativeTime(u.addedAt)}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-danger"
-                        disabled={tgBusy !== null}
-                        onClick={() => void handleRemoveTgUser(u.id)}
-                        title={`Revoke access for ${u.id}`}
-                      >
-                        {tgBusy === `rm-${u.id}` ? <Loader2 size={10} className="spin" /> : <Trash2 size={10} />}
-                        Remove
-                      </button>
+                      {isEditing ? (
+                        <div className="row" style={{ gap: 5, flex: 1, minWidth: 0 }}>
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)', flexShrink: 0 }}>
+                            {u.id}
+                          </span>
+                          <input
+                            type="text"
+                            className="input"
+                            style={{ height: 26, fontSize: 12, flex: 1, minWidth: 120 }}
+                            placeholder={u.firstName || (u.username ? `@${u.username}` : 'Custom label')}
+                            aria-label={`Rename Telegram account ${u.id}`}
+                            maxLength={60}
+                            autoFocus
+                            value={editingTgLabel}
+                            onChange={(e) => setEditingTgLabel(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleRenameTgUser(u.id);
+                              if (e.key === 'Escape') {
+                                setEditingTgUserId(null);
+                                setEditingTgLabel('');
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-primary"
+                            disabled={tgBusy !== null}
+                            onClick={() => void handleRenameTgUser(u.id)}
+                            title="Save label (leave blank to use Telegram name)"
+                          >
+                            {tgBusy === `ren-${u.id}` ? <Loader2 size={10} className="spin" /> : <Check size={10} />}
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={tgBusy !== null}
+                            onClick={() => {
+                              setEditingTgUserId(null);
+                              setEditingTgLabel('');
+                            }}
+                            aria-label="Cancel rename"
+                          >
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                            <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{u.id}</span>
+                            <span style={{ fontSize: 12, color: 'var(--text-1)', fontWeight: 500 }}>{display}</span>
+                            {u.label && u.firstName && u.firstName.toLowerCase() !== u.label.toLowerCase() ? (
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                                ({u.firstName})
+                              </span>
+                            ) : null}
+                            {u.username && !display.includes(`@${u.username}`) ? (
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>@{u.username}</span>
+                            ) : null}
+                            <span className={`badge ${u.addedVia === 'password' ? 'cyan' : ''}`}>
+                              {u.addedVia === 'password' ? 'via password' : 'added manually'}
+                            </span>
+                            <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                              {fmtRelativeTime(u.addedAt)}
+                            </span>
+                          </div>
+                          <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              disabled={tgBusy !== null}
+                              onClick={() => {
+                                setEditingTgUserId(u.id);
+                                setEditingTgLabel(u.label || '');
+                              }}
+                              title={`Rename label for ${u.id}`}
+                            >
+                              <Pencil size={10} /> Rename
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-danger"
+                              disabled={tgBusy !== null}
+                              onClick={() => void handleRemoveTgUser(u.id)}
+                              title={`Revoke access for ${u.id}`}
+                            >
+                              {tgBusy === `rm-${u.id}` ? <Loader2 size={10} className="spin" /> : <Trash2 size={10} />}
+                              Remove
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
                   );
                 })}

@@ -65,6 +65,14 @@ export interface TelegramAllowedUser {
   lastSeenAt?: string;
 }
 
+export interface TelegramRecipientOption {
+  id: string;
+  label?: string;
+  username?: string;
+  firstName?: string;
+  isOwner?: boolean;
+}
+
 export interface TelegramBotStatus {
   configured: boolean;
   hasWebhookSecret: boolean;
@@ -77,6 +85,9 @@ export interface TelegramBotStatus {
   botName: string | null;
   ownerIdLocked: boolean;
   ownerId: string | null;
+  ownerLabel?: string | null;
+  ownerUsername?: string | null;
+  ownerFirstName?: string | null;
   allowPasswordLogin: boolean;
   allowedUsers: TelegramAllowedUser[];
   inboxCount: number;
@@ -246,7 +257,9 @@ export interface EncoderConfig {
   seedboxInitialUpLimitBytes?: number; // Initial upload limit bytes set at staging
   skipEncodeRequested?: boolean; // Mid-job signal to abort FFmpeg and upload raw downloaded file directly
   skipEncodeDelivery?: DeliveryMode; // Optional destination override when skipping encode mid-job
+  skipEncodeRecipients?: string[]; // Optional explicit Telegram recipient IDs when skipping encode mid-job
   delivery?: DeliveryMode;
+  telegramRecipients?: string[]; // Explicit numeric Telegram user IDs to deliver output media to (never falls back to TG_OWNER_ID)
   tgMeta?: TelegramSourceMeta;
 }
 

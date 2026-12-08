@@ -47,6 +47,7 @@ import type {
   SeedboxTorrentSummary,
   SourceType,
   TelegramInboxItem,
+  TelegramRecipientOption,
   TorrentDownloadEngine,
   TorrentTrackerTier,
 } from '@shared/types.ts';
@@ -55,6 +56,7 @@ import { compressIndices, fmtBytes, fmtDuration, sourceLabel, summarizeConfig } 
 import { EncoderTabs } from './EncoderTabs.tsx';
 import { Modal } from './Modal.tsx';
 import { SeedboxPicker } from './SeedboxPicker.tsx';
+import { TelegramRecipientModal } from './TelegramRecipientModal.tsx';
 import { TorrentFileBrowser } from './TorrentFileBrowser.tsx';
 import type { TorrentPackMode } from '@shared/types.ts';
 
@@ -170,6 +172,10 @@ interface ComposerViewProps {
   bunkrHealth: BunkrHealth | null;
   seedboxHealth?: SeedboxHealth | null;
   onSeedboxHealthChange?: (h: SeedboxHealth) => void;
+  telegramRecipients?: TelegramRecipientOption[];
+  telegramConfigured?: boolean;
+  onRefreshTelegramRecipients?: () => Promise<void>;
+  onOpenSettings?: () => void;
   runnerCores: number;
   prefillUrl?: string | null;
   onPrefillConsumed?: () => void;
@@ -190,6 +196,10 @@ export function ComposerView({
   bunkrHealth,
   seedboxHealth,
   onSeedboxHealthChange,
+  telegramRecipients = [],
+  telegramConfigured = false,
+  onRefreshTelegramRecipients,
+  onOpenSettings,
   runnerCores,
   prefillUrl,
   onPrefillConsumed,
@@ -209,6 +219,12 @@ export function ComposerView({
   const [editingNameKey, setEditingNameKey] = useState<string | null>(null);
   const [remoteInspections, setRemoteInspections] = useState<Record<string, InspectionResponse>>({});
   const [recheckingSeedbox, setRecheckingSeedbox] = useState(false);
+  const [tgPicker, setTgPicker] = useState<
+    | { kind: 'dispatch'; delivery: DeliveryMode }
+    | { kind: 'inbox'; delivery: DeliveryMode; itemIds?: string[]; originSenderIds: string[] }
+    | null
+  >(null);
+  const [refreshingTgRecs, setRefreshingTgRecs] = useState(false);
 
   async function handleRecheckSeedbox() {
     if (recheckingSeedbox) return;
@@ -262,9 +278,39 @@ export function ComposerView({
     void refreshTgInbox(true);
   }, []);
 
-  async function handleStartTgInbox(itemIds?: string[]) {
+  async function handleRefreshTgRecs() {
+    if (!onRefreshTelegramRecipients || refreshingTgRecs) return;
+    setRefreshingTgRecs(true);
+    try {
+      await onRefreshTelegramRecipients();
+    } finally {
+      setRefreshingTgRecs(false);
+    }
+  }
+
+  function handleStartTgInbox(itemIds?: string[]) {
     if (!tgInbox.length || tgStarting) return;
-    if (state.config.delivery !== 'telegram' && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
+    const effDelivery: DeliveryMode = state.config.delivery || 'bunkr';
+    if (effDelivery !== 'telegram' && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
+      notify('Enter a name for the new Bunkr album first', 'err');
+      return;
+    }
+    if (effDelivery === 'telegram' || effDelivery === 'both') {
+      const targetItems = itemIds?.length ? tgInbox.filter((it) => itemIds.includes(it.id)) : tgInbox;
+      const originSenderIds = Array.from(new Set(targetItems.map((it) => String(it.chat_id || '').trim()).filter(Boolean)));
+      if (!telegramRecipients.length && onRefreshTelegramRecipients) {
+        void handleRefreshTgRecs();
+      }
+      setTgPicker({ kind: 'inbox', delivery: effDelivery, itemIds, originSenderIds });
+      return;
+    }
+    void executeStartTgInbox(itemIds, effDelivery);
+  }
+
+  async function executeStartTgInbox(itemIds?: string[], deliveryOverride?: DeliveryMode, recipientIds?: string[]) {
+    if (!tgInbox.length || tgStarting) return;
+    const effDelivery: DeliveryMode = deliveryOverride || state.config.delivery || 'bunkr';
+    if (effDelivery !== 'telegram' && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
       notify('Enter a name for the new Bunkr album first', 'err');
       return;
     }
@@ -273,11 +319,18 @@ export function ComposerView({
       const selAlbum = albums.find((a) => String(a.id) === String(state.albumId));
       const allPre = [...BUILTIN_PRESETS, ...customPresets];
       const preObj = allPre.find((p) => p.id === state.presetId);
+      const inboxConfig: EncoderConfig = {
+        ...state.config,
+        delivery: effDelivery,
+        ...(effDelivery === 'telegram' || effDelivery === 'both'
+          ? { telegramRecipients: recipientIds }
+          : { telegramRecipients: undefined }),
+      };
       const res = await api.telegramStartInbox({
         itemIds,
         presetId: state.presetId || 'custom',
         presetName: preObj?.name || 'Custom',
-        config: state.config,
+        config: inboxConfig,
         albumMode: state.albumMode,
         albumId: state.albumMode === 'existing' ? state.albumId : undefined,
         albumName: state.albumMode === 'existing' ? selAlbum?.name : undefined,
@@ -1294,9 +1347,8 @@ export function ComposerView({
     return out;
   }, [parsedUrls, preflights, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames, seedboxDecisions]);
 
-  async function handleDispatch(deliveryOverride?: DeliveryMode) {
-    const dispatchConfig: EncoderConfig = deliveryOverride ? { ...state.config, delivery: deliveryOverride } : state.config;
-    const effDelivery: DeliveryMode = dispatchConfig.delivery || 'bunkr';
+  function handleRequestDispatch(deliveryOverride?: DeliveryMode) {
+    const effDelivery: DeliveryMode = deliveryOverride || state.config.delivery || 'bunkr';
     if (!dispatchItems.length) {
       notify('Add at least one valid URL or .torrent file (with ≥1 selected file).', 'err');
       return;
@@ -1308,6 +1360,42 @@ export function ComposerView({
     }
     if (effDelivery !== 'telegram' && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
       notify('Enter a name for the new Bunkr album.', 'err');
+      return;
+    }
+    if (effDelivery === 'telegram' || effDelivery === 'both') {
+      if (!telegramRecipients.length && onRefreshTelegramRecipients) {
+        void handleRefreshTgRecs();
+      }
+      setTgPicker({ kind: 'dispatch', delivery: effDelivery });
+      return;
+    }
+    void handleDispatch('bunkr');
+  }
+
+  async function handleDispatch(deliveryOverride?: DeliveryMode, recipientIds?: string[]) {
+    const effDelivery: DeliveryMode = deliveryOverride || state.config.delivery || 'bunkr';
+    const dispatchConfig: EncoderConfig = {
+      ...state.config,
+      delivery: effDelivery,
+      ...(effDelivery === 'telegram' || effDelivery === 'both'
+        ? { telegramRecipients: recipientIds }
+        : { telegramRecipients: undefined }),
+    };
+    if (!dispatchItems.length) {
+      notify('Add at least one valid URL or .torrent file (with ≥1 selected file).', 'err');
+      return;
+    }
+    const sbErrEntry = Object.values(seedboxDecisions).find((d) => d.engine === 'seedbox' && d.spaceError);
+    if (sbErrEntry?.spaceError) {
+      notify(sbErrEntry.spaceError, 'err');
+      return;
+    }
+    if (effDelivery !== 'telegram' && state.albumMode === 'create_new' && !state.newAlbumName.trim()) {
+      notify('Enter a name for the new Bunkr album.', 'err');
+      return;
+    }
+    if ((effDelivery === 'telegram' || effDelivery === 'both') && (!recipientIds || recipientIds.length === 0)) {
+      setTgPicker({ kind: 'dispatch', delivery: effDelivery });
       return;
     }
     setSubmitting(true);
@@ -1389,7 +1477,7 @@ export function ComposerView({
   function handleTextareaKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !submitting && dispatchItems.length > 0) {
       e.preventDefault();
-      void handleDispatch();
+      handleRequestDispatch(state.config.delivery || 'bunkr');
     }
   }
 
@@ -2501,8 +2589,8 @@ export function ComposerView({
               const defDelivery: DeliveryMode = state.config.delivery || 'bunkr';
               const opts: Array<{ mode: DeliveryMode; label: string; hint: string }> = [
                 { mode: 'bunkr', label: 'Bunkr', hint: 'Upload to Bunkr only' },
-                { mode: 'both', label: 'Bunkr + Telegram', hint: 'Upload to Bunkr and send to Telegram' },
-                { mode: 'telegram', label: 'Telegram', hint: 'Send to Telegram only (no Bunkr upload)' },
+                { mode: 'both', label: 'Bunkr + Telegram', hint: 'Upload to Bunkr & pick Telegram recipient(s)' },
+                { mode: 'telegram', label: 'Telegram', hint: 'Pick Telegram recipient(s) only (no Bunkr upload)' },
               ];
               return (
                 <div className="start-wrap">
@@ -2514,8 +2602,8 @@ export function ComposerView({
                         type="button"
                         className="btn btn-primary btn-lg"
                         disabled={submitting || dispatchItems.length === 0}
-                        onClick={() => void handleDispatch(o.mode)}
-                        title={`${actionLabel}: ${o.hint}${defDelivery === o.mode ? ' (Ctrl+Enter default)' : ''}`}
+                        onClick={() => handleRequestDispatch(o.mode)}
+                        title={`${actionLabel}: ${o.hint}${defDelivery === o.mode ? ' (Ctrl+Enter default)' : ''}${o.mode !== 'bunkr' && !telegramConfigured && !telegramRecipients.length ? ' — configure Telegram in Settings first' : ''}`}
                       >
                         {submitting ? (
                           <Loader2 size={15} className="spin" />
@@ -2537,6 +2625,35 @@ export function ComposerView({
           </div>
         </div>
       </section>
+
+      {/* TELEGRAM RECIPIENT PICKER DIALOG */}
+      <TelegramRecipientModal
+        open={Boolean(tgPicker)}
+        delivery={tgPicker?.delivery || 'telegram'}
+        summaryText={
+          tgPicker?.kind === 'inbox'
+            ? `${tgPicker.itemIds?.length || tgInbox.length} Telegram inbox item${(tgPicker.itemIds?.length || tgInbox.length) === 1 ? '' : 's'}`
+            : `${dispatchItems.length} ${dispatchItems.length === 1 ? 'job' : 'jobs'}`
+        }
+        confirmVerb="Start & Send"
+        recipients={telegramRecipients}
+        originSenderIds={tgPicker?.kind === 'inbox' ? tgPicker.originSenderIds : undefined}
+        submitting={submitting || tgStarting}
+        refreshing={refreshingTgRecs}
+        onRefreshRecipients={onRefreshTelegramRecipients ? () => void handleRefreshTgRecs() : undefined}
+        onOpenSettings={onOpenSettings}
+        onClose={() => setTgPicker(null)}
+        onConfirm={(recipientIds) => {
+          const cur = tgPicker;
+          setTgPicker(null);
+          if (!cur) return;
+          if (cur.kind === 'inbox') {
+            void executeStartTgInbox(cur.itemIds, cur.delivery, recipientIds);
+          } else {
+            void handleDispatch(cur.delivery, recipientIds);
+          }
+        }}
+      />
 
       {/* SAVE CUSTOM PRESET DIALOG */}
       <Modal

@@ -18,6 +18,7 @@ import type {
   TelegramAllowedUser,
   TelegramBotStatus,
   TelegramInboxItem,
+  TelegramRecipientOption,
   TorrentTrackerTier,
 } from '@shared/types.ts';
 
@@ -105,6 +106,8 @@ export interface BootstrapResponse {
   bunkrHealth: BunkrHealth;
   repoInfo: RepoInfo;
   seedboxHealth?: SeedboxHealth;
+  telegramConfigured?: boolean;
+  telegramRecipients?: TelegramRecipientOption[];
 }
 
 export interface InspectionResponse {
@@ -279,10 +282,16 @@ export const api = {
       { method: 'POST' },
     ),
 
-  skipEncodeJob: (id: string, delivery?: DeliveryMode) =>
+  skipEncodeJob: (id: string, delivery?: DeliveryMode, recipients?: string[]) =>
     req<{ ok: boolean; delivery: DeliveryMode; status: string }>(
       `/api/jobs/${encodeURIComponent(id)}/skip-encode`,
-      { method: 'POST', body: JSON.stringify(delivery ? { delivery } : {}) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(delivery ? { delivery } : {}),
+          ...(recipients && recipients.length > 0 ? { recipients } : {}),
+        }),
+      },
     ),
 
   jobPreviewUrl: (id: string, size: 'thumb' | 'full' = 'thumb') =>
@@ -361,13 +370,40 @@ export const api = {
   telegramDisconnect: () =>
     req<{ ok: boolean; status: TelegramBotStatus }>('/api/telegram/disconnect', { method: 'POST' }),
   telegramTest: () => req<{ ok: boolean }>('/api/telegram/test', { method: 'POST' }),
+  telegramUsers: () =>
+    req<{
+      ok: boolean;
+      users: TelegramAllowedUser[];
+      recipients: TelegramRecipientOption[];
+      configured: boolean;
+      ownerId: string | null;
+      ownerLabel: string | null;
+      ownerUsername: string | null;
+      ownerFirstName: string | null;
+      allowPasswordLogin: boolean;
+    }>('/api/telegram/users'),
   telegramAddUser: (id: string, label?: string) =>
-    req<{ ok: boolean; user: TelegramAllowedUser; users: TelegramAllowedUser[] }>('/api/telegram/users', {
-      method: 'POST',
-      body: JSON.stringify({ id, label }),
+    req<{ ok: boolean; user: TelegramAllowedUser; users: TelegramAllowedUser[]; recipients?: TelegramRecipientOption[] }>(
+      '/api/telegram/users',
+      {
+        method: 'POST',
+        body: JSON.stringify({ id, label }),
+      },
+    ),
+  telegramRenameUser: (id: string, label: string) =>
+    req<{
+      ok: boolean;
+      isOwner: boolean;
+      ownerLabel: string | null;
+      user: TelegramAllowedUser | null;
+      users: TelegramAllowedUser[];
+      recipients?: TelegramRecipientOption[];
+    }>(`/api/telegram/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ label }),
     }),
   telegramRemoveUser: (id: string) =>
-    req<{ ok: boolean; removed: boolean; users: TelegramAllowedUser[] }>(
+    req<{ ok: boolean; removed: boolean; users: TelegramAllowedUser[]; recipients?: TelegramRecipientOption[] }>(
       `/api/telegram/users/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
     ),

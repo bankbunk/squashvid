@@ -19,9 +19,14 @@ class JobCancelledError(Exception):
 
 class SkipEncodeRequestedError(Exception):
     """Raised when the user requests skipping compression mid-job to upload the raw file directly."""
-    def __init__(self, delivery_override: str | None = None) -> None:
+    def __init__(
+        self,
+        delivery_override: str | None = None,
+        recipients_override: list[str] | None = None,
+    ) -> None:
         super().__init__("Skip encode requested by user")
         self.delivery_override = delivery_override
+        self.recipients_override = recipients_override
 
 
 class WebhookClient:
@@ -48,6 +53,7 @@ class WebhookClient:
         self.skip_encode_requested = False
         self.skip_encode_consumed = False
         self.skip_encode_delivery: str | None = None
+        self.skip_encode_recipients: list[str] | None = None
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "squash-runner/1.0"})
 
@@ -187,6 +193,11 @@ class WebhookClient:
                             dlv = j.get("skip_encode_delivery")
                             if dlv in ("bunkr", "telegram", "both"):
                                 self.skip_encode_delivery = str(dlv)
+                            recs = j.get("skip_encode_recipients")
+                            if isinstance(recs, list):
+                                clean_recs = [str(r).strip() for r in recs if str(r).strip().isdigit()]
+                                if clean_recs:
+                                    self.skip_encode_recipients = clean_recs
                 except Exception:
                     pass
         except Exception:
@@ -194,12 +205,12 @@ class WebhookClient:
         if self.cancelled:
             raise JobCancelledError("Cancelled by user")
         if status in ("probing", "encoding") and self.skip_encode_requested and not self.skip_encode_consumed:
-            raise SkipEncodeRequestedError(self.skip_encode_delivery)
+            raise SkipEncodeRequestedError(self.skip_encode_delivery, self.skip_encode_recipients)
 
     def raise_if_skip_encode(self) -> None:
         """Raise SkipEncodeRequestedError immediately if user already clicked Send Raw during download/queue."""
         if self.skip_encode_requested and not self.skip_encode_consumed:
-            raise SkipEncodeRequestedError(self.skip_encode_delivery)
+            raise SkipEncodeRequestedError(self.skip_encode_delivery, self.skip_encode_recipients)
 
     def upload_preview(self, preview: dict[str, Any]) -> bool:
         """Upload 2-tier frame collage to Cloudflare D1 (best-effort; never aborts a job)."""

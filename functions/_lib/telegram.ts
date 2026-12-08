@@ -35,6 +35,7 @@ import type {
   TelegramAllowedUser,
   TelegramBotStatus,
   TelegramInboxItem,
+  TelegramRecipientOption,
   TelegramSourceMeta,
 } from '../../shared/types.ts';
 
@@ -451,13 +452,22 @@ export async function addTelegramAllowedUser(
   if (!id) {
     return { ok: false, error: 'Enter a valid numeric Telegram User ID (5–16 digits).', users: current };
   }
-  const { ownerId } = await resolveTelegramCreds(env);
+  const { botToken, ownerId } = await resolveTelegramCreds(env);
   if (ownerId && id === ownerId) {
     return { ok: false, error: 'That ID is already the permanent bot owner.', users: current };
   }
   const label = opts?.label?.trim() ? opts.label.trim().slice(0, 60) : undefined;
-  const username = opts?.username?.replace(/^@+/, '').trim().slice(0, 60) || undefined;
-  const firstName = opts?.firstName?.trim().slice(0, 80) || undefined;
+  let username = opts?.username?.replace(/^@+/, '').trim().slice(0, 60) || undefined;
+  let firstName = opts?.firstName?.trim().slice(0, 80) || undefined;
+  if (botToken && (!username || !firstName)) {
+    const chatRes = await tgApi<{ username?: string; first_name?: string }>(botToken, 'getChat', { chat_id: id }).catch(
+      () => ({ ok: false as const, result: undefined }),
+    );
+    if (chatRes.ok && chatRes.result) {
+      if (!username && chatRes.result.username) username = String(chatRes.result.username).trim().slice(0, 60);
+      if (!firstName && chatRes.result.first_name) firstName = String(chatRes.result.first_name).trim().slice(0, 80);
+    }
+  }
   const now = nowIso();
 
   const existingIdx = current.findIndex((u) => u.id === id);
@@ -512,22 +522,137 @@ export async function removeTelegramAllowedUser(
   return { ok: true, removed, users: next };
 }
 
-export async function getTelegramAuthConfig(env: Env): Promise<{ allowPasswordLogin: boolean }> {
+export interface TelegramAuthConfig {
+  allowPasswordLogin: boolean;
+  ownerLabel?: string;
+  ownerUsername?: string;
+  ownerFirstName?: string;
+}
+
+export async function getTelegramAuthConfig(env: Env): Promise<TelegramAuthConfig> {
   const row = await env.DB.prepare('SELECT value_json FROM settings WHERE key = ?')
     .bind(AUTH_CONFIG_KEY)
     .first<{ value_json: string }>();
   if (!row) return { allowPasswordLogin: true };
-  const parsed = safeJsonParse<{ allowPasswordLogin?: boolean }>(row.value_json, {});
-  return { allowPasswordLogin: parsed.allowPasswordLogin !== false };
+  const parsed = safeJsonParse<Partial<TelegramAuthConfig>>(row.value_json, {});
+  return {
+    allowPasswordLogin: parsed.allowPasswordLogin !== false,
+    ownerLabel: typeof parsed.ownerLabel === 'string' && parsed.ownerLabel.trim() ? parsed.ownerLabel.trim().slice(0, 60) : undefined,
+    ownerUsername: typeof parsed.ownerUsername === 'string' && parsed.ownerUsername.trim() ? parsed.ownerUsername.trim().slice(0, 60) : undefined,
+    ownerFirstName: typeof parsed.ownerFirstName === 'string' && parsed.ownerFirstName.trim() ? parsed.ownerFirstName.trim().slice(0, 80) : undefined,
+  };
 }
 
 export async function setTelegramAuthConfig(
   env: Env,
   allowPasswordLogin: boolean,
-): Promise<{ allowPasswordLogin: boolean }> {
-  const next = { allowPasswordLogin: Boolean(allowPasswordLogin) };
+): Promise<TelegramAuthConfig> {
+  const prev = await getTelegramAuthConfig(env);
+  const next: TelegramAuthConfig = { ...prev, allowPasswordLogin: Boolean(allowPasswordLogin) };
   await saveSettingKey(env, AUTH_CONFIG_KEY, next);
   return next;
+}
+
+export async function renameTelegramUser(
+  env: Env,
+  rawId: string,
+  rawLabel: string,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  isOwner?: boolean;
+  ownerLabel?: string | null;
+  user?: TelegramAllowedUser;
+  users: TelegramAllowedUser[];
+}> {
+  const id = normalizeTelegramUserId(rawId);
+  const current = await listTelegramAllowedUsers(env, true);
+  if (!id) return { ok: false, error: 'Invalid Telegram user ID.', users: current };
+  const cleanLabel = String(rawLabel || '').trim().slice(0, 60);
+  const { ownerId } = await resolveTelegramCreds(env);
+  if (ownerId && id === ownerId) {
+    const prev = await getTelegramAuthConfig(env);
+    const next: TelegramAuthConfig = {
+      ...prev,
+      ownerLabel: cleanLabel || undefined,
+    };
+    await saveSettingKey(env, AUTH_CONFIG_KEY, next);
+    return { ok: true, isOwner: true, ownerLabel: cleanLabel || null, users: current };
+  }
+  const idx = current.findIndex((u) => u.id === id);
+  if (idx < 0) {
+    return { ok: false, error: 'Telegram user not found in allowed list.', users: current };
+  }
+  const updated: TelegramAllowedUser = {
+    ...current[idx],
+    label: cleanLabel || undefined,
+  };
+  current[idx] = updated;
+  await saveSettingKey(env, ALLOWED_USERS_KEY, current);
+  allowedUsersCache = { list: current.map((u) => ({ ...u })), at: Date.now() };
+  return { ok: true, isOwner: false, user: updated, users: current };
+}
+
+export async function listTelegramRecipients(env: Env): Promise<{
+  configured: boolean;
+  ownerId: string | null;
+  recipients: TelegramRecipientOption[];
+}> {
+  const [{ botToken, ownerId }, allowed, authCfg] = await Promise.all([
+    resolveTelegramCreds(env),
+    listTelegramAllowedUsers(env),
+    getTelegramAuthConfig(env),
+  ]);
+  const recipients: TelegramRecipientOption[] = [];
+  const cleanOwner = normalizeTelegramUserId(ownerId || '');
+  if (cleanOwner) {
+    recipients.push({
+      id: cleanOwner,
+      label: authCfg.ownerLabel,
+      username: authCfg.ownerUsername,
+      firstName: authCfg.ownerFirstName,
+      isOwner: true,
+    });
+  }
+  for (const u of allowed) {
+    if (cleanOwner && u.id === cleanOwner) continue;
+    recipients.push({
+      id: u.id,
+      label: u.label,
+      username: u.username,
+      firstName: u.firstName,
+      isOwner: false,
+    });
+  }
+  return {
+    configured: Boolean(botToken && recipients.length > 0),
+    ownerId: cleanOwner || null,
+    recipients,
+  };
+}
+
+export async function validateTelegramRecipients(
+  env: Env,
+  rawIds: unknown,
+): Promise<{ valid: string[]; invalid: string[]; configured: boolean }> {
+  const { configured, recipients } = await listTelegramRecipients(env);
+  const allowedSet = new Set(recipients.map((r) => r.id));
+  const arr = Array.isArray(rawIds) ? rawIds : typeof rawIds === 'string' && rawIds.trim() ? [rawIds] : [];
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  for (const item of arr) {
+    const clean = normalizeTelegramUserId(String(item || ''));
+    if (!clean) {
+      if (String(item || '').trim()) invalid.push(String(item));
+      continue;
+    }
+    if (seen.has(clean)) continue;
+    seen.add(clean);
+    if (allowedSet.has(clean)) valid.push(clean);
+    else invalid.push(clean);
+  }
+  return { valid, invalid, configured };
 }
 
 async function touchAllowedUserProfile(env: Env, user: TgUser, allowed: TelegramAllowedUser[]): Promise<void> {
@@ -1057,10 +1182,18 @@ export async function dispatchTelegramInbox(
         : `${sbLabelName}: Ready (100%) · waiting for GitHub runner...`
       : 'Waiting for GitHub runner...';
 
+    const explicitRecipients =
+      delivery === 'telegram' || delivery === 'both'
+        ? Array.isArray(opts.config.telegramRecipients) && opts.config.telegramRecipients.length > 0
+          ? opts.config.telegramRecipients
+          : [String(item.chat_id)]
+        : undefined;
+
     const itemConfig: EncoderConfig = {
       ...BASE_ENCODER_CONFIG,
       ...opts.config,
       delivery,
+      ...(explicitRecipients ? { telegramRecipients: explicitRecipients } : { telegramRecipients: undefined }),
       ...(cleanCustom ? { customName: cleanCustom } : {}),
       ...(tgMeta ? { tgMeta } : {}),
       ...(stagedSb
@@ -1137,6 +1270,7 @@ export async function dispatchTelegramInbox(
         album_url: albumUrl,
         delivery,
         tg_meta: tgMeta || null,
+        ...(explicitRecipients ? { telegram_recipients: explicitRecipients } : {}),
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
         ...(stagedSb && runnerSeedbox
           ? {
@@ -3898,16 +4032,42 @@ export async function getTelegramBotStatus(env: Env, requestUrl?: string): Promi
       botName: null,
       ownerIdLocked: Boolean(ownerId),
       ownerId: ownerId || null,
+      ownerLabel: authCfg.ownerLabel || null,
+      ownerUsername: authCfg.ownerUsername || null,
+      ownerFirstName: authCfg.ownerFirstName || null,
       allowPasswordLogin: authCfg.allowPasswordLogin,
       allowedUsers,
       inboxCount,
     };
   }
 
-  const [me, wh] = await Promise.all([
+  const cleanOwner = normalizeTelegramUserId(ownerId || '');
+  const [me, wh, ownerChat] = await Promise.all([
     tgApi<{ username?: string; first_name?: string }>(botToken, 'getMe'),
     tgApi<{ url?: string; pending_update_count?: number; last_error_message?: string }>(botToken, 'getWebhookInfo'),
+    cleanOwner
+      ? tgApi<{ username?: string; first_name?: string }>(botToken, 'getChat', { chat_id: cleanOwner }).catch(() => ({
+          ok: false as const,
+          result: undefined,
+        }))
+      : Promise.resolve({ ok: false as const, result: undefined }),
   ]);
+
+  let ownerUsername = authCfg.ownerUsername || null;
+  let ownerFirstName = authCfg.ownerFirstName || null;
+  if (ownerChat.ok && ownerChat.result) {
+    const nextU = ownerChat.result.username?.trim().slice(0, 60) || null;
+    const nextF = ownerChat.result.first_name?.trim().slice(0, 80) || null;
+    if (nextU !== (authCfg.ownerUsername || null) || nextF !== (authCfg.ownerFirstName || null)) {
+      ownerUsername = nextU;
+      ownerFirstName = nextF;
+      await saveSettingKey(env, AUTH_CONFIG_KEY, {
+        ...authCfg,
+        ownerUsername: nextU || undefined,
+        ownerFirstName: nextF || undefined,
+      }).catch(() => {});
+    }
+  }
 
   const whUrl = wh.ok ? String(wh.result?.url || '') : '';
   return {
@@ -3922,6 +4082,9 @@ export async function getTelegramBotStatus(env: Env, requestUrl?: string): Promi
     botName: me.result?.first_name || null,
     ownerIdLocked: Boolean(ownerId && /^\d+$/.test(ownerId)),
     ownerId: ownerId || null,
+    ownerLabel: authCfg.ownerLabel || null,
+    ownerUsername,
+    ownerFirstName,
     allowPasswordLogin: authCfg.allowPasswordLogin,
     allowedUsers,
     inboxCount,

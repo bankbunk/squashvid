@@ -159,6 +159,7 @@ export async function sendCompletionNotifications(
     destination?: string | null;
     telegramDelivered?: boolean;
     targetChatId?: string | null;
+    targetChatIds?: string[] | null;
     torrentUploadedBytes?: number | null;
     torrentRatio?: number | null;
     torrentRoute?: string | null;
@@ -206,10 +207,14 @@ export async function sendCompletionNotifications(
   }
 
   const botToken = (settings.telegramBotToken || fallbackCreds?.botToken || '').trim();
-  const chatId = (summary.targetChatId || settings.telegramChatId || fallbackCreds?.chatId || '').trim();
+  const explicitTargets = Array.isArray(summary.targetChatIds)
+    ? Array.from(new Set(summary.targetChatIds.map((c) => String(c || '').trim()).filter((c) => /^\d{5,16}$/.test(c))))
+    : [];
+  const defaultChat = (summary.targetChatId || settings.telegramChatId || fallbackCreds?.chatId || '').trim();
+  const chatTargets = explicitTargets.length > 0 ? explicitTargets : defaultChat ? [defaultChat] : [];
   // Skip redundant plain-text success ping when the runner already delivered the compressed video to Telegram
   const skipTg = isOk && Boolean(summary.telegramDelivered);
-  if (botToken && chatId && !skipTg) {
+  if (botToken && chatTargets.length > 0 && !skipTg) {
     const fileUrl = summary.firstUrl && /^https?:\/\//i.test(summary.firstUrl) ? summary.firstUrl : null;
     const albumUrl = summary.albumUrl && /^https?:\/\//i.test(summary.albumUrl) ? summary.albumUrl : null;
     const seedLineHtml =
@@ -245,19 +250,21 @@ export async function sendCompletionNotifications(
       ]);
     }
 
-    tasks.push(
-      fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: html.slice(0, 4000),
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-          ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
-        }),
-      }).catch(() => {}),
-    );
+    for (const cid of chatTargets) {
+      tasks.push(
+        fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: cid,
+            text: html.slice(0, 4000),
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
+          }),
+        }).catch(() => {}),
+      );
+    }
   }
   if (tasks.length) await Promise.allSettled(tasks);
 }

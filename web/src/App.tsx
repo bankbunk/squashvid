@@ -24,6 +24,7 @@ import type {
   JobRecord,
   PresetDefinition,
   SeedboxHealth,
+  TelegramRecipientOption,
   ToastLevel,
 } from '@shared/types.ts';
 import { api, ApiError, VERIFY_NEEDED_EVENT, VERIFY_OK_EVENT, type BunkrHealth, type RepoInfo } from './lib/api.ts';
@@ -124,6 +125,8 @@ export function App() {
   const [bunkrHealth, setBunkrHealth] = useState<BunkrHealth | null>(null);
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [seedboxHealth, setSeedboxHealth] = useState<SeedboxHealth | null>(null);
+  const [telegramRecipients, setTelegramRecipients] = useState<TelegramRecipientOption[]>([]);
+  const [telegramConfigured, setTelegramConfigured] = useState(false);
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
   const [bootstrapHydrated, setBootstrapHydrated] = useState(false);
 
@@ -345,6 +348,8 @@ export function App() {
       setBunkrHealth(b.bunkrHealth);
       setRepoInfo(b.repoInfo);
       setSeedboxHealth(b.seedboxHealth ?? null);
+      setTelegramRecipients(b.telegramRecipients ?? []);
+      setTelegramConfigured(Boolean(b.telegramConfigured));
       bootstrappedRef.current = true;
       setSyncStatus('synced');
     } catch (err) {
@@ -501,17 +506,43 @@ export function App() {
 
   const handleLoadIntoComposer = useCallback(
     (job: JobRecord) => {
+      const cleanCfg: EncoderConfig = { ...job.config };
+      delete cleanCfg.telegramRecipients;
+      delete cleanCfg.skipEncodeRequested;
+      delete cleanCfg.skipEncodeDelivery;
+      delete cleanCfg.skipEncodeRecipients;
+      delete cleanCfg.tgMeta;
       setPrefillUrl(job.source_url);
       handleComposerStateChange({
         ...composerState,
         presetId: job.preset_id,
-        config: { ...job.config },
+        config: cleanCfg,
         settingsExpanded: true,
       });
       setPage('new');
       notify('Loaded job settings into New Job', 'info');
     },
     [composerState, handleComposerStateChange, notify],
+  );
+
+  const refreshTelegramRecipients = useCallback(async () => {
+    try {
+      const res = await api.telegramUsers();
+      if (res.ok) {
+        setTelegramRecipients(res.recipients || []);
+        setTelegramConfigured(Boolean(res.configured));
+      }
+    } catch {
+      /* ignore transient refresh failure */
+    }
+  }, []);
+
+  const handleTelegramRecipientsChange = useCallback(
+    (next: TelegramRecipientOption[], configured?: boolean) => {
+      setTelegramRecipients(next);
+      if (typeof configured === 'boolean') setTelegramConfigured(configured);
+    },
+    [],
   );
 
   const runnerCores = repoInfo && !repoInfo.isPrivate ? 4 : 2;
@@ -676,6 +707,10 @@ export function App() {
             bunkrHealth={bunkrHealth}
             seedboxHealth={seedboxHealth}
             onSeedboxHealthChange={setSeedboxHealth}
+            telegramRecipients={telegramRecipients}
+            telegramConfigured={telegramConfigured}
+            onRefreshTelegramRecipients={refreshTelegramRecipients}
+            onOpenSettings={() => setPage('settings')}
             runnerCores={runnerCores}
             prefillUrl={prefillUrl}
             onPrefillConsumed={() => setPrefillUrl(null)}
@@ -694,6 +729,9 @@ export function App() {
             albums={albums}
             onRefreshAlbums={refreshAlbums}
             onAlbumCreated={handleAlbumCreated}
+            telegramRecipients={telegramRecipients}
+            onRefreshTelegramRecipients={refreshTelegramRecipients}
+            onOpenSettings={() => setPage('settings')}
             loading={jobsLoading}
             initialLoading={!jobsHydrated}
             statsLoading={statsLoading}
@@ -717,6 +755,7 @@ export function App() {
             repoInfo={repoInfo}
             seedboxHealth={seedboxHealth}
             onSeedboxHealthChange={setSeedboxHealth}
+            onTelegramRecipientsChange={handleTelegramRecipientsChange}
             onLogout={async () => {
               await api.logout();
               bootstrappedRef.current = false;

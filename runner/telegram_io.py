@@ -69,16 +69,62 @@ def get_telegram_env() -> tuple[int, str, str, str]:
     return api_id, api_hash, bot_token, owner_id
 
 
-def check_telegram_upload_ready(tg_meta: dict[str, Any] | None = None) -> None:
-    """Fail fast before encoding if Telegram delivery credentials are missing."""
-    api_id, api_hash, bot_token, owner_id = get_telegram_env()
-    target_chat = str((tg_meta or {}).get("chatId") or owner_id or "").strip()
+def resolve_telegram_recipients(
+    tg_meta: dict[str, Any] | None = None,
+    recipients: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Return deduplicated numeric target chat IDs. Never falls back to TG_OWNER_ID."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if recipients:
+        for raw in recipients:
+            cid = str(raw or "").strip()
+            if cid.isdigit() and 5 <= len(cid) <= 16 and cid not in seen:
+                seen.add(cid)
+                mask_value(cid)
+                out.append(cid)
+    if not out and tg_meta:
+        cid = str(tg_meta.get("chatId") or "").strip()
+        if cid.isdigit() and 5 <= len(cid) <= 16:
+            mask_value(cid)
+            out.append(cid)
+    return out
+
+
+def check_telegram_upload_ready(
+    tg_meta: dict[str, Any] | None = None,
+    recipients: list[str] | tuple[str, ...] | None = None,
+) -> None:
+    """Fail fast before encoding if Telegram delivery credentials or explicit recipients are missing."""
+    api_id, api_hash, bot_token, _owner_id = get_telegram_env()
+    target_chats = resolve_telegram_recipients(tg_meta, recipients)
     if not bot_token:
         raise RuntimeError("TG_BOT_TOKEN secret is not configured in GitHub Actions.")
-    if not target_chat:
-        raise RuntimeError("TG_OWNER_ID secret is missing for Telegram delivery.")
+    if not target_chats:
+        raise RuntimeError("No Telegram recipient(s) specified for this job.")
     if not api_id or not api_hash:
         raise RuntimeError("TG_API_ID / TG_API_HASH secrets are required for large (>50 MB) Telegram uploads.")
+
+    # Fast preflight reachability check so jobs don't waste hours encoding for unreachable chats
+    explicit_errors: list[str] = []
+    any_ok = False
+    for cid in target_chats:
+        res = _bot_api_post(bot_token, "getChat", {"chat_id": cid}, timeout=10)
+        if res.get("ok"):
+            any_ok = True
+        else:
+            desc = str(res.get("description") or "").strip()
+            low = desc.lower()
+            if any(k in low for k in ("chat not found", "blocked", "deactivated", "forbidden", "can't initiate")):
+                explicit_errors.append(desc)
+            else:
+                # Transient or non-fatal network glitch — do not false-fail preflight
+                any_ok = True
+    if not any_ok and explicit_errors:
+        raise RuntimeError(
+            f"None of the {len(target_chats)} selected Telegram recipient(s) can receive bot DMs "
+            f"({explicit_errors[0]}). Each user must send /start to the bot first."
+        )
 
 
 def _fmt_size(b: int | None) -> str:
@@ -873,6 +919,67 @@ def _build_upload_caption(
     return "\n".join(lines)[:1020]
 
 
+def _build_inline_reply_markup(
+    bunkr_url: str | None,
+    album_url: str | None,
+) -> dict[str, Any] | None:
+    buttons: list[dict[str, str]] = []
+    if bunkr_url and bunkr_url.startswith(("http://", "https://")):
+        buttons.append({"text": "🔗 Direct Link", "url": bunkr_url})
+    if album_url and album_url.startswith(("http://", "https://")):
+        buttons.append({"text": "📂 Open Album", "url": album_url})
+    if not buttons:
+        return None
+    return {"inline_keyboard": [buttons]}
+
+
+def _is_permanent_recipient_error(desc: str) -> bool:
+    low = (desc or "").lower()
+    return any(k in low for k in ("blocked", "chat not found", "deactivated", "user_is_blocked", "can't initiate", "forbidden"))
+
+
+def _copy_message_to_recipients(
+    bot_token: str,
+    from_chat_id: str,
+    message_id: int,
+    extra_chat_ids: list[str],
+    *,
+    bunkr_url: str | None = None,
+    album_url: str | None = None,
+) -> tuple[dict[str, int], dict[str, str]]:
+    """Instantly deliver an already-uploaded bot message to additional recipients via Bot API copyMessage (zero re-upload, no 'Forwarded from' header)."""
+    delivered: dict[str, int] = {}
+    failed: dict[str, str] = {}
+    markup = _build_inline_reply_markup(bunkr_url, album_url)
+
+    for target_cid in extra_chat_ids:
+        payload: dict[str, Any] = {
+            "chat_id": target_cid,
+            "from_chat_id": from_chat_id,
+            "message_id": int(message_id),
+        }
+        if markup:
+            payload["reply_markup"] = markup
+
+        last_err = "copyMessage failed"
+        ok = False
+        for attempt in range(1, 3):
+            res = _bot_api_post(bot_token, "copyMessage", payload, timeout=25)
+            if res.get("ok") and res.get("result", {}).get("message_id"):
+                delivered[target_cid] = int(res["result"]["message_id"])
+                ok = True
+                break
+            last_err = str(res.get("description") or "copyMessage failed").strip()
+            retry_after = int(((res.get("parameters") or {}).get("retry_after") or 0))
+            if _is_permanent_recipient_error(last_err):
+                break
+            if attempt < 2:
+                time.sleep(min(max(retry_after, 2), 30))
+        if not ok:
+            failed[target_cid] = last_err
+    return delivered, failed
+
+
 def _try_bot_api_small_upload(
     bot_token: str,
     chat_id: str,
@@ -887,10 +994,10 @@ def _try_bot_api_small_upload(
     reply_to: int | None,
     bunkr_url: str | None,
     album_url: str | None,
-) -> int | None:
+) -> tuple[int | None, str | None]:
     size = os.path.getsize(file_path)
     if size > BOT_API_UP_LIMIT:
-        return None
+        return None, None
     method = "sendVideo" if is_video else "sendDocument"
     field = "video" if is_video else "document"
     data: dict[str, Any] = {
@@ -910,13 +1017,9 @@ def _try_bot_api_small_upload(
         if height > 0:
             data["height"] = str(height)
 
-    buttons: list[dict[str, str]] = []
-    if bunkr_url and bunkr_url.startswith(("http://", "https://")):
-        buttons.append({"text": "🔗 Direct Link", "url": bunkr_url})
-    if album_url and album_url.startswith(("http://", "https://")):
-        buttons.append({"text": "📂 Open Album", "url": album_url})
-    if buttons:
-        data["reply_markup"] = json.dumps({"inline_keyboard": [buttons]})
+    markup = _build_inline_reply_markup(bunkr_url, album_url)
+    if markup:
+        data["reply_markup"] = json.dumps(markup)
 
     files: dict[str, Any] = {}
     fh = open(file_path, "rb")
@@ -929,14 +1032,14 @@ def _try_bot_api_small_upload(
         j = resp.json()
         if j.get("ok") and j.get("result", {}).get("message_id"):
             log_info(f"[telegram] uploaded small file via Bot API ({size / 1_000_000:.1f} MB)", flush=True)
-            return int(j["result"]["message_id"])
-    except Exception:
-        return None
+            return int(j["result"]["message_id"]), None
+        return None, str(j.get("description") or f"HTTP {resp.status_code}").strip()
+    except Exception as exc:
+        return None, str(exc)
     finally:
         fh.close()
         if tfh is not None:
             tfh.close()
-    return None
 
 
 async def _parallel_upload_file(
@@ -1044,11 +1147,60 @@ async def _parallel_upload_file(
                     pass
 
 
+async def _resolve_user_peer(
+    client: Any,
+    bot_token: str,
+    chat_id_int: int,
+    *,
+    reply_to: int | None = None,
+    probe_text: str = "📤 Preparing Telegram delivery…",
+) -> tuple[Any, int | None]:
+    """Resolve an InputPeerUser for chat_id_int, returning (peer, optional_temp_probe_msg_id)."""
+    from telethon.tl.types import InputPeerUser
+
+    if reply_to and reply_to > 0:
+        _, users = await _fetch_message_by_id(client, int(reply_to))
+        for u in users:
+            if int(getattr(u, "id", 0)) == chat_id_int and getattr(u, "access_hash", None) is not None:
+                return InputPeerUser(user_id=chat_id_int, access_hash=int(u.access_hash)), None
+
+    temp_probe_id: int | None = None
+    probe_res = _bot_api_post(
+        bot_token,
+        "sendMessage",
+        {
+            "chat_id": str(chat_id_int),
+            "text": probe_text,
+            "disable_notification": True,
+        },
+        timeout=15,
+    )
+    if probe_res.get("ok") and probe_res.get("result", {}).get("message_id"):
+        temp_probe_id = int(probe_res["result"]["message_id"])
+        _, users = await _fetch_message_by_id(client, temp_probe_id)
+        for u in users:
+            if int(getattr(u, "id", 0)) == chat_id_int and getattr(u, "access_hash", None) is not None:
+                return InputPeerUser(user_id=chat_id_int, access_hash=int(u.access_hash)), temp_probe_id
+    else:
+        desc = str(probe_res.get("description") or "").strip()
+        if _is_permanent_recipient_error(desc):
+            raise RuntimeError(desc)
+
+    try:
+        peer = await client.get_input_entity(chat_id_int)
+        return peer, temp_probe_id
+    except Exception:
+        if temp_probe_id:
+            _bot_api_post(bot_token, "deleteMessage", {"chat_id": str(chat_id_int), "message_id": temp_probe_id}, timeout=10)
+        raise
+
+
 async def _mtproto_upload_async(
     api_id: int,
     api_hash: str,
     bot_token: str,
-    chat_id_int: int,
+    chat_ids: list[int],
+    reply_to_chat_id: int | None,
     reply_to: int | None,
     file_path: str,
     display_name: str,
@@ -1058,49 +1210,63 @@ async def _mtproto_upload_async(
     duration: int,
     thumb_path: str | None,
     is_video: bool,
+    bunkr_url: str | None,
+    album_url: str | None,
     progress_cb: UploadProgressFn | None,
     slot: _AcquiredSlot,
-) -> int:
-    from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, InputPeerUser
+) -> tuple[str, int, dict[str, int], dict[str, str]]:
+    from telethon.tl.types import (
+        DocumentAttributeFilename,
+        DocumentAttributeVideo,
+        KeyboardButtonRow,
+        KeyboardButtonUrl,
+        ReplyInlineMarkup,
+    )
 
     renew_cb = slot.renew_cb
     client = await _start_bot_client(api_id, api_hash, bot_token, slot=slot)
-    temp_probe_id: int | None = None
+    temp_probes: list[tuple[str, int]] = []
+    delivered: dict[str, int] = {}
+    failed: dict[str, str] = {}
     try:
-        # 1. Resolve user's access_hash from existing reply_to message first (zero extra chat clutter!)
-        peer: Any = None
-        if reply_to and reply_to > 0:
-            _, users = await _fetch_message_by_id(client, int(reply_to))
-            for u in users:
-                if int(getattr(u, "id", 0)) == chat_id_int and getattr(u, "access_hash", None) is not None:
-                    peer = InputPeerUser(user_id=chat_id_int, access_hash=int(u.access_hash))
-                    break
-
-        # 2. Only for web-launched URL jobs (no DM reply_to), send & immediately delete a tiny silent probe msg
-        if peer is None:
-            probe_res = _bot_api_post(
-                bot_token,
-                "sendMessage",
-                {
-                    "chat_id": str(chat_id_int),
-                    "text": f"📤 Uploading to Telegram ({_fmt_size(os.path.getsize(file_path))})…",
-                    "disable_notification": True,
-                },
-                timeout=15,
-            )
-            if probe_res.get("ok") and probe_res.get("result", {}).get("message_id"):
-                temp_probe_id = int(probe_res["result"]["message_id"])
-                _, users = await _fetch_message_by_id(client, temp_probe_id)
-                for u in users:
-                    if int(getattr(u, "id", 0)) == chat_id_int and getattr(u, "access_hash", None) is not None:
-                        peer = InputPeerUser(user_id=chat_id_int, access_hash=int(u.access_hash))
-                        break
-        if peer is None:
-            peer = await client.get_input_entity(chat_id_int)
-
         total = os.path.getsize(file_path)
+        probe_msg = f"📤 Uploading to Telegram ({_fmt_size(total)})…"
+
+        # 1. Resolve the first reachable recipient as primary upload target
+        primary_cid: int | None = None
+        primary_peer: Any = None
+        remaining_ids: list[int] = []
+        for idx_c, cid_int in enumerate(chat_ids):
+            try:
+                use_reply = reply_to if (reply_to and reply_to_chat_id and cid_int == reply_to_chat_id) else None
+                peer, probe_id = await _resolve_user_peer(
+                    client,
+                    bot_token,
+                    cid_int,
+                    reply_to=use_reply,
+                    probe_text=probe_msg,
+                )
+                if probe_id:
+                    temp_probes.append((str(cid_int), probe_id))
+                primary_cid = cid_int
+                primary_peer = peer
+                remaining_ids = chat_ids[idx_c + 1 :]
+                break
+            except Exception as exc:
+                if slot.is_pooled and _is_session_invalid_error(exc):
+                    raise _InvalidPooledSession(exc.__class__.__name__) from exc
+                failed[str(cid_int)] = str(exc)
+
+        if primary_cid is None or primary_peer is None:
+            first_err = next(iter(failed.values()), "Could not reach any selected Telegram recipient")
+            raise RuntimeError(f"Telegram delivery failed for all {len(chat_ids)} recipient(s): {first_err}")
+
+        # 2. Upload file ONCE via MTProto
         started = time.monotonic()
-        log_info(f"[telegram] starting MTProto upload ({total / 1_000_000:.1f} MB)", flush=True)
+        log_info(
+            f"[telegram] starting MTProto upload ({total / 1_000_000:.1f} MB for {len(chat_ids)} recipient(s))",
+            flush=True,
+        )
 
         uploaded_handle: Any = None
         used_parallel = False
@@ -1146,8 +1312,16 @@ async def _mtproto_upload_async(
                 ),
             )
 
+        mt_btns: list[Any] = []
+        if bunkr_url and bunkr_url.startswith(("http://", "https://")):
+            mt_btns.append(KeyboardButtonUrl(text="🔗 Direct Link", url=bunkr_url))
+        if album_url and album_url.startswith(("http://", "https://")):
+            mt_btns.append(KeyboardButtonUrl(text="📂 Open Album", url=album_url))
+        mt_markup = ReplyInlineMarkup(rows=[KeyboardButtonRow(buttons=mt_btns)]) if mt_btns else None
+
+        primary_reply = reply_to if (reply_to and reply_to_chat_id and primary_cid == reply_to_chat_id) else None
         sent = await client.send_file(
-            peer,
+            primary_peer,
             uploaded_handle,
             caption=caption,
             parse_mode="html",
@@ -1155,24 +1329,71 @@ async def _mtproto_upload_async(
             attributes=attrs,
             supports_streaming=is_video,
             force_document=not is_video,
-            reply_to=reply_to if (reply_to and reply_to > 0) else None,
+            reply_to=primary_reply,
+            buttons=mt_markup,
             mime_type="video/mp4" if (is_video and display_name.lower().endswith(".mp4")) else None,
         )
+        primary_msg_id = int(getattr(sent, "id", 0))
+        delivered[str(primary_cid)] = primary_msg_id
         el = max(0.1, time.monotonic() - started)
         log_info(
             f"[telegram] uploaded {total / 1_000_000:.1f} MB in {el:.1f}s "
             f"({total / el / 1_000_000:.1f} MB/s, mode={'parallel' if used_parallel else 'stream'})",
             flush=True,
         )
-        return int(getattr(sent, "id", 0))
+
+        # 3. Fan out instantly to all remaining recipients (zero re-upload)
+        if remaining_ids and primary_msg_id > 0:
+            extra_strs = [str(x) for x in remaining_ids]
+            copied_ok, copied_err = _copy_message_to_recipients(
+                bot_token,
+                str(primary_cid),
+                primary_msg_id,
+                extra_strs,
+                bunkr_url=bunkr_url,
+                album_url=album_url,
+            )
+            delivered.update(copied_ok)
+
+            # For any non-permanent copyMessage error, fall back to in-session MTProto media reference (still zero re-upload)
+            for fail_cid, fail_desc in copied_err.items():
+                if _is_permanent_recipient_error(fail_desc) or not getattr(sent, "media", None):
+                    failed[fail_cid] = fail_desc
+                    continue
+                try:
+                    other_cid_int = int(fail_cid)
+                    other_reply = reply_to if (reply_to and reply_to_chat_id and other_cid_int == reply_to_chat_id) else None
+                    other_peer, other_probe = await _resolve_user_peer(
+                        client,
+                        bot_token,
+                        other_cid_int,
+                        reply_to=other_reply,
+                        probe_text="📤 Sending video…",
+                    )
+                    if other_probe:
+                        temp_probes.append((fail_cid, other_probe))
+                    sent_extra = await client.send_file(
+                        other_peer,
+                        sent.media,
+                        caption=caption,
+                        parse_mode="html",
+                        supports_streaming=is_video,
+                        reply_to=other_reply,
+                        buttons=mt_markup,
+                    )
+                    delivered[fail_cid] = int(getattr(sent_extra, "id", 0))
+                except Exception as fb_exc:
+                    failed[fail_cid] = f"{fail_desc}; MTProto fallback: {fb_exc}"
+
+        return str(primary_cid), primary_msg_id, delivered, failed
     except Exception as exc:
         if slot.is_pooled and not isinstance(exc, (_InvalidPooledSession, _AuthFloodWaitSignal, JobCancelledError)) and _is_session_invalid_error(exc):
             raise _InvalidPooledSession(exc.__class__.__name__) from exc
         raise
     finally:
         await client.disconnect()
-        if temp_probe_id:
-            _bot_api_post(bot_token, "deleteMessage", {"chat_id": str(chat_id_int), "message_id": temp_probe_id}, timeout=10)
+        for p_cid, p_mid in temp_probes:
+            _bot_api_post(bot_token, "deleteMessage", {"chat_id": p_cid, "message_id": p_mid}, timeout=10)
 
 
 def upload_telegram_output(
@@ -1190,16 +1411,18 @@ def upload_telegram_output(
     album_name: str | None = None,
     album_url: str | None = None,
     tg_meta: dict[str, Any] | None = None,
+    recipients: list[str] | tuple[str, ...] | None = None,
     webhook_client: Any = None,
     progress_cb: UploadProgressFn | None = None,
 ) -> dict[str, Any]:
-    """Upload compressed media directly to the owner's Telegram DM (up to 2 GB)."""
-    api_id, api_hash, bot_token, owner_id = get_telegram_env()
+    """Upload compressed media once (up to 2 GB) and fan out instantaneously to all selected Telegram recipients."""
+    api_id, api_hash, bot_token, _owner_id = get_telegram_env()
     meta = tg_meta or {}
-    chat_id = str(meta.get("chatId") or owner_id or "").strip()
-    if not bot_token or not chat_id:
-        raise RuntimeError("Missing TG_BOT_TOKEN or TG_OWNER_ID for Telegram delivery.")
-    mask_value(chat_id)
+    target_ids = resolve_telegram_recipients(meta, recipients)
+    if not bot_token:
+        raise RuntimeError("Missing TG_BOT_TOKEN for Telegram delivery.")
+    if not target_ids:
+        raise RuntimeError("No Telegram recipient(s) specified for this job.")
     mask_value(display_name)
 
     size = os.path.getsize(file_path)
@@ -1208,6 +1431,8 @@ def upload_telegram_output(
 
     ext = os.path.splitext(display_name)[1].lower()
     is_video = ext in VIDEO_STREAM_EXTS and width > 0 and height > 0
+    origin_chat_id = str(meta.get("chatId") or "").strip()
+    origin_chat_int = int(origin_chat_id) if origin_chat_id.isdigit() else None
     reply_to_raw = meta.get("replyToMessageId") or meta.get("messageId")
     reply_to = int(reply_to_raw) if reply_to_raw and str(reply_to_raw).isdigit() else None
 
@@ -1228,32 +1453,78 @@ def upload_telegram_output(
         thumb_path = _make_video_thumbnail(file_path, duration_sec, thumb_path)
 
     try:
-        # Fast path for <= 48 MiB
+        # Fast path for <= 48 MiB: upload ONCE via Bot API, then copyMessage to remaining recipients
         if size <= BOT_API_UP_LIMIT:
-            mid = _try_bot_api_small_upload(
-                bot_token=bot_token,
-                chat_id=chat_id,
-                file_path=file_path,
-                display_name=display_name,
-                caption=caption,
-                width=width,
-                height=height,
-                duration=int(round(duration_sec)),
-                thumb_path=thumb_path,
-                is_video=is_video,
-                reply_to=reply_to,
-                bunkr_url=bunkr_url,
-                album_url=album_url,
-            )
-            if mid:
+            bot_failed: dict[str, str] = {}
+            primary_cid: str | None = None
+            primary_mid: int | None = None
+            remaining_cids: list[str] = []
+            for idx_t, cid in enumerate(target_ids):
+                use_reply = reply_to if (reply_to and origin_chat_id and cid == origin_chat_id) else None
+                mid, err = _try_bot_api_small_upload(
+                    bot_token=bot_token,
+                    chat_id=cid,
+                    file_path=file_path,
+                    display_name=display_name,
+                    caption=caption,
+                    width=width,
+                    height=height,
+                    duration=int(round(duration_sec)),
+                    thumb_path=thumb_path,
+                    is_video=is_video,
+                    reply_to=use_reply,
+                    bunkr_url=bunkr_url,
+                    album_url=album_url,
+                )
+                if mid:
+                    primary_cid = cid
+                    primary_mid = mid
+                    remaining_cids = target_ids[idx_t + 1 :]
+                    break
+                if err and _is_permanent_recipient_error(err):
+                    bot_failed[cid] = err
+                else:
+                    # Non-permanent Bot API error — fall through to MTProto upload path
+                    primary_cid = None
+                    break
+
+            if primary_cid and primary_mid:
+                delivered: dict[str, int] = {primary_cid: primary_mid}
+                if remaining_cids:
+                    c_ok, c_err = _copy_message_to_recipients(
+                        bot_token,
+                        primary_cid,
+                        primary_mid,
+                        remaining_cids,
+                        bunkr_url=bunkr_url,
+                        album_url=album_url,
+                    )
+                    delivered.update(c_ok)
+                    bot_failed.update(c_err)
                 if progress_cb:
                     progress_cb(size, size, 0.0)
-                return {"message_id": mid, "url": f"telegram://{chat_id}/{mid}", "name": display_name, "size": size}
+                if len(target_ids) > 1:
+                    log_info(
+                        f"[telegram] delivered to {len(delivered)}/{len(target_ids)} recipient(s) via Bot API + copyMessage",
+                        flush=True,
+                    )
+                return {
+                    "message_id": primary_mid,
+                    "url": f"telegram://{primary_cid}/{primary_mid}",
+                    "name": display_name,
+                    "size": size,
+                    "delivered_chat_ids": list(delivered.keys()),
+                    "failed_recipients": bot_failed,
+                    "recipient_count": len(target_ids),
+                }
+            if len(bot_failed) == len(target_ids):
+                first_err = next(iter(bot_failed.values()), "Telegram delivery failed")
+                raise RuntimeError(f"Telegram delivery failed for all {len(target_ids)} recipient(s): {first_err}")
 
         if not api_id or not api_hash:
             raise RuntimeError("TG_API_ID and TG_API_HASH are required to upload files larger than 50 MB to Telegram.")
 
-        sent_id = _run_with_mtproto_slot(
+        primary_cid_mt, sent_id, delivered_mt, failed_mt = _run_with_mtproto_slot(
             webhook_client,
             bot_token=bot_token,
             label="Waiting for Telegram upload slot...",
@@ -1264,7 +1535,8 @@ def upload_telegram_output(
                     api_id=api_id,
                     api_hash=api_hash,
                     bot_token=bot_token,
-                    chat_id_int=int(chat_id),
+                    chat_ids=[int(c) for c in target_ids],
+                    reply_to_chat_id=origin_chat_int,
                     reply_to=reply_to,
                     file_path=file_path,
                     display_name=display_name,
@@ -1274,12 +1546,27 @@ def upload_telegram_output(
                     duration=int(round(duration_sec)),
                     thumb_path=thumb_path,
                     is_video=is_video,
+                    bunkr_url=bunkr_url,
+                    album_url=album_url,
                     progress_cb=progress_cb,
                     slot=slot,
                 )
             ),
         )
-        return {"message_id": sent_id, "url": f"telegram://{chat_id}/{sent_id}", "name": display_name, "size": size}
+        if len(target_ids) > 1:
+            log_info(
+                f"[telegram] delivered to {len(delivered_mt)}/{len(target_ids)} recipient(s) via MTProto + copyMessage",
+                flush=True,
+            )
+        return {
+            "message_id": sent_id,
+            "url": f"telegram://{primary_cid_mt}/{sent_id}",
+            "name": display_name,
+            "size": size,
+            "delivered_chat_ids": list(delivered_mt.keys()),
+            "failed_recipients": failed_mt,
+            "recipient_count": len(target_ids),
+        }
     finally:
         if thumb_path and os.path.isfile(thumb_path):
             try:

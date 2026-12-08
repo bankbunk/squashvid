@@ -1128,9 +1128,11 @@ ${summary.error || "Unknown error"}`;
     );
   }
   const botToken = (settings.telegramBotToken || fallbackCreds?.botToken || "").trim();
-  const chatId = (summary.targetChatId || settings.telegramChatId || fallbackCreds?.chatId || "").trim();
+  const explicitTargets = Array.isArray(summary.targetChatIds) ? Array.from(new Set(summary.targetChatIds.map((c) => String(c || "").trim()).filter((c) => /^\d{5,16}$/.test(c)))) : [];
+  const defaultChat = (summary.targetChatId || settings.telegramChatId || fallbackCreds?.chatId || "").trim();
+  const chatTargets = explicitTargets.length > 0 ? explicitTargets : defaultChat ? [defaultChat] : [];
   const skipTg = isOk && Boolean(summary.telegramDelivered);
-  if (botToken && chatId && !skipTg) {
+  if (botToken && chatTargets.length > 0 && !skipTg) {
     const fileUrl = summary.firstUrl && /^https?:\/\//i.test(summary.firstUrl) ? summary.firstUrl : null;
     const albumUrl = summary.albumUrl && /^https?:\/\//i.test(summary.albumUrl) ? summary.albumUrl : null;
     const seedLineHtml = typeof summary.torrentUploadedBytes === "number" ? `\u{1F331} Seeded: <code>${summary.torrentUploadedBytes > 0 ? `${fmtSize2(summary.torrentUploadedBytes)} (${(summary.torrentRatio || 0).toFixed(2)}\xD7)` : "0 B"}</code>${summary.torrentRoute ? ` \xB7 ${escHtml2(summary.torrentRoute)}` : ""}` : "";
@@ -1157,20 +1159,22 @@ ${summary.error || "Unknown error"}`;
         { text: "\u{1F4CA} Status", callback_data: "p:stat" }
       ]);
     }
-    tasks.push(
-      fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: html.slice(0, 4e3),
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-          ...buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}
+    for (const cid of chatTargets) {
+      tasks.push(
+        fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: cid,
+            text: html.slice(0, 4e3),
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+            ...buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}
+          })
+        }).catch(() => {
         })
-      }).catch(() => {
-      })
-    );
+      );
+    }
   }
   if (tasks.length) await Promise.allSettled(tasks);
 }
@@ -3957,13 +3961,22 @@ async function addTelegramAllowedUser(env, rawId, opts) {
   if (!id) {
     return { ok: false, error: "Enter a valid numeric Telegram User ID (5\u201316 digits).", users: current };
   }
-  const { ownerId } = await resolveTelegramCreds(env);
+  const { botToken, ownerId } = await resolveTelegramCreds(env);
   if (ownerId && id === ownerId) {
     return { ok: false, error: "That ID is already the permanent bot owner.", users: current };
   }
   const label = opts?.label?.trim() ? opts.label.trim().slice(0, 60) : void 0;
-  const username = opts?.username?.replace(/^@+/, "").trim().slice(0, 60) || void 0;
-  const firstName = opts?.firstName?.trim().slice(0, 80) || void 0;
+  let username = opts?.username?.replace(/^@+/, "").trim().slice(0, 60) || void 0;
+  let firstName = opts?.firstName?.trim().slice(0, 80) || void 0;
+  if (botToken && (!username || !firstName)) {
+    const chatRes = await tgApi(botToken, "getChat", { chat_id: id }).catch(
+      () => ({ ok: false, result: void 0 })
+    );
+    if (chatRes.ok && chatRes.result) {
+      if (!username && chatRes.result.username) username = String(chatRes.result.username).trim().slice(0, 60);
+      if (!firstName && chatRes.result.first_name) firstName = String(chatRes.result.first_name).trim().slice(0, 80);
+    }
+  }
   const now = nowIso();
   const existingIdx = current.findIndex((u) => u.id === id);
   let saved;
@@ -4016,12 +4029,99 @@ async function getTelegramAuthConfig(env) {
   const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(AUTH_CONFIG_KEY).first();
   if (!row) return { allowPasswordLogin: true };
   const parsed = safeJsonParse(row.value_json, {});
-  return { allowPasswordLogin: parsed.allowPasswordLogin !== false };
+  return {
+    allowPasswordLogin: parsed.allowPasswordLogin !== false,
+    ownerLabel: typeof parsed.ownerLabel === "string" && parsed.ownerLabel.trim() ? parsed.ownerLabel.trim().slice(0, 60) : void 0,
+    ownerUsername: typeof parsed.ownerUsername === "string" && parsed.ownerUsername.trim() ? parsed.ownerUsername.trim().slice(0, 60) : void 0,
+    ownerFirstName: typeof parsed.ownerFirstName === "string" && parsed.ownerFirstName.trim() ? parsed.ownerFirstName.trim().slice(0, 80) : void 0
+  };
 }
 async function setTelegramAuthConfig(env, allowPasswordLogin) {
-  const next = { allowPasswordLogin: Boolean(allowPasswordLogin) };
+  const prev = await getTelegramAuthConfig(env);
+  const next = { ...prev, allowPasswordLogin: Boolean(allowPasswordLogin) };
   await saveSettingKey(env, AUTH_CONFIG_KEY, next);
   return next;
+}
+async function renameTelegramUser(env, rawId, rawLabel) {
+  const id = normalizeTelegramUserId(rawId);
+  const current = await listTelegramAllowedUsers(env, true);
+  if (!id) return { ok: false, error: "Invalid Telegram user ID.", users: current };
+  const cleanLabel = String(rawLabel || "").trim().slice(0, 60);
+  const { ownerId } = await resolveTelegramCreds(env);
+  if (ownerId && id === ownerId) {
+    const prev = await getTelegramAuthConfig(env);
+    const next = {
+      ...prev,
+      ownerLabel: cleanLabel || void 0
+    };
+    await saveSettingKey(env, AUTH_CONFIG_KEY, next);
+    return { ok: true, isOwner: true, ownerLabel: cleanLabel || null, users: current };
+  }
+  const idx = current.findIndex((u) => u.id === id);
+  if (idx < 0) {
+    return { ok: false, error: "Telegram user not found in allowed list.", users: current };
+  }
+  const updated = {
+    ...current[idx],
+    label: cleanLabel || void 0
+  };
+  current[idx] = updated;
+  await saveSettingKey(env, ALLOWED_USERS_KEY, current);
+  allowedUsersCache = { list: current.map((u) => ({ ...u })), at: Date.now() };
+  return { ok: true, isOwner: false, user: updated, users: current };
+}
+async function listTelegramRecipients(env) {
+  const [{ botToken, ownerId }, allowed, authCfg] = await Promise.all([
+    resolveTelegramCreds(env),
+    listTelegramAllowedUsers(env),
+    getTelegramAuthConfig(env)
+  ]);
+  const recipients = [];
+  const cleanOwner = normalizeTelegramUserId(ownerId || "");
+  if (cleanOwner) {
+    recipients.push({
+      id: cleanOwner,
+      label: authCfg.ownerLabel,
+      username: authCfg.ownerUsername,
+      firstName: authCfg.ownerFirstName,
+      isOwner: true
+    });
+  }
+  for (const u of allowed) {
+    if (cleanOwner && u.id === cleanOwner) continue;
+    recipients.push({
+      id: u.id,
+      label: u.label,
+      username: u.username,
+      firstName: u.firstName,
+      isOwner: false
+    });
+  }
+  return {
+    configured: Boolean(botToken && recipients.length > 0),
+    ownerId: cleanOwner || null,
+    recipients
+  };
+}
+async function validateTelegramRecipients(env, rawIds) {
+  const { configured, recipients } = await listTelegramRecipients(env);
+  const allowedSet = new Set(recipients.map((r) => r.id));
+  const arr = Array.isArray(rawIds) ? rawIds : typeof rawIds === "string" && rawIds.trim() ? [rawIds] : [];
+  const valid = [];
+  const invalid = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of arr) {
+    const clean = normalizeTelegramUserId(String(item || ""));
+    if (!clean) {
+      if (String(item || "").trim()) invalid.push(String(item));
+      continue;
+    }
+    if (seen.has(clean)) continue;
+    seen.add(clean);
+    if (allowedSet.has(clean)) valid.push(clean);
+    else invalid.push(clean);
+  }
+  return { valid, invalid, configured };
 }
 async function touchAllowedUserProfile(env, user, allowed) {
   const uid = String(user.id);
@@ -4442,10 +4542,12 @@ async function dispatchTelegramInbox(env, opts) {
     const initStatus = isDeferredSb ? "downloading" : "queued";
     const initProgress = stagedSb ? isDeferredSb ? Number((12 + sbPctInit * 9).toFixed(1)) : 21 : 0;
     const initStage = stagedSb ? isDeferredSb ? `${sbLabelName}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLabelName}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
+    const explicitRecipients = delivery === "telegram" || delivery === "both" ? Array.isArray(opts.config.telegramRecipients) && opts.config.telegramRecipients.length > 0 ? opts.config.telegramRecipients : [String(item.chat_id)] : void 0;
     const itemConfig = {
       ...BASE_ENCODER_CONFIG,
       ...opts.config,
       delivery,
+      ...explicitRecipients ? { telegramRecipients: explicitRecipients } : { telegramRecipients: void 0 },
       ...cleanCustom ? { customName: cleanCustom } : {},
       ...tgMeta ? { tgMeta } : {},
       ...stagedSb ? {
@@ -4511,6 +4613,7 @@ async function dispatchTelegramInbox(env, opts) {
         album_url: albumUrl,
         delivery,
         tg_meta: tgMeta || null,
+        ...explicitRecipients ? { telegram_recipients: explicitRecipients } : {},
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
         ...stagedSb && runnerSeedbox ? {
           seedbox: {
@@ -6854,15 +6957,39 @@ async function getTelegramBotStatus(env, requestUrl) {
       botName: null,
       ownerIdLocked: Boolean(ownerId),
       ownerId: ownerId || null,
+      ownerLabel: authCfg.ownerLabel || null,
+      ownerUsername: authCfg.ownerUsername || null,
+      ownerFirstName: authCfg.ownerFirstName || null,
       allowPasswordLogin: authCfg.allowPasswordLogin,
       allowedUsers,
       inboxCount
     };
   }
-  const [me, wh] = await Promise.all([
+  const cleanOwner = normalizeTelegramUserId(ownerId || "");
+  const [me, wh, ownerChat] = await Promise.all([
     tgApi(botToken, "getMe"),
-    tgApi(botToken, "getWebhookInfo")
+    tgApi(botToken, "getWebhookInfo"),
+    cleanOwner ? tgApi(botToken, "getChat", { chat_id: cleanOwner }).catch(() => ({
+      ok: false,
+      result: void 0
+    })) : Promise.resolve({ ok: false, result: void 0 })
   ]);
+  let ownerUsername = authCfg.ownerUsername || null;
+  let ownerFirstName = authCfg.ownerFirstName || null;
+  if (ownerChat.ok && ownerChat.result) {
+    const nextU = ownerChat.result.username?.trim().slice(0, 60) || null;
+    const nextF = ownerChat.result.first_name?.trim().slice(0, 80) || null;
+    if (nextU !== (authCfg.ownerUsername || null) || nextF !== (authCfg.ownerFirstName || null)) {
+      ownerUsername = nextU;
+      ownerFirstName = nextF;
+      await saveSettingKey(env, AUTH_CONFIG_KEY, {
+        ...authCfg,
+        ownerUsername: nextU || void 0,
+        ownerFirstName: nextF || void 0
+      }).catch(() => {
+      });
+    }
+  }
   const whUrl = wh.ok ? String(wh.result?.url || "") : "";
   return {
     configured: Boolean(botToken && ownerId),
@@ -6876,6 +7003,9 @@ async function getTelegramBotStatus(env, requestUrl) {
     botName: me.result?.first_name || null,
     ownerIdLocked: Boolean(ownerId && /^\d+$/.test(ownerId)),
     ownerId: ownerId || null,
+    ownerLabel: authCfg.ownerLabel || null,
+    ownerUsername,
+    ownerFirstName,
     allowPasswordLogin: authCfg.allowPasswordLogin,
     allowedUsers,
     inboxCount
@@ -7660,6 +7790,7 @@ async function retryJobsBatch(env, opts = {}) {
     };
     delete nextCfg.skipEncodeRequested;
     delete nextCfg.skipEncodeDelivery;
+    delete nextCfg.skipEncodeRecipients;
     delete nextCfg.seedboxDeferred;
     let includeSeedbox = false;
     let stagedRetry = null;
@@ -7723,6 +7854,16 @@ async function retryJobsBatch(env, opts = {}) {
     const initPct = stagedRetry ? isDeferredSb ? Number((12 + sbPctInit * 9).toFixed(1)) : 21 : 0;
     const initStage = stagedRetry ? isDeferredSb ? `${sbLbl}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLbl}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
     const delivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
+    const rawBatchRecs = Array.isArray(nextCfg.telegramRecipients) && nextCfg.telegramRecipients.length > 0 ? nextCfg.telegramRecipients : nextCfg.tgMeta?.chatId ? [String(nextCfg.tgMeta.chatId)] : [];
+    let batchTgRecipients;
+    if (delivery === "telegram" || delivery === "both") {
+      const checked = await validateTelegramRecipients(env, rawBatchRecs);
+      if (!checked.valid.length) continue;
+      batchTgRecipients = checked.valid;
+      nextCfg.telegramRecipients = checked.valid;
+    } else {
+      delete nextCfg.telegramRecipients;
+    }
     const newId = randomId("j");
     await env.DB.prepare(
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
@@ -7769,6 +7910,7 @@ async function retryJobsBatch(env, opts = {}) {
         album_url: orig.album_url ?? null,
         delivery,
         tg_meta: nextCfg.tgMeta || null,
+        ...batchTgRecipients ? { telegram_recipients: batchTgRecipients } : {},
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
         ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}
       },
@@ -8042,11 +8184,13 @@ async function handleWebhook(ctx, path) {
       return json({ ok: true, cancelled: true, skip_encode: false });
     }
     const curCfg = safeJsonParse(cur?.config_json, {});
+    const skipRecs = Array.isArray(curCfg.skipEncodeRecipients) ? curCfg.skipEncodeRecipients.map((r) => String(r || "").trim()).filter((r) => /^\d{5,16}$/.test(r)) : null;
     return json({
       ok: true,
       cancelled: false,
       skip_encode: Boolean(curCfg.skipEncodeRequested),
-      skip_encode_delivery: curCfg.skipEncodeDelivery === "bunkr" || curCfg.skipEncodeDelivery === "telegram" || curCfg.skipEncodeDelivery === "both" ? curCfg.skipEncodeDelivery : null
+      skip_encode_delivery: curCfg.skipEncodeDelivery === "bunkr" || curCfg.skipEncodeDelivery === "telegram" || curCfg.skipEncodeDelivery === "both" ? curCfg.skipEncodeDelivery : null,
+      skip_encode_recipients: skipRecs && skipRecs.length > 0 ? skipRecs : null
     });
   }
   if (request.method === "POST" && path === "/api/webhook/job") {
@@ -8149,6 +8293,7 @@ async function handleWebhook(ctx, path) {
     const jobRow = await env.DB.prepare("SELECT title, album_name, album_url, gh_run_id, destination, config_json FROM jobs WHERE id = ?").bind(jobId).first();
     const jobCfg = safeJsonParse(jobRow?.config_json, {});
     const targetChatId = jobCfg.tgMeta?.chatId ? String(jobCfg.tgMeta.chatId).trim() : null;
+    const targetChatIds = Array.isArray(jobCfg.telegramRecipients) && jobCfg.telegramRecipients.length > 0 ? jobCfg.telegramRecipients.map((c) => String(c || "").trim()).filter((c) => /^\d{5,16}$/.test(c)) : targetChatId ? [targetChatId] : null;
     const settings = await getAppSettings(env);
     const outInfoObj = d.output_info && typeof d.output_info === "object" ? d.output_info : null;
     ctx.waitUntil(
@@ -8197,6 +8342,7 @@ async function handleWebhook(ctx, path) {
             destination: (typeof d.destination === "string" ? d.destination : jobRow?.destination) || "bunkr",
             telegramDelivered: Boolean(d.telegram_delivered),
             targetChatId,
+            targetChatIds,
             torrentUploadedBytes: typeof outInfoObj?.torrentUploadedBytes === "number" ? outInfoObj.torrentUploadedBytes : null,
             torrentRatio: typeof outInfoObj?.torrentRatio === "number" ? outInfoObj.torrentRatio : null,
             torrentRoute: typeof outInfoObj?.torrentRoute === "string" ? outInfoObj.torrentRoute : null
@@ -8574,6 +8720,9 @@ var onRequest = async (ctx) => {
             ...BASE_ENCODER_CONFIG,
             ...safeJsonParse(orig.config_json, {})
           };
+          delete nextCfg.skipEncodeRequested;
+          delete nextCfg.skipEncodeDelivery;
+          delete nextCfg.skipEncodeRecipients;
           delete nextCfg.seedboxDeferred;
           const appSettings = await getAppSettings(e);
           const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(e) : null;
@@ -8639,6 +8788,8 @@ var onRequest = async (ctx) => {
           const newId = randomId("j");
           const ts = nowIso();
           const delivery = nextCfg.delivery || (orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr");
+          const tgRetryRecs = delivery === "telegram" || delivery === "both" ? Array.isArray(nextCfg.telegramRecipients) && nextCfg.telegramRecipients.length > 0 ? nextCfg.telegramRecipients : nextCfg.tgMeta?.chatId ? [String(nextCfg.tgMeta.chatId)] : void 0 : void 0;
+          if (tgRetryRecs) nextCfg.telegramRecipients = tgRetryRecs;
           await e.DB.prepare(
             `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
              progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
@@ -8683,6 +8834,7 @@ var onRequest = async (ctx) => {
               album_url: orig.album_url ?? null,
               delivery,
               tg_meta: nextCfg.tgMeta || null,
+              ...tgRetryRecs ? { telegram_recipients: tgRetryRecs } : {},
               bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
               ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}
             },
@@ -8806,14 +8958,15 @@ var onRequest = async (ctx) => {
     }
     if (path === "/api/bootstrap" && request.method === "GET") {
       const appSettings = await getAppSettings(env);
-      const [composerState, customPresets, albums, bunkrHealth, repoInfo, seedboxHealth, stats] = await Promise.all([
+      const [composerState, customPresets, albums, bunkrHealth, repoInfo, seedboxHealth, stats, tgRecipientInfo] = await Promise.all([
         getComposerState(env),
         listCustomPresets(env),
         bunkrListAlbums(env).catch(() => []),
         bunkrCheck(env),
         getRepoInfo(env),
         getSeedboxHealth(env, { timeoutMs: 5500, settings: appSettings }),
-        getDashboardStats(env, appSettings.monthlyMinuteBudget)
+        getDashboardStats(env, appSettings.monthlyMinuteBudget),
+        listTelegramRecipients(env).catch(() => ({ configured: false, ownerId: null, recipients: [] }))
       ]);
       return withCookie(
         json({
@@ -8826,7 +8979,9 @@ var onRequest = async (ctx) => {
           stats,
           bunkrHealth,
           repoInfo,
-          seedboxHealth
+          seedboxHealth,
+          telegramConfigured: tgRecipientInfo.configured,
+          telegramRecipients: tgRecipientInfo.recipients
         }),
         slidingCookie
       );
@@ -9314,6 +9469,22 @@ var onRequest = async (ctx) => {
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
       const config = { ...BASE_ENCODER_CONFIG, ...body.config || {} };
+      const delivery = config.delivery === "telegram" || config.delivery === "both" ? config.delivery : "bunkr";
+      let validatedTgRecipients;
+      if (delivery === "telegram" || delivery === "both") {
+        const rawRecs = Array.isArray(config.telegramRecipients) && config.telegramRecipients.length > 0 ? config.telegramRecipients : config.tgMeta?.chatId ? [String(config.tgMeta.chatId)] : [];
+        const checked = await validateTelegramRecipients(env, rawRecs);
+        if (!checked.configured) {
+          return errorJson("Telegram bot is not configured yet. Set it up in Settings \u2192 Telegram first.", 400);
+        }
+        if (!checked.valid.length) {
+          return errorJson("Select at least one allowed Telegram recipient for Telegram delivery.", 400);
+        }
+        validatedTgRecipients = checked.valid;
+        config.telegramRecipients = checked.valid;
+      } else {
+        delete config.telegramRecipients;
+      }
       const customPresets = await listCustomPresets(env);
       const presetId = body.presetId || "custom";
       const presetObj = BUILTIN_PRESETS.find((p) => p.id === presetId) || customPresets.find((p) => p.id === presetId);
@@ -9428,7 +9599,6 @@ var onRequest = async (ctx) => {
       let albumName = null;
       let albumUrl = null;
       let createdAlbum = null;
-      const delivery = config.delivery === "telegram" || config.delivery === "both" ? config.delivery : "bunkr";
       const needsBunkrAlbum = delivery !== "telegram";
       const mode = body.albumMode || "none";
       if (needsBunkrAlbum && mode === "existing" && body.albumId) {
@@ -9572,6 +9742,7 @@ var onRequest = async (ctx) => {
             album_url: albumUrl,
             delivery,
             tg_meta: itemConfig.tgMeta || null,
+            ...validatedTgRecipients ? { telegram_recipients: validatedTgRecipients } : {},
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
             ...staged && runnerSeedbox ? {
               seedbox: {
@@ -9799,12 +9970,28 @@ var onRequest = async (ctx) => {
         ...BASE_ENCODER_CONFIG,
         ...safeJsonParse(row.config_json, {})
       };
+      const nextDest = deliveryOverride || (row.destination === "telegram" || row.destination === "both" ? row.destination : "bunkr");
+      let validatedSkipRecs;
+      if (nextDest === "telegram" || nextDest === "both") {
+        const rawRecs = Array.isArray(body.recipients) && body.recipients.length > 0 ? body.recipients : Array.isArray(curCfg.telegramRecipients) && curCfg.telegramRecipients.length > 0 ? curCfg.telegramRecipients : curCfg.tgMeta?.chatId ? [String(curCfg.tgMeta.chatId)] : [];
+        const checked = await validateTelegramRecipients(env, rawRecs);
+        if (!checked.configured) {
+          return errorJson("Telegram bot is not configured yet.", 400);
+        }
+        if (!checked.valid.length) {
+          return errorJson("Select at least one Telegram recipient to send raw to Telegram.", 400);
+        }
+        validatedSkipRecs = checked.valid;
+      }
       curCfg.skipEncodeRequested = true;
       if (deliveryOverride) {
         curCfg.skipEncodeDelivery = deliveryOverride;
         curCfg.delivery = deliveryOverride;
       }
-      const nextDest = deliveryOverride || (row.destination === "telegram" || row.destination === "both" ? row.destination : "bunkr");
+      if (validatedSkipRecs) {
+        curCfg.skipEncodeRecipients = validatedSkipRecs;
+        curCfg.telegramRecipients = validatedSkipRecs;
+      }
       const nextStage = row.status === "probing" || row.status === "encoding" ? "Stopping encode \u2192 sending raw..." : "Will skip encode \u2192 send raw after download";
       const ts = nowIso();
       await env.DB.prepare(
@@ -9821,6 +10008,11 @@ var onRequest = async (ctx) => {
             pCfg.skipEncodeDelivery = deliveryOverride;
             pCfg.delivery = deliveryOverride;
             dec.delivery = deliveryOverride;
+          }
+          if (validatedSkipRecs) {
+            pCfg.skipEncodeRecipients = validatedSkipRecs;
+            pCfg.telegramRecipients = validatedSkipRecs;
+            dec.telegram_recipients = validatedSkipRecs;
           }
           dec.config = pCfg;
           const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
@@ -9854,7 +10046,21 @@ var onRequest = async (ctx) => {
       const nextCfg = { ...origCfg, ...body.config || {} };
       delete nextCfg.skipEncodeRequested;
       delete nextCfg.skipEncodeDelivery;
+      delete nextCfg.skipEncodeRecipients;
       delete nextCfg.seedboxDeferred;
+      const retryDelivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
+      let validatedRetryRecs;
+      if (retryDelivery === "telegram" || retryDelivery === "both") {
+        const rawRecs = Array.isArray(nextCfg.telegramRecipients) && nextCfg.telegramRecipients.length > 0 ? nextCfg.telegramRecipients : nextCfg.tgMeta?.chatId ? [String(nextCfg.tgMeta.chatId)] : [];
+        const checked = await validateTelegramRecipients(env, rawRecs);
+        if (!checked.valid.length) {
+          return errorJson("Select at least one Telegram recipient before retrying this job.", 400);
+        }
+        validatedRetryRecs = checked.valid;
+        nextCfg.telegramRecipients = checked.valid;
+      } else {
+        delete nextCfg.telegramRecipients;
+      }
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
       let includeSeedbox = false;
@@ -9921,7 +10127,6 @@ var onRequest = async (ctx) => {
       const initStage = stagedSingle ? isDeferredSb ? `${sbLbl}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLbl}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
       const newId = randomId("j");
       const ts = nowIso();
-      const retryDelivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
       await env.DB.prepare(
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
@@ -9966,6 +10171,7 @@ var onRequest = async (ctx) => {
           album_url: orig.album_url ?? null,
           delivery: retryDelivery,
           tg_meta: nextCfg.tgMeta || null,
+          ...validatedRetryRecs ? { telegram_recipients: validatedRetryRecs } : {},
           bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
           ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}
         },
@@ -10077,8 +10283,25 @@ var onRequest = async (ctx) => {
       return withCookie(json({ ok: true }), slidingCookie);
     }
     if (path === "/api/telegram/users" && request.method === "GET") {
-      const [users, authCfg] = await Promise.all([listTelegramAllowedUsers(env), getTelegramAuthConfig(env)]);
-      return withCookie(json({ ok: true, users, allowPasswordLogin: authCfg.allowPasswordLogin }), slidingCookie);
+      const [users, authCfg, recInfo] = await Promise.all([
+        listTelegramAllowedUsers(env),
+        getTelegramAuthConfig(env),
+        listTelegramRecipients(env)
+      ]);
+      return withCookie(
+        json({
+          ok: true,
+          users,
+          recipients: recInfo.recipients,
+          configured: recInfo.configured,
+          ownerId: recInfo.ownerId,
+          ownerLabel: authCfg.ownerLabel || null,
+          ownerUsername: authCfg.ownerUsername || null,
+          ownerFirstName: authCfg.ownerFirstName || null,
+          allowPasswordLogin: authCfg.allowPasswordLogin
+        }),
+        slidingCookie
+      );
     }
     if (path === "/api/telegram/users" && request.method === "POST") {
       const body = await readJsonBody(request);
@@ -10087,7 +10310,15 @@ var onRequest = async (ctx) => {
         addedVia: "admin"
       });
       if (!res.ok) return errorJson(res.error || "Could not add Telegram user ID", 400);
-      return withCookie(json({ ok: true, user: res.user, users: res.users }), slidingCookie);
+      const recInfo = await listTelegramRecipients(env);
+      await logActivity(env, {
+        level: "info",
+        category: "telegram",
+        action: "telegram.user_added",
+        message: `Added Telegram user ${res.user?.id || body.id}${res.user?.label ? ` (${res.user.label})` : ""}`,
+        entityId: res.user?.id || null
+      });
+      return withCookie(json({ ok: true, user: res.user, users: res.users, recipients: recInfo.recipients }), slidingCookie);
     }
     if (path === "/api/telegram/users/config" && request.method === "PATCH") {
       const body = await readJsonBody(request);
@@ -10095,10 +10326,36 @@ var onRequest = async (ctx) => {
       return withCookie(json({ ok: true, ...next }), slidingCookie);
     }
     const mTgUser = path.match(/^\/api\/telegram\/users\/(\d{5,16})$/);
+    if (mTgUser && request.method === "PATCH") {
+      const body = await readJsonBody(request);
+      const res = await renameTelegramUser(env, mTgUser[1], typeof body.label === "string" ? body.label : "");
+      if (!res.ok) return errorJson(res.error || "Could not rename Telegram user", 400);
+      const recInfo = await listTelegramRecipients(env);
+      const nextLabel = res.isOwner ? res.ownerLabel : res.user?.label;
+      await logActivity(env, {
+        level: "info",
+        category: "telegram",
+        action: "telegram.user_renamed",
+        message: nextLabel ? `Renamed Telegram account ${mTgUser[1]} to "${nextLabel}"` : `Cleared custom label for Telegram account ${mTgUser[1]}`,
+        entityId: mTgUser[1]
+      });
+      return withCookie(
+        json({
+          ok: true,
+          isOwner: Boolean(res.isOwner),
+          ownerLabel: res.ownerLabel ?? null,
+          user: res.user ?? null,
+          users: res.users,
+          recipients: recInfo.recipients
+        }),
+        slidingCookie
+      );
+    }
     if (mTgUser && request.method === "DELETE") {
       const res = await removeTelegramAllowedUser(env, mTgUser[1]);
       if (!res.ok) return errorJson(res.error || "Could not remove user", 400);
-      return withCookie(json({ ok: true, removed: res.removed, users: res.users }), slidingCookie);
+      const recInfo = await listTelegramRecipients(env);
+      return withCookie(json({ ok: true, removed: res.removed, users: res.users, recipients: recInfo.recipients }), slidingCookie);
     }
     if (path === "/api/telegram/inbox" && request.method === "GET") {
       return withCookie(json({ ok: true, items: await listTelegramInbox(env) }), slidingCookie);
@@ -10110,6 +10367,19 @@ var onRequest = async (ctx) => {
     if (path === "/api/telegram/inbox/start" && request.method === "POST") {
       const body = await readJsonBody(request);
       const config = { ...BASE_ENCODER_CONFIG, ...body.config || {} };
+      const inboxDelivery = config.delivery === "telegram" || config.delivery === "both" ? config.delivery : "bunkr";
+      if (inboxDelivery === "telegram" || inboxDelivery === "both") {
+        const checked = await validateTelegramRecipients(env, config.telegramRecipients || []);
+        if (!checked.configured) {
+          return errorJson("Telegram bot is not configured yet.", 400);
+        }
+        if (!checked.valid.length) {
+          return errorJson("Select at least one Telegram recipient before starting Telegram delivery.", 400);
+        }
+        config.telegramRecipients = checked.valid;
+      } else {
+        delete config.telegramRecipients;
+      }
       const customPresets = await listCustomPresets(env);
       const presetId = body.presetId || "custom";
       const presetObj = BUILTIN_PRESETS.find((p) => p.id === presetId) || customPresets.find((p) => p.id === presetId);

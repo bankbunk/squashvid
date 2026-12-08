@@ -807,16 +807,16 @@ export function EncoderTabs({
               </div>
 
               <div className="field">
-                <label htmlFor={`${baseId}-delivery`} className="field-label">Output Destination</label>
+                <label htmlFor={`${baseId}-delivery`} className="field-label">Default Destination (Ctrl↵ / Inbox)</label>
                 <select
                   id={`${baseId}-delivery`}
                   className="select"
                   value={config.delivery || 'bunkr'}
                   onChange={(e) => onChange({ delivery: e.target.value as EncoderConfig['delivery'] })}
                 >
-                  <option value="bunkr">Bunkr (default · link in Telegram)</option>
-                  <option value="telegram">Telegram DM only (≤ 2 GB video)</option>
-                  <option value="both">Both Bunkr + Telegram DM</option>
+                  <option value="bunkr">Bunkr only</option>
+                  <option value="both">Bunkr + Telegram (asks recipients)</option>
+                  <option value="telegram">Telegram only (asks recipients · ≤ 2 GB)</option>
                 </select>
               </div>
 

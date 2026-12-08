@@ -25,10 +25,16 @@ import {
   FastForward,
   X,
 } from 'lucide-react';
-import type { BunkrAlbum, DashboardStats, DeliveryMode, JobRecord, JobStatus } from '@shared/types.ts';
+import type { BunkrAlbum, DashboardStats, DeliveryMode, JobRecord, JobStatus, TelegramRecipientOption } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 import { copyToClipboard, fmtBytes, fmtClock, fmtDuration, fmtRelativeTime, fmtSourceDisplay, sourceLabel } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
+import {
+  formatTelegramRecipientName,
+  saveLastTelegramRecipients,
+  TelegramRecipientChecklist,
+  TelegramRecipientModal,
+} from './TelegramRecipientModal.tsx';
 import { PreviewLightbox } from './PreviewLightbox.tsx';
 
 const STAGES: Array<{ key: string; label: string; statuses: JobStatus[] }> = [
@@ -57,6 +63,9 @@ interface JobsViewProps {
   albums: BunkrAlbum[];
   onRefreshAlbums: () => Promise<void>;
   onAlbumCreated?: (album: BunkrAlbum) => void;
+  telegramRecipients?: TelegramRecipientOption[];
+  onRefreshTelegramRecipients?: () => Promise<void>;
+  onOpenSettings?: () => void;
   loading: boolean;
   initialLoading?: boolean;
   statsLoading?: boolean;
@@ -76,6 +85,9 @@ export function JobsView({
   albums,
   onRefreshAlbums,
   onAlbumCreated,
+  telegramRecipients = [],
+  onRefreshTelegramRecipients,
+  onOpenSettings,
   loading,
   initialLoading = false,
   statsLoading = false,
@@ -105,7 +117,16 @@ export function JobsView({
   const [expandedFileJobIds, setExpandedFileJobIds] = useState<Set<string>>(() => new Set());
   const [skipEncodeTarget, setSkipEncodeTarget] = useState<JobRecord | null>(null);
   const [skipEncodeDelivery, setSkipEncodeDelivery] = useState<DeliveryMode>('bunkr');
+  const [skipEncodeRecipients, setSkipEncodeRecipients] = useState<string[]>([]);
   const [submittingSkipEncode, setSubmittingSkipEncode] = useState(false);
+  const [retryRecipientJob, setRetryRecipientJob] = useState<JobRecord | null>(null);
+  const [refreshingTgRecs, setRefreshingTgRecs] = useState(false);
+
+  const recipientNameMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const r of telegramRecipients) m.set(r.id, formatTelegramRecipientName(r));
+    return m;
+  }, [telegramRecipients]);
 
   const visibleActiveJobs = useMemo(() => jobs.filter((j) => isActiveStatus(j.status)), [jobs]);
   const retryableFailedJobs = useMemo(() => {
@@ -246,20 +267,38 @@ export function JobsView({
         : job.config?.delivery === 'telegram' || job.config?.delivery === 'both'
           ? job.config.delivery
           : 'bunkr';
+    const knownIds = new Set(telegramRecipients.map((r) => r.id));
+    const existingRecs =
+      Array.isArray(job.config?.telegramRecipients) && job.config.telegramRecipients.length > 0
+        ? job.config.telegramRecipients.filter((id) => knownIds.size === 0 || knownIds.has(id))
+        : job.config?.tgMeta?.chatId
+          ? [String(job.config.tgMeta.chatId)].filter((id) => knownIds.size === 0 || knownIds.has(id))
+          : [];
     setSkipEncodeDelivery(curDelivery);
+    setSkipEncodeRecipients(existingRecs);
     setSkipEncodeTarget(job);
   }
 
   async function confirmSkipEncode() {
     if (!skipEncodeTarget) return;
+    const needsTg = skipEncodeDelivery === 'telegram' || skipEncodeDelivery === 'both';
+    if (needsTg && skipEncodeRecipients.length === 0) {
+      notify('Select at least one Telegram recipient.', 'err');
+      return;
+    }
     setSubmittingSkipEncode(true);
     try {
-      const res = await api.skipEncodeJob(skipEncodeTarget.id, skipEncodeDelivery);
+      if (needsTg) saveLastTelegramRecipients(skipEncodeRecipients);
+      const res = await api.skipEncodeJob(
+        skipEncodeTarget.id,
+        skipEncodeDelivery,
+        needsTg ? skipEncodeRecipients : undefined,
+      );
       const destTxt =
         res.delivery === 'telegram'
-          ? 'Telegram DM'
+          ? `Telegram (${skipEncodeRecipients.length})`
           : res.delivery === 'both'
-            ? 'Bunkr + Telegram'
+            ? `Bunkr + Telegram (${skipEncodeRecipients.length})`
             : 'Bunkr';
       notify(
         res.status === 'encoding' || res.status === 'probing'
@@ -276,10 +315,26 @@ export function JobsView({
     }
   }
 
-  async function handleRetry(id: string) {
-    setBusyId(id);
+  async function handleRetry(job: JobRecord, recipientIds?: string[]) {
+    const wantsTg =
+      job.destination === 'telegram' ||
+      job.destination === 'both' ||
+      job.config?.delivery === 'telegram' ||
+      job.config?.delivery === 'both';
+    const hasExplicitRecs =
+      Boolean(recipientIds && recipientIds.length > 0) ||
+      Boolean(Array.isArray(job.config?.telegramRecipients) && job.config.telegramRecipients.length > 0) ||
+      Boolean(job.config?.tgMeta?.chatId);
+    if (wantsTg && !hasExplicitRecs) {
+      setRetryRecipientJob(job);
+      return;
+    }
+    setBusyId(job.id);
     try {
-      const res = await api.retryJob(id);
+      const res = await api.retryJob(
+        job.id,
+        recipientIds && recipientIds.length > 0 ? { config: { telegramRecipients: recipientIds } } : undefined,
+      );
       notify(
         res.deferred
           ? 'Downloading on Seedbox — GitHub runner will auto-start at 100%'
@@ -645,13 +700,34 @@ export function JobsView({
               : '';
             const sourceText = routeName && routeName !== 'Direct' ? `${sourceLabel(job.source_type)} · ${routeName}` : sourceLabel(job.source_type);
             const isTgSource = job.source_type === 'telegram';
+            const tgRecIds =
+              Array.isArray(job.config?.telegramRecipients) && job.config.telegramRecipients.length > 0
+                ? job.config.telegramRecipients
+                : job.config?.tgMeta?.chatId
+                  ? [String(job.config.tgMeta.chatId)]
+                  : [];
+            const tgRecNames = tgRecIds.map((rid) => recipientNameMap.get(rid) || rid);
+            const tgRecSuffix =
+              tgRecNames.length === 1
+                ? ` · ${tgRecNames[0].slice(0, 18)}`
+                : tgRecNames.length > 1
+                  ? ` (${tgRecNames.length})`
+                  : '';
+            const destTitle =
+              tgRecNames.length > 0 && (job.destination === 'telegram' || job.destination === 'both')
+                ? `Telegram recipients: ${tgRecNames.join(', ')}`
+                : undefined;
             const destText =
               job.destination === 'github_release'
                 ? 'GitHub Release fallback'
                 : job.destination === 'both'
-                  ? 'Bunkr + Telegram'
-                  : job.destination === 'telegram' && !isTgSource
-                    ? '→ Telegram'
+                  ? `Bunkr + TG${tgRecSuffix}`
+                  : job.destination === 'telegram'
+                    ? tgRecNames.length > 0
+                      ? `→ TG${tgRecSuffix}`
+                      : !isTgSource
+                        ? '→ Telegram'
+                        : ''
                     : '';
             const fileCount = Math.max(1, job.total_files_count || 1);
             const infoH = job.input_info?.height || 0;
@@ -815,7 +891,9 @@ export function JobsView({
                         </span>
                       ) : null}
                        {destText ? (
-                         <span className={`badge ${job.destination === 'github_release' ? 'amber' : 'cyan'}`}>{destText}</span>
+                         <span className={`badge ${job.destination === 'github_release' ? 'amber' : 'cyan'}`} title={destTitle}>
+                           {destText}
+                         </span>
                        ) : null}
                       <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
                         {fmtRelativeTime(job.created_at)}
@@ -950,7 +1028,7 @@ export function JobsView({
                           type="button"
                           className="btn btn-xs"
                           disabled={isBusy}
-                          onClick={() => void handleRetry(job.id)}
+                          onClick={() => void handleRetry(job)}
                           title="Re-run with same settings"
                         >
                           {isBusy ? <Loader2 size={11} className="spin" /> : <RotateCcw size={11} />}
@@ -1285,7 +1363,10 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
             <button
               type="button"
               className="btn btn-primary"
-              disabled={submittingSkipEncode}
+              disabled={
+                submittingSkipEncode ||
+                ((skipEncodeDelivery === 'telegram' || skipEncodeDelivery === 'both') && skipEncodeRecipients.length === 0)
+              }
               onClick={() => void confirmSkipEncode()}
             >
               {submittingSkipEncode ? <Loader2 size={13} className="spin" /> : <FastForward size={13} />}
@@ -1326,12 +1407,62 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                 ))}
               </div>
             </div>
+            {skipEncodeDelivery === 'telegram' || skipEncodeDelivery === 'both' ? (
+              <div className="field">
+                <span className="field-label">Telegram Recipients</span>
+                <TelegramRecipientChecklist
+                  recipients={telegramRecipients}
+                  selectedIds={skipEncodeRecipients}
+                  onChange={setSkipEncodeRecipients}
+                  originSenderIds={skipEncodeTarget.config?.tgMeta?.chatId ? [String(skipEncodeTarget.config.tgMeta.chatId)] : undefined}
+                  disabled={submittingSkipEncode}
+                  onOpenSettings={
+                    onOpenSettings
+                      ? () => {
+                          setSkipEncodeTarget(null);
+                          onOpenSettings();
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            ) : null}
             <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
               Files over ~1,950 MB are automatically packed into stored split <code className="mono">.zip</code> parts so extraction produces a single untouched video file.
             </div>
           </div>
         ) : null}
       </Modal>
+
+      {/* Retry Legacy Telegram Job Recipient Picker */}
+      <TelegramRecipientModal
+        open={Boolean(retryRecipientJob)}
+        delivery={
+          retryRecipientJob?.destination === 'both' || retryRecipientJob?.config?.delivery === 'both'
+            ? 'both'
+            : 'telegram'
+        }
+        summaryText={retryRecipientJob?.title}
+        confirmVerb="Retry & Send"
+        recipients={telegramRecipients}
+        submitting={Boolean(retryRecipientJob && busyId === retryRecipientJob.id)}
+        refreshing={refreshingTgRecs}
+        onRefreshRecipients={
+          onRefreshTelegramRecipients
+            ? () => {
+                setRefreshingTgRecs(true);
+                void onRefreshTelegramRecipients().finally(() => setRefreshingTgRecs(false));
+              }
+            : undefined
+        }
+        onOpenSettings={onOpenSettings}
+        onClose={() => setRetryRecipientJob(null)}
+        onConfirm={(ids) => {
+          const target = retryRecipientJob;
+          setRetryRecipientJob(null);
+          if (target) void handleRetry(target, ids);
+        }}
+      />
 
       {/* Full HD Video Collage Lightbox Viewer */}
       <PreviewLightbox

@@ -313,6 +313,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             delivery = "bunkr"
         tg_meta_raw = payload.get("tg_meta") or config.get("tgMeta")
         tg_meta: dict[str, Any] | None = tg_meta_raw if isinstance(tg_meta_raw, dict) else None
+        raw_tg_recs = payload.get("telegram_recipients") or config.get("telegramRecipients")
+        telegram_recipients: list[str] = (
+            [str(r).strip() for r in raw_tg_recs if str(r).strip().isdigit()]
+            if isinstance(raw_tg_recs, list)
+            else []
+        )
         seedbox_raw = payload.get("seedbox")
         seedbox_cfg: dict[str, Any] | None = seedbox_raw if isinstance(seedbox_raw, dict) else None
         seedbox_hash: str = str(config.get("seedboxHash") or "").strip().lower()
@@ -339,6 +345,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             mask_value(str(tg_meta.get("chatId") or ""))
             mask_value(str(tg_meta.get("fileId") or ""))
             mask_path(str(tg_meta.get("fileName") or ""))
+        for _rc in telegram_recipients:
+            mask_value(_rc)
         for _fk, _fv in file_names_map.items():
             mask_path(str(_fk))
             mask_path(str(_fv))
@@ -357,7 +365,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         if bool(config.get("fallbackToRelease", True)) and not repo_is_private:
             log_info("[security] repo is public; GitHub Release fallback disabled automatically.")
         if wants_telegram:
-            check_telegram_upload_ready(tg_meta)
+            check_telegram_upload_ready(tg_meta, telegram_recipients)
         if wants_bunkr:
             if not bunkr:
                 if not fallback_allowed:
@@ -514,20 +522,29 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             except Exception as p_exc:
                 log_info(f"[preview] ignored preview error ({p_exc})")
 
-        def _apply_skip_encode_delivery(delivery_override: str | None) -> None:
-            nonlocal delivery, used_destination, wants_bunkr, wants_telegram
+        def _apply_skip_encode_delivery(
+            delivery_override: str | None,
+            recipients_override: list[str] | None = None,
+        ) -> None:
+            nonlocal delivery, used_destination, wants_bunkr, wants_telegram, telegram_recipients
             nonlocal bunkr_online, bunkr_max_bytes, skip_encode_active, skip_warning_added
             client.skip_encode_consumed = True
             skip_encode_active = True
+            if recipients_override:
+                telegram_recipients = [str(r).strip() for r in recipients_override if str(r).strip().isdigit()]
+                for _rc in telegram_recipients:
+                    mask_value(_rc)
             if not skip_warning_added:
                 warnings.append("Compression skipped by user — uploaded original raw file.")
                 skip_warning_added = True
-            if delivery_override in ("bunkr", "telegram", "both") and delivery_override != delivery:
+            if delivery_override in ("bunkr", "telegram", "both") and (
+                delivery_override != delivery or bool(recipients_override)
+            ):
                 new_bunkr = delivery_override in ("bunkr", "both")
                 new_tg = delivery_override in ("telegram", "both")
-                if new_tg and not wants_telegram:
+                if new_tg and (not wants_telegram or bool(recipients_override)):
                     try:
-                        check_telegram_upload_ready(tg_meta)
+                        check_telegram_upload_ready(tg_meta, telegram_recipients)
                     except Exception as tg_exc:
                         if new_bunkr:
                             warnings.append(f"Telegram delivery unavailable ({tg_exc}); sending raw to Bunkr instead.")
@@ -952,7 +969,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         )
                         shutil.rmtree(item_out_dir, ignore_errors=True)
                         os.makedirs(item_out_dir, exist_ok=True)
-                        _apply_skip_encode_delivery(skip_req.delivery_override)
+                        _apply_skip_encode_delivery(skip_req.delivery_override, skip_req.recipients_override)
                         effective_should_encode = False
                         files_to_upload = []
 
@@ -1136,9 +1153,18 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                 album_name=album_name if wants_bunkr else None,
                                 album_url=album_url if wants_bunkr else None,
                                 tg_meta=tg_meta,
+                                recipients=telegram_recipients or None,
                                 webhook_client=client,
                                 progress_cb=_tg_up_progress,
                             )
+                            failed_map = tg_res.get("failed_recipients")
+                            if isinstance(failed_map, dict) and failed_map:
+                                ok_cnt = len(tg_res.get("delivered_chat_ids") or [])
+                                tot_cnt = int(tg_res.get("recipient_count") or (ok_cnt + len(failed_map)))
+                                first_reason = next(iter(failed_map.values()), "delivery failed")
+                                warnings.append(
+                                    f"Delivered to {ok_cnt}/{tot_cnt} Telegram recipients ({len(failed_map)} failed: {first_reason})."
+                                )
                             telegram_delivered_count += 1
                             if up_result is None:
                                 up_result = tg_res
