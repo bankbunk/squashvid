@@ -1215,13 +1215,7 @@ async def _mtproto_upload_async(
     progress_cb: UploadProgressFn | None,
     slot: _AcquiredSlot,
 ) -> tuple[str, int, dict[str, int], dict[str, str]]:
-    from telethon.tl.types import (
-        DocumentAttributeFilename,
-        DocumentAttributeVideo,
-        KeyboardButtonRow,
-        KeyboardButtonUrl,
-        ReplyInlineMarkup,
-    )
+    from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
 
     renew_cb = slot.renew_cb
     client = await _start_bot_client(api_id, api_hash, bot_token, slot=slot)
@@ -1312,17 +1306,23 @@ async def _mtproto_upload_async(
                 ),
             )
 
-        mt_btns: list[Any] = []
-        if bunkr_url and bunkr_url.startswith(("http://", "https://")):
-            mt_btns.append(KeyboardButtonUrl(text="🔗 Direct Link", url=bunkr_url))
-        if album_url and album_url.startswith(("http://", "https://")):
-            mt_btns.append(KeyboardButtonUrl(text="📂 Open Album", url=album_url))
-        mt_markup = ReplyInlineMarkup(rows=[KeyboardButtonRow(buttons=mt_btns)]) if mt_btns else None
+        # Inline link buttons are purely cosmetic: build defensively so a Telethon API difference can NEVER fail a delivery
+        mt_markup: Any = None
+        try:
+            from telethon import Button
+
+            mt_btns: list[Any] = []
+            if bunkr_url and bunkr_url.startswith(("http://", "https://")):
+                mt_btns.append(Button.url("🔗 Direct Link", bunkr_url))
+            if album_url and album_url.startswith(("http://", "https://")):
+                mt_btns.append(Button.url("📂 Open Album", album_url))
+            mt_markup = [mt_btns] if mt_btns else None
+        except Exception as btn_exc:
+            log_info(f"[telegram] inline buttons unavailable ({btn_exc.__class__.__name__}); sending without buttons", flush=True)
+            mt_markup = None
 
         primary_reply = reply_to if (reply_to and reply_to_chat_id and primary_cid == reply_to_chat_id) else None
-        sent = await client.send_file(
-            primary_peer,
-            uploaded_handle,
+        send_kwargs: dict[str, Any] = dict(
             caption=caption,
             parse_mode="html",
             thumb=thumb_path if (thumb_path and os.path.isfile(thumb_path)) else None,
@@ -1330,9 +1330,20 @@ async def _mtproto_upload_async(
             supports_streaming=is_video,
             force_document=not is_video,
             reply_to=primary_reply,
-            buttons=mt_markup,
             mime_type="video/mp4" if (is_video and display_name.lower().endswith(".mp4")) else None,
         )
+        try:
+            sent = await client.send_file(
+                primary_peer,
+                uploaded_handle,
+                **({**send_kwargs, "buttons": mt_markup} if mt_markup else send_kwargs),
+            )
+        except (TypeError, ValueError, AttributeError) as btn_err:
+            if not mt_markup:
+                raise
+            log_info(f"[telegram] send_file with buttons failed ({btn_err.__class__.__name__}); retrying without buttons", flush=True)
+            mt_markup = None
+            sent = await client.send_file(primary_peer, uploaded_handle, **send_kwargs)
         primary_msg_id = int(getattr(sent, "id", 0))
         delivered[str(primary_cid)] = primary_msg_id
         el = max(0.1, time.monotonic() - started)
@@ -1372,15 +1383,15 @@ async def _mtproto_upload_async(
                     )
                     if other_probe:
                         temp_probes.append((fail_cid, other_probe))
-                    sent_extra = await client.send_file(
-                        other_peer,
-                        sent.media,
+                    extra_kwargs: dict[str, Any] = dict(
                         caption=caption,
                         parse_mode="html",
                         supports_streaming=is_video,
                         reply_to=other_reply,
-                        buttons=mt_markup,
                     )
+                    if mt_markup:
+                        extra_kwargs["buttons"] = mt_markup
+                    sent_extra = await client.send_file(other_peer, sent.media, **extra_kwargs)
                     delivered[fail_cid] = int(getattr(sent_extra, "id", 0))
                 except Exception as fb_exc:
                     failed[fail_cid] = f"{fail_desc}; MTProto fallback: {fb_exc}"
