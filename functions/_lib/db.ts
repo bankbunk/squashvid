@@ -1,5 +1,12 @@
 import type { Env } from './env.ts';
-import type { AppSettings, ComposerSavedState, DashboardStats, JobFileRecord, JobRecord } from '../../shared/types.ts';
+import type {
+  AppSettings,
+  ComposerSavedState,
+  DashboardStats,
+  JobFileRecord,
+  JobPreviewItem,
+  JobRecord,
+} from '../../shared/types.ts';
 import { BASE_ENCODER_CONFIG, DEFAULT_APP_SETTINGS, DEFAULT_COMPOSER_STATE } from '../../shared/presets.ts';
 import { safeJsonParse } from './env.ts';
 
@@ -45,6 +52,7 @@ export function hydrateJobRow(
   row: Record<string, unknown>,
   files: JobFileRecord[],
   hasPreview = false,
+  previewItems?: JobPreviewItem[],
 ): JobRecord {
   return {
     id: String(row.id),
@@ -89,7 +97,8 @@ export function hydrateJobRow(
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: (row.completed_at as string | null) ?? null,
-    has_preview: hasPreview,
+    has_preview: hasPreview || Boolean(previewItems && previewItems.length > 0),
+    ...(previewItems && previewItems.length > 0 ? { preview_items: previewItems } : {}),
     files,
   };
 }

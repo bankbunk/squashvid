@@ -243,11 +243,17 @@ class WebhookClient:
         if self.skip_encode_requested and not self.skip_encode_consumed:
             raise SkipEncodeRequestedError(self.skip_encode_delivery, self.skip_encode_recipients)
 
-    def upload_preview(self, preview: dict[str, Any]) -> bool:
+    def upload_preview(
+        self,
+        preview: dict[str, Any],
+        file_index: int | None = None,
+        file_name: str | None = None,
+        is_primary: bool = False,
+    ) -> bool:
         """Upload 2-tier frame collage to Cloudflare D1 (best-effort; never aborts a job)."""
         if not preview or not preview.get("thumb_b64") or not preview.get("full_b64"):
             return False
-        payload = {
+        payload: dict[str, Any] = {
             "job_id": self.job_id,
             "mime_type": preview.get("mime_type") or "image/webp",
             "thumb_b64": preview["thumb_b64"],
@@ -255,6 +261,12 @@ class WebhookClient:
             "width": preview.get("width"),
             "height": preview.get("height"),
         }
+        if file_index is not None and file_index >= 1:
+            payload["file_index"] = int(file_index)
+        if file_name:
+            payload["file_name"] = str(file_name)[:200]
+        if is_primary:
+            payload["is_primary"] = True
         path = "/api/webhook/preview"
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         for attempt in range(1, 3):

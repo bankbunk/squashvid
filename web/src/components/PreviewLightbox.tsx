@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ExternalLink, Loader2, Maximize2, Minimize2, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, ExternalLink, Loader2, Maximize2, Minimize2, X } from 'lucide-react';
 import type { JobRecord } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 
@@ -26,25 +26,67 @@ function supportsTopLayerExit(): boolean {
 
 interface PreviewLightboxProps {
   job: JobRecord | null;
+  initialFileIndex?: number | null;
   primaryLink?: string | null;
   onClose: () => void;
 }
 
-export function PreviewLightbox({ job, primaryLink, onClose }: PreviewLightboxProps) {
+export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onClose }: PreviewLightboxProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const [fullLoaded, setFullLoaded] = useState(false);
   const [fullError, setFullError] = useState(false);
   const [zoomed, setZoomed] = useState(false);
+  const [activePos, setActivePos] = useState(0);
 
-  const fullUrl = job ? api.jobPreviewUrl(job.id, 'full') : '';
-  const thumbUrl = job ? api.jobPreviewUrl(job.id, 'thumb') : '';
+  const gallery = useMemo(() => {
+    if (!job) return [];
+    if (Array.isArray(job.preview_items) && job.preview_items.length > 0) {
+      return job.preview_items;
+    }
+    return [{ fileIndex: 0, fileName: job.title }];
+  }, [job]);
+
+  useEffect(() => {
+    if (!job) {
+      setActivePos(0);
+      return;
+    }
+    if (initialFileIndex && gallery.length > 1) {
+      const found = gallery.findIndex((g) => g.fileIndex === initialFileIndex);
+      setActivePos(found >= 0 ? found : 0);
+    } else {
+      setActivePos(0);
+    }
+  }, [job?.id, initialFileIndex, gallery]);
+
+  const currentItem = gallery[activePos] || gallery[0] || null;
+  const currentFileIdx = currentItem && currentItem.fileIndex >= 1 ? currentItem.fileIndex : undefined;
+  const fullUrl = job ? api.jobPreviewUrl(job.id, 'full', currentFileIdx) : '';
+  const thumbUrl = job ? api.jobPreviewUrl(job.id, 'thumb', currentFileIdx) : '';
+  const activeTitle =
+    gallery.length > 1 && currentItem?.fileName ? currentItem.fileName : job?.title || '';
 
   useEffect(() => {
     setFullLoaded(false);
     setFullError(false);
     setZoomed(false);
-  }, [job?.id]);
+  }, [job?.id, currentFileIdx]);
+
+  useEffect(() => {
+    if (!job || gallery.length <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setActivePos((p) => (p - 1 + gallery.length) % gallery.length);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setActivePos((p) => (p + 1) % gallery.length);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [job, gallery.length]);
 
   const closeAnimated = useCallback(async () => {
     const dialog = dialogRef.current;
@@ -138,14 +180,41 @@ export function PreviewLightbox({ job, primaryLink, onClose }: PreviewLightboxPr
         <>
           <div className="lightbox-head">
             <div style={{ minWidth: 0, flex: 1 }}>
-              <h1 id={titleId} className="lightbox-title" title={job.title}>
-                {job.title}
+              <h1 id={titleId} className="lightbox-title" title={activeTitle}>
+                {activeTitle}
               </h1>
               <div className="lightbox-sub mono">
-                12-frame contact sheet · click image to {zoomed ? 'fit' : 'zoom 100%'}
+                {gallery.length > 1
+                  ? `Video ${activePos + 1} of ${gallery.length} · 12-frame contact sheet · ←/→ to switch`
+                  : `12-frame contact sheet · click image to ${zoomed ? 'fit' : 'zoom 100%'}`}
               </div>
             </div>
             <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+              {gallery.length > 1 ? (
+                <div className="lightbox-nav">
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setActivePos((p) => (p - 1 + gallery.length) % gallery.length)}
+                    aria-label="Previous video preview"
+                    title="Previous video (←)"
+                  >
+                    <ChevronLeft size={12} />
+                  </button>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-2)', padding: '0 4px' }}>
+                    {activePos + 1}/{gallery.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setActivePos((p) => (p + 1) % gallery.length)}
+                    aria-label="Next video preview"
+                    title="Next video (→)"
+                  >
+                    <ChevronRight size={12} />
+                  </button>
+                </div>
+              ) : null}
               <button
                 type="button"
                 className={`btn btn-xs ${zoomed ? 'btn-primary' : ''}`}
@@ -212,9 +281,9 @@ export function PreviewLightbox({ job, primaryLink, onClose }: PreviewLightboxPr
               </div>
             ) : (
               <img
-                key={job.id}
+                key={`${job.id}:${currentFileIdx ?? 0}`}
                 src={fullUrl}
-                alt={`Video frame collage for ${job.title}`}
+                alt={`Video frame collage for ${activeTitle}`}
                 decoding="async"
                 className={`lightbox-img ${fullLoaded ? 'is-ready' : ''} ${zoomed ? 'is-zoomed' : ''}`}
                 onLoad={() => setFullLoaded(true)}

@@ -161,7 +161,8 @@ export function JobsView({
   const [refreshingAlbums, setRefreshingAlbums] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
   const [clearingFailed, setClearingFailed] = useState(false);
-  const [previewJob, setPreviewJob] = useState<JobRecord | null>(null);
+  const [previewState, setPreviewState] = useState<{ job: JobRecord; fileIndex?: number } | null>(null);
+  const [expandedQueues, setExpandedQueues] = useState<Record<string, boolean>>({});
   const [loadedPreviews, setLoadedPreviews] = useState<Set<string>>(() => new Set());
   const [failedPreviews, setFailedPreviews] = useState<Set<string>>(() => new Set());
   const [expandedFileJobIds, setExpandedFileJobIds] = useState<Set<string>>(() => new Set());
@@ -954,10 +955,22 @@ export function JobsView({
               job.eta_sec && job.eta_sec > 0
                 ? new Date(Date.now() + job.eta_sec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
                 : '';
+            const estBaseBytes =
+              job.probe_est?.inputBytes && job.probe_est.inputBytes > 0
+                ? job.probe_est.inputBytes
+                : fileCount === 1 && job.input_size_bytes && job.input_size_bytes > 0
+                  ? job.input_size_bytes
+                  : null;
             const estPct =
-              job.probe_est && job.input_size_bytes && job.input_size_bytes > 0 && job.probe_est.estSizeBytes > 0
-                ? Math.round((1 - job.probe_est.estSizeBytes / job.input_size_bytes) * 100)
+              job.probe_est && estBaseBytes && job.probe_est.estSizeBytes > 0
+                ? Math.round((1 - job.probe_est.estSizeBytes / estBaseBytes) * 100)
                 : null;
+            const previewCount = Array.isArray(job.preview_items) ? job.preview_items.length : job.has_preview ? 1 : 0;
+            const previewIdxSet = new Set((job.preview_items || []).map((p) => p.fileIndex));
+            const queuedNames =
+              Array.isArray(job.config?.torrentSelectedNames) && job.config.torrentSelectedNames.length > 1
+                ? job.config.torrentSelectedNames
+                : [];
             const staleMin =
               active && job.updated_at ? Math.floor((Date.now() - Date.parse(job.updated_at)) / 60_000) : 0;
 
@@ -986,9 +999,13 @@ export function JobsView({
                     <button
                       type="button"
                       className={`job-thumb-btn ${thumbLoaded ? 'is-loaded' : ''}`}
-                      onClick={() => setPreviewJob(job)}
+                      onClick={() => setPreviewState({ job })}
                       aria-label={`Open 12-frame collage preview for ${job.title}`}
-                      title="Click to inspect full HD 12-frame collage"
+                      title={
+                        previewCount > 1
+                          ? `Click to inspect ${previewCount} video collages`
+                          : 'Click to inspect full HD 12-frame collage'
+                      }
                     >
                       <img
                         src={api.jobPreviewUrl(job.id, 'thumb')}
@@ -1016,7 +1033,7 @@ export function JobsView({
                         }
                       />
                       <span className="job-thumb-badge mono" aria-hidden="true">
-                        <Expand size={10} /> 12f
+                        <Expand size={10} /> {previewCount > 1 ? `12f · ${previewCount}` : '12f'}
                       </span>
                     </button>
                   ) : null}
@@ -1127,7 +1144,7 @@ export function JobsView({
                         <span>{job.title}</span>
                         <ExternalLink size={12} className="job-title-ext" aria-hidden="true" />
                       </a>
-                    ) : active ? (
+                    ) : active && fileCount <= 1 ? (
                       <div className="job-title-row">
                         <div className="job-title">{job.title}</div>
                         <button
@@ -1399,11 +1416,68 @@ export function JobsView({
                     </div>
                     {job.probe_est && job.probe_est.estTimeSec > 0 ? (
                       <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
-{estPct !== null && estPct > 0 ? ` (−${estPct}%)` : ''} · encode ~{fmtDuration(job.probe_est.estTimeSec)}
+                        {fileCount > 1
+                          ? `File ${job.probe_est.fileIndex || job.current_file_index || 1}/${fileCount} est. ~${fmtBytes(job.probe_est.estSizeBytes)}`
+                          : `Est. output ~${fmtBytes(job.probe_est.estSizeBytes)}`}
+                        {estPct !== null && estPct > 0 ? ` (−${estPct}%)` : ''} · encode ~{fmtDuration(job.probe_est.estTimeSec)}
                         {job.probe_est.adjustedPreset ? ` · auto-preset → ${job.probe_est.adjustedPreset}` : ''}
                       </div>
                     ) : null}
+                    {queuedNames.length > 1 ? (() => {
+                      const defaultOpen = queuedNames.length <= 5;
+                      const isOpen = expandedQueues[job.id] ?? defaultOpen;
+                      const curIdx = Math.max(0, job.current_file_index || 0);
+                      return (
+                        <div className="job-queue-wrap">
+                          <button
+                            type="button"
+                            className="job-queue-toggle mono"
+                            onClick={() =>
+                              setExpandedQueues((prev) => ({ ...prev, [job.id]: !isOpen }))
+                            }
+                          >
+                            {isOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                            {queuedNames.length} files in runner
+                            {previewCount > 1 ? ` · ${previewCount} previews` : ''}
+                          </button>
+                          {isOpen ? (
+                            <div className="job-queue-list">
+                              {queuedNames.map((fname, qi) => {
+                                const fNum = qi + 1;
+                                const stMark =
+                                  curIdx > 0 && fNum < curIdx
+                                    ? 'done'
+                                    : curIdx > 0 && fNum === curIdx
+                                      ? 'active'
+                                      : 'pending';
+                                const hasItemPrev = previewIdxSet.has(fNum);
+                                return (
+                                  <div key={`${job.id}:q:${fNum}`} className={`job-queue-row is-${stMark}`}>
+                                    <span className="job-queue-dot mono" aria-hidden="true">
+                                      {stMark === 'done' ? '✓' : stMark === 'active' ? '▶' : '○'}
+                                    </span>
+                                    <span className="job-queue-name mono" title={fname}>
+                                      {fname}
+                                    </span>
+                                    {hasItemPrev ? (
+                                      <button
+                                        type="button"
+                                        className="btn btn-xs"
+                                        style={{ padding: '1px 6px', height: 20, fontSize: 10.5 }}
+                                        onClick={() => setPreviewState({ job, fileIndex: fNum })}
+                                        title={`Inspect 12-frame preview for ${fname}`}
+                                      >
+                                        <Expand size={9} /> 12f
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })() : null}
                   </div>
                 ) : null}
 
@@ -1534,7 +1608,15 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                   return (
                     <div className="stack-sm">
                       <div className={hasManyFiles && isFilesExpanded ? 'out-files-scroll stack-sm' : 'stack-sm'}>
-                        {visibleFiles.map((f) => (
+                        {visibleFiles.map((f, fIdx) => {
+                          const matchedPrev =
+                            (job.preview_items || []).find(
+                              (p) =>
+                                (p.fileName &&
+                                  (p.fileName === f.original_name || p.fileName === f.file_name)) ||
+                                p.fileIndex === fIdx + 1,
+                            ) || null;
+                          return (
                           <div key={f.id} className="out-file-row">
                             <div className="row" style={{ minWidth: 0, flex: 1, gap: 8 }}>
                               <span
@@ -1555,6 +1637,16 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                               </span>
                             </div>
                             <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                              {matchedPrev && previewCount > 1 ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  onClick={() => setPreviewState({ job, fileIndex: matchedPrev.fileIndex })}
+                                  title={`Inspect 12-frame preview for ${f.file_name}`}
+                                >
+                                  <Expand size={10} aria-hidden="true" /> 12f
+                                </button>
+                              ) : null}
                               {job.status === 'completed' &&
                               (/^https?:\/\//i.test(f.url) || canInstantCopyJobFiles(job, f.id)) ? (
                                 <button
@@ -1597,7 +1689,8 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                               )}
                             </div>
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                       {hasManyFiles ? (
                         <button
@@ -2009,14 +2102,15 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
 
       {/* Full HD Video Collage Lightbox Viewer */}
       <PreviewLightbox
-        job={previewJob}
+        job={previewState?.job ?? null}
+        initialFileIndex={previewState?.fileIndex ?? null}
         primaryLink={
-          previewJob && previewJob.status === 'completed'
-            ? previewJob.files.map((f) => f.url).find((u) => Boolean(u && /^https?:\/\//i.test(u))) ||
-              (previewJob.album_url && /^https?:\/\//i.test(previewJob.album_url) ? previewJob.album_url : null)
+          previewState?.job && previewState.job.status === 'completed'
+            ? previewState.job.files.map((f) => f.url).find((u) => Boolean(u && /^https?:\/\//i.test(u))) ||
+              (previewState.job.album_url && /^https?:\/\//i.test(previewState.job.album_url) ? previewState.job.album_url : null)
             : null
         }
-        onClose={() => setPreviewJob(null)}
+        onClose={() => setPreviewState(null)}
       />
     </div>
   );

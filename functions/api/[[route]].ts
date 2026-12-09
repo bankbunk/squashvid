@@ -103,6 +103,7 @@ import type {
   AppSettings,
   ComposerSavedState,
   DeliveryMode,
+  JobPreviewItem,
   EncoderConfig,
   InspectedFileItem,
   JobFileRecord,
@@ -938,6 +939,7 @@ async function retryJobsBatch(
     await env.DB.batch([
       env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(oldId),
       env.DB.prepare('DELETE FROM job_previews WHERE job_id = ?').bind(oldId),
+      env.DB.prepare('DELETE FROM job_item_previews WHERE job_id = ?').bind(oldId),
       env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(oldId),
       env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(oldId),
     ]);
@@ -975,6 +977,21 @@ async function ensurePreviewTable(env: Env): Promise<void> {
       )`,
     ),
     env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_job_previews_created ON job_previews(created_at)'),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS job_item_previews (
+        job_id TEXT NOT NULL,
+        file_index INTEGER NOT NULL,
+        file_name TEXT,
+        mime_type TEXT NOT NULL,
+        thumb_b64 TEXT NOT NULL,
+        full_b64 TEXT NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (job_id, file_index)
+      )`,
+    ),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_job_item_previews_created ON job_item_previews(created_at)'),
   ]);
   previewTableReady = true;
 }
@@ -984,7 +1001,11 @@ async function maybePurgeOldPreviews(env: Env, force = false): Promise<void> {
   if (!force && now - lastPreviewPurgeMs < PREVIEW_PURGE_INTERVAL_MS) return;
   lastPreviewPurgeMs = now;
   await ensurePreviewTable(env);
-  await env.DB.prepare('DELETE FROM job_previews WHERE created_at < ?').bind(previewCutoffIso()).run();
+  const cut = previewCutoffIso();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM job_previews WHERE created_at < ?').bind(cut),
+    env.DB.prepare('DELETE FROM job_item_previews WHERE created_at < ?').bind(cut),
+  ]);
 }
 
 async function purgeCompletedWorkflowRuns(
@@ -1215,20 +1236,47 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     }
     const width = typeof d.width === 'number' && Number.isFinite(d.width) ? Math.round(d.width) : null;
     const height = typeof d.height === 'number' && Number.isFinite(d.height) ? Math.round(d.height) : null;
+    const rawFileIdx = typeof d.file_index === 'number' && Number.isFinite(d.file_index) ? Math.round(d.file_index) : null;
+    const fileIndex = rawFileIdx !== null && rawFileIdx >= 1 && rawFileIdx <= 200 ? rawFileIdx : null;
+    const fileName = typeof d.file_name === 'string' && d.file_name.trim() ? d.file_name.trim().slice(0, 200) : null;
+    const isPrimary = d.is_primary === true || fileIndex === null || fileIndex === 1;
+    const ts = nowIso();
     await ensurePreviewTable(env);
-    await env.DB.prepare(
-      `INSERT INTO job_previews (job_id, mime_type, thumb_b64, full_b64, width, height, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(job_id) DO UPDATE SET
-         mime_type = excluded.mime_type,
-         thumb_b64 = excluded.thumb_b64,
-         full_b64 = excluded.full_b64,
-         width = excluded.width,
-         height = excluded.height,
-         created_at = excluded.created_at`,
-    )
-      .bind(jobId, mimeType, thumbB64, fullB64, width, height, nowIso())
-      .run();
+    const stmts: ReturnType<Env['DB']['prepare']>[] = [];
+    if (fileIndex !== null) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO job_item_previews (job_id, file_index, file_name, mime_type, thumb_b64, full_b64, width, height, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(job_id, file_index) DO UPDATE SET
+             file_name = COALESCE(excluded.file_name, job_item_previews.file_name),
+             mime_type = excluded.mime_type,
+             thumb_b64 = excluded.thumb_b64,
+             full_b64 = excluded.full_b64,
+             width = excluded.width,
+             height = excluded.height,
+             created_at = excluded.created_at`,
+        ).bind(jobId, fileIndex, fileName, mimeType, thumbB64, fullB64, width, height, ts),
+      );
+    }
+    if (isPrimary) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO job_previews (job_id, mime_type, thumb_b64, full_b64, width, height, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(job_id) DO UPDATE SET
+             mime_type = excluded.mime_type,
+             thumb_b64 = excluded.thumb_b64,
+             full_b64 = excluded.full_b64,
+             width = excluded.width,
+             height = excluded.height,
+             created_at = excluded.created_at`,
+        ).bind(jobId, mimeType, thumbB64, fullB64, width, height, ts),
+      );
+    }
+    if (stmts.length > 0) {
+      await env.DB.batch(stmts);
+    }
     ctx.waitUntil(maybePurgeOldPreviews(env).catch(() => {}));
     return json({ ok: true });
   }
@@ -2909,11 +2957,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const ids = (jobRows || []).map((r) => String(r.id));
       const filesByJob = new Map<string, JobFileRecord[]>();
       const previewJobIds = new Set<string>();
+      const previewItemsByJob = new Map<string, JobPreviewItem[]>();
       await ensurePreviewTable(env).catch(() => {});
       ctx.waitUntil(maybePurgeOldPreviews(env).catch(() => {}));
       const cutoffIso = previewCutoffIso();
       if (ids.length > 0) {
-        // Chunk IN() queries safely (D1 bind limit) and batch job_files + job_previews in 1 round-trip
+        // Chunk IN() queries safely (D1 bind limit) and batch job_files + job_previews + job_item_previews in 1 round-trip
         for (let i = 0; i < ids.length; i += 40) {
           const slice = ids.slice(i, i + 40);
           const placeholders = slice.map(() => '?').join(',');
@@ -2923,6 +2972,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             ).bind(...slice),
             env.DB.prepare(
               `SELECT job_id FROM job_previews WHERE job_id IN (${placeholders}) AND created_at >= ?`,
+            ).bind(...slice, cutoffIso),
+            env.DB.prepare(
+              `SELECT job_id, file_index, file_name FROM job_item_previews WHERE job_id IN (${placeholders}) AND created_at >= ? ORDER BY file_index ASC`,
             ).bind(...slice, cutoffIso),
           ]);
           const fRows = (bRes[0]?.results as JobFileRecord[] | undefined) || [];
@@ -2935,11 +2987,20 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           for (const pr of pRows) {
             if (pr?.job_id) previewJobIds.add(String(pr.job_id));
           }
+          const piRows =
+            (bRes[2]?.results as Array<{ job_id: string; file_index: number; file_name: string | null }> | undefined) ||
+            [];
+          for (const pir of piRows) {
+            if (!pir?.job_id) continue;
+            const list = previewItemsByJob.get(pir.job_id) || [];
+            list.push({ fileIndex: Number(pir.file_index), fileName: pir.file_name ?? null });
+            previewItemsByJob.set(pir.job_id, list);
+          }
         }
       }
       const jobs = (jobRows || []).map((r) => {
         const jid = String(r.id);
-        return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid));
+        return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid), previewItemsByJob.get(jid));
       });
       const appSettings = await getAppSettings(env);
       // Enrich queued Seedbox jobs with live Giga-Rapid download progress so UI never sits stuck at 0% while Seedbox downloads
@@ -3621,6 +3682,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         await env.DB.batch([
           env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(id),
           env.DB.prepare('DELETE FROM job_previews WHERE job_id = ?').bind(id),
+          env.DB.prepare('DELETE FROM job_item_previews WHERE job_id = ?').bind(id),
           env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(id),
           env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(id),
         ]);
@@ -3638,17 +3700,29 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       return withCookie(json(res), slidingCookie);
     }
 
-    // Serve lightweight card thumbnail (?size=thumb) or high-res full collage (?size=full)
+    // Serve lightweight card thumbnail (?size=thumb) or high-res full collage (?size=full), optionally per-file (?idx=1..N)
     const mPrev = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/preview$/);
     if (mPrev && request.method === 'GET') {
       const size = (url.searchParams.get('size') || 'thumb').toLowerCase() === 'full' ? 'full' : 'thumb';
       const col = size === 'full' ? 'full_b64' : 'thumb_b64';
+      const idxRaw = url.searchParams.get('idx');
+      const reqIdx = idxRaw && /^\d+$/.test(idxRaw) ? Number(idxRaw) : null;
       await ensurePreviewTable(env);
-      const row = await env.DB.prepare(
-        `SELECT mime_type, ${col} AS b64, created_at FROM job_previews WHERE job_id = ?`,
-      )
-        .bind(mPrev[1])
-        .first<{ mime_type: string; b64: string; created_at: string }>();
+      let row: { mime_type: string; b64: string; created_at: string } | null = null;
+      if (reqIdx !== null && reqIdx >= 1) {
+        row = await env.DB.prepare(
+          `SELECT mime_type, ${col} AS b64, created_at FROM job_item_previews WHERE job_id = ? AND file_index = ?`,
+        )
+          .bind(mPrev[1], reqIdx)
+          .first<{ mime_type: string; b64: string; created_at: string }>();
+      }
+      if (!row && (reqIdx === null || reqIdx === 1)) {
+        row = await env.DB.prepare(
+          `SELECT mime_type, ${col} AS b64, created_at FROM job_previews WHERE job_id = ?`,
+        )
+          .bind(mPrev[1])
+          .first<{ mime_type: string; b64: string; created_at: string }>();
+      }
       if (!row?.b64 || row.created_at < previewCutoffIso()) {
         return errorJson('Preview not found or expired', 404);
       }
@@ -3677,12 +3751,15 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         .slice(0, 180);
       if (!cleanTitle) return errorJson('Enter a non-empty filename.', 400);
 
-      const row = await env.DB.prepare('SELECT id, status, config_json FROM jobs WHERE id = ?')
+      const row = await env.DB.prepare('SELECT id, status, total_files_count, config_json FROM jobs WHERE id = ?')
         .bind(mRename[1])
-        .first<{ id: string; status: string; config_json: string }>();
+        .first<{ id: string; status: string; total_files_count: number | null; config_json: string }>();
       if (!row) return errorJson('Job not found', 404);
       if (['completed', 'failed', 'cancelled'].includes(row.status)) {
         return errorJson(`Cannot rename a ${row.status} job — only active jobs can be renamed before upload.`, 409);
+      }
+      if ((row.total_files_count || 1) > 1) {
+        return errorJson('Multi-file jobs keep each file’s individual name — single-title rename is only available for single-file jobs.', 400);
       }
 
       const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(row.config_json, {}) };
@@ -4413,6 +4490,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         await env.DB.batch([
           env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(mRetry[1]),
           env.DB.prepare('DELETE FROM job_previews WHERE job_id = ?').bind(mRetry[1]),
+          env.DB.prepare('DELETE FROM job_item_previews WHERE job_id = ?').bind(mRetry[1]),
           env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(mRetry[1]),
           env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(mRetry[1]),
         ]);
@@ -4448,6 +4526,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       await env.DB.batch([
         env.DB.prepare('DELETE FROM job_files WHERE job_id = ?').bind(mJob[1]),
         env.DB.prepare('DELETE FROM job_previews WHERE job_id = ?').bind(mJob[1]),
+        env.DB.prepare('DELETE FROM job_item_previews WHERE job_id = ?').bind(mJob[1]),
         env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(mJob[1]),
         env.DB.prepare('DELETE FROM jobs WHERE id = ?').bind(mJob[1]),
       ]);

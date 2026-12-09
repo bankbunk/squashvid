@@ -1023,6 +1023,7 @@ export function App() {
             onRefreshTelegramRecipients={refreshTelegramRecipients}
             onOpenSettings={() => setPage('settings')}
             runnerCores={runnerCores}
+            isPrivateRepo={repoInfo?.isPrivate !== false}
             prefillUrl={prefillUrl}
             onPrefillConsumed={() => setPrefillUrl(null)}
             onDispatched={handleJobsDispatched}

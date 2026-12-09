@@ -619,12 +619,23 @@ export function TorrentFileBrowser({
               </span>
             ) : (
               <div className="segmented">
+                {!noCompress ? (
+                  <button
+                    type="button"
+                    className={`seg-btn accent ${packMode === 'parallel' ? 'active' : ''}`}
+                    style={{ padding: '3px 8px', fontSize: 11 }}
+                    onClick={() => onPackModeChange?.('parallel')}
+                    title="1/Video (recommended): 1 dedicated runner per >=200 MB video for full 5h budget, max quality, and individual previews"
+                  >
+                    1/Video
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className={`seg-btn accent ${packMode === 'balanced' ? 'active' : ''}`}
                   style={{ padding: '3px 8px', fontSize: 11 }}
                   onClick={() => onPackModeChange?.('balanced')}
-                  title="Balanced Batches (default): splits large packs cleanly across runners"
+                  title="Balanced Batches: packs up to 2 big videos / 6 GB per runner (24 GB for Direct Leech)"
                 >
                   Balanced
                 </button>
@@ -637,17 +648,6 @@ export function TorrentFileBrowser({
                 >
                   1 Runner
                 </button>
-                {!noCompress ? (
-                  <button
-                    type="button"
-                    className={`seg-btn accent ${packMode === 'parallel' ? 'active' : ''}`}
-                    style={{ padding: '3px 8px', fontSize: 11 }}
-                    onClick={() => onPackModeChange?.('parallel')}
-                    title="Max Parallel: 1 dedicated runner per large file (fastest for compressing large public packs)"
-                  >
-                    1/Video
-                  </button>
-                ) : null}
               </div>
             )}
             {isPrivate && packed.groups.length > 1 && !(seedboxAvailable && downloadEngine === 'seedbox') ? (

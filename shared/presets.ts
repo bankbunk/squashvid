@@ -297,17 +297,20 @@ const AUTO_STREAMING_MAX_OTHER_BYTES = 6 * 1024 ** 3; // 6 GB cap for non-video-
 const AUTO_STREAMING_MAX_RAW_BYTES = 24 * 1024 ** 3; // 24 GB cap for Direct Leech raw transfer
 
 /**
- * Default runner mode is Balanced Batches.
- * Auto-selects 1 Streaming Runner only when the combined selected sizes are low enough
- * to finish comfortably in a single runner without risking the 5.5h encode timeout.
+ * Default runner mode:
+ * - For video compression on Seedbox (single IP, unmetered FTPS) or a public repo (unlimited minutes,
+ *   non-private tracker): defaults to 1/Video ('parallel') so every >=200 MB video gets its own runner,
+ *   full 5h encode budget (avoiding preset step-downs), individual preview collage, and max parallel speed.
+ * - For Direct Leech (Raw) or non-video packs: defaults to 1 Runner when <=24 GB / <=6 GB, else Balanced.
+ * - For private-tracker runner downloads (no Seedbox) or private repos: defaults to Balanced (<=2 big vids / 6 GB).
  */
 export function chooseDefaultTorrentPackMode(
   allFiles: InspectedFileItem[],
   selectedIds: Set<string>,
-  opts?: { noCompress?: boolean; isPrivate?: boolean },
+  opts?: { noCompress?: boolean; isPrivate?: boolean; useSeedbox?: boolean; isPublicRepo?: boolean },
 ): TorrentPackMode {
   const selected = allFiles.filter((f) => selectedIds.has(f.id));
-  if (selected.length === 0) return 'balanced';
+  if (selected.length === 0) return 'parallel';
   const totalSelBytes = selected.reduce((a, f) => a + (f.sizeBytes || 0), 0);
   if (opts?.noCompress) {
     return totalSelBytes > 0 && totalSelBytes <= AUTO_STREAMING_MAX_RAW_BYTES ? 'streaming' : 'balanced';
@@ -318,7 +321,10 @@ export function chooseDefaultTorrentPackMode(
   }
   const totalVidBytes = selVideos.reduce((a, f) => a + (f.sizeBytes || 0), 0);
   const bigVidCount = selVideos.filter((f) => (f.sizeBytes || 0) >= SMALL_FILE_THRESHOLD_BYTES).length;
-  if (totalVidBytes > 0 && totalVidBytes <= AUTO_STREAMING_MAX_VIDEO_BYTES && bigVidCount <= 3) {
+  if (bigVidCount >= 1 && (opts?.useSeedbox || (opts?.isPublicRepo && !opts?.isPrivate))) {
+    return 'parallel';
+  }
+  if (totalVidBytes > 0 && totalVidBytes <= AUTO_STREAMING_MAX_VIDEO_BYTES && bigVidCount <= 2) {
     return 'streaming';
   }
   return 'balanced';
@@ -377,9 +383,9 @@ export function packFilesIntoRunners(
 
   // 2. Balanced Batches (smart time + size chunking; inside each runner files stream wave-by-wave if needed)
   if (mode === 'balanced') {
-    const maxBatchBytes = packAllZip ? 12 * 1024 ** 3 : (noCompress ? 24 * 1024 ** 3 : 12 * 1024 ** 3);
-    const maxBigVideos = packAllZip ? 999 : (noCompress ? 12 : 3);
-    const maxFilesPerRunner = packAllZip ? 400 : (noCompress ? 80 : 30);
+    const maxBatchBytes = packAllZip ? 12 * 1024 ** 3 : (noCompress ? 24 * 1024 ** 3 : 6 * 1024 ** 3);
+    const maxBigVideos = packAllZip ? 999 : (noCompress ? 12 : 2);
+    const maxFilesPerRunner = packAllZip ? 400 : (noCompress ? 80 : 20);
     const groups: PackedRunnerGroup[] = [];
     let cur: InspectedFileItem[] = [];
     let curBytes = 0;

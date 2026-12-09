@@ -383,6 +383,15 @@ export interface ProbeEstimate {
   sampleSpeed: number;
   adjustedPreset?: string;
   reason?: string;
+  fileIndex?: number;
+  fileName?: string;
+  inputBytes?: number;
+  durationSec?: number;
+}
+
+export interface JobPreviewItem {
+  fileIndex: number;
+  fileName?: string | null;
 }
 
 export interface JobFileRecord {
@@ -443,6 +452,7 @@ export interface JobRecord {
   updated_at: string;
   completed_at?: string | null;
   has_preview?: boolean;
+  preview_items?: JobPreviewItem[];
   files: JobFileRecord[];
 }
 

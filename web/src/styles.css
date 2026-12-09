@@ -215,6 +215,18 @@ input[type='checkbox'][switch]:focus-visible{outline:2px solid var(--accent-brig
 .kpi-card.is-batch-flash{animation:kpi-batch-flash 1.2s cubic-bezier(0.2,0,0,1)}
 .job-card-shell{display:flex;align-items:flex-start;gap:14px;min-width:0}
 .job-card-main{display:flex;flex-direction:column;gap:10px;min-width:0;flex:1}
+.job-queue-wrap{display:flex;flex-direction:column;gap:5px;margin-top:2px}
+.job-queue-toggle{align-self:flex-start;display:inline-flex;align-items:center;gap:5px;padding:2px 6px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-input);color:var(--text-2);font-size:11px;cursor:pointer;transition:border-color var(--t-fast),color var(--t-fast)}
+.job-queue-toggle:hover{border-color:var(--border-strong);color:var(--text-1)}
+.job-queue-list{display:flex;flex-direction:column;gap:3px;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-input)}
+.job-queue-row{display:flex;align-items:center;gap:7px;min-width:0;font-size:11px;color:var(--text-2)}
+.job-queue-row.is-active{color:var(--text-1)}
+.job-queue-row.is-active .job-queue-dot{color:var(--cyan)}
+.job-queue-row.is-done .job-queue-dot{color:var(--accent-bright)}
+.job-queue-row.is-pending .job-queue-dot{color:var(--text-3)}
+.job-queue-dot{width:11px;flex-shrink:0;text-align:center;font-size:10px}
+.job-queue-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lightbox-nav{display:inline-flex;align-items:center;gap:2px}
 .job-thumb-btn{position:relative;flex-shrink:0;width:184px;aspect-ratio:16/9;padding:0;margin:0;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:var(--bg-base);overflow:hidden;cursor:pointer;display:block;transition:border-color var(--t-fast),box-shadow var(--t-fast);animation:preview-slot-in 240ms cubic-bezier(0.2,0,0,1)}
 @keyframes preview-slot-in{from{opacity:0}to{opacity:1}}
 .job-thumb-btn:hover{border-color:var(--accent);box-shadow:0 0 0 1px rgba(16,185,129,0.3)}

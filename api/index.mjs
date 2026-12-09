@@ -1356,7 +1356,7 @@ async function saveSettingKey(env, key, value) {
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
   ).bind(key, JSON.stringify(value)).run();
 }
-function hydrateJobRow(row, files, hasPreview = false) {
+function hydrateJobRow(row, files, hasPreview = false, previewItems) {
   return {
     id: String(row.id),
     batch_id: row.batch_id ?? null,
@@ -1397,7 +1397,8 @@ function hydrateJobRow(row, files, hasPreview = false) {
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: row.completed_at ?? null,
-    has_preview: hasPreview,
+    has_preview: hasPreview || Boolean(previewItems && previewItems.length > 0),
+    ...previewItems && previewItems.length > 0 ? { preview_items: previewItems } : {},
     files
   };
 }
@@ -8967,6 +8968,7 @@ async function retryJobsBatch(env, opts = {}) {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(oldId),
       env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(oldId),
+      env.DB.prepare("DELETE FROM job_item_previews WHERE job_id = ?").bind(oldId),
       env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(oldId),
       env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(oldId)
     ]);
@@ -8998,7 +9000,22 @@ async function ensurePreviewTable(env) {
         created_at TEXT NOT NULL
       )`
     ),
-    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_job_previews_created ON job_previews(created_at)")
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_job_previews_created ON job_previews(created_at)"),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS job_item_previews (
+        job_id TEXT NOT NULL,
+        file_index INTEGER NOT NULL,
+        file_name TEXT,
+        mime_type TEXT NOT NULL,
+        thumb_b64 TEXT NOT NULL,
+        full_b64 TEXT NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (job_id, file_index)
+      )`
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_job_item_previews_created ON job_item_previews(created_at)")
   ]);
   previewTableReady = true;
 }
@@ -9007,7 +9024,11 @@ async function maybePurgeOldPreviews(env, force = false) {
   if (!force && now - lastPreviewPurgeMs < PREVIEW_PURGE_INTERVAL_MS) return;
   lastPreviewPurgeMs = now;
   await ensurePreviewTable(env);
-  await env.DB.prepare("DELETE FROM job_previews WHERE created_at < ?").bind(previewCutoffIso()).run();
+  const cut = previewCutoffIso();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM job_previews WHERE created_at < ?").bind(cut),
+    env.DB.prepare("DELETE FROM job_item_previews WHERE created_at < ?").bind(cut)
+  ]);
 }
 async function purgeCompletedWorkflowRuns(env, opts) {
   const runs = await listRecentRuns(env, 100, "completed");
@@ -9174,18 +9195,47 @@ async function handleWebhook(ctx, path) {
     }
     const width = typeof d.width === "number" && Number.isFinite(d.width) ? Math.round(d.width) : null;
     const height = typeof d.height === "number" && Number.isFinite(d.height) ? Math.round(d.height) : null;
+    const rawFileIdx = typeof d.file_index === "number" && Number.isFinite(d.file_index) ? Math.round(d.file_index) : null;
+    const fileIndex = rawFileIdx !== null && rawFileIdx >= 1 && rawFileIdx <= 200 ? rawFileIdx : null;
+    const fileName = typeof d.file_name === "string" && d.file_name.trim() ? d.file_name.trim().slice(0, 200) : null;
+    const isPrimary = d.is_primary === true || fileIndex === null || fileIndex === 1;
+    const ts = nowIso();
     await ensurePreviewTable(env);
-    await env.DB.prepare(
-      `INSERT INTO job_previews (job_id, mime_type, thumb_b64, full_b64, width, height, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(job_id) DO UPDATE SET
-         mime_type = excluded.mime_type,
-         thumb_b64 = excluded.thumb_b64,
-         full_b64 = excluded.full_b64,
-         width = excluded.width,
-         height = excluded.height,
-         created_at = excluded.created_at`
-    ).bind(jobId, mimeType, thumbB64, fullB64, width, height, nowIso()).run();
+    const stmts = [];
+    if (fileIndex !== null) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO job_item_previews (job_id, file_index, file_name, mime_type, thumb_b64, full_b64, width, height, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(job_id, file_index) DO UPDATE SET
+             file_name = COALESCE(excluded.file_name, job_item_previews.file_name),
+             mime_type = excluded.mime_type,
+             thumb_b64 = excluded.thumb_b64,
+             full_b64 = excluded.full_b64,
+             width = excluded.width,
+             height = excluded.height,
+             created_at = excluded.created_at`
+        ).bind(jobId, fileIndex, fileName, mimeType, thumbB64, fullB64, width, height, ts)
+      );
+    }
+    if (isPrimary) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO job_previews (job_id, mime_type, thumb_b64, full_b64, width, height, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(job_id) DO UPDATE SET
+             mime_type = excluded.mime_type,
+             thumb_b64 = excluded.thumb_b64,
+             full_b64 = excluded.full_b64,
+             width = excluded.width,
+             height = excluded.height,
+             created_at = excluded.created_at`
+        ).bind(jobId, mimeType, thumbB64, fullB64, width, height, ts)
+      );
+    }
+    if (stmts.length > 0) {
+      await env.DB.batch(stmts);
+    }
     ctx.waitUntil(maybePurgeOldPreviews(env).catch(() => {
     }));
     return json({ ok: true });
@@ -10578,6 +10628,7 @@ var onRequest = async (ctx) => {
       const ids = (jobRows || []).map((r) => String(r.id));
       const filesByJob = /* @__PURE__ */ new Map();
       const previewJobIds = /* @__PURE__ */ new Set();
+      const previewItemsByJob = /* @__PURE__ */ new Map();
       await ensurePreviewTable(env).catch(() => {
       });
       ctx.waitUntil(maybePurgeOldPreviews(env).catch(() => {
@@ -10593,6 +10644,9 @@ var onRequest = async (ctx) => {
             ).bind(...slice),
             env.DB.prepare(
               `SELECT job_id FROM job_previews WHERE job_id IN (${placeholders}) AND created_at >= ?`
+            ).bind(...slice, cutoffIso2),
+            env.DB.prepare(
+              `SELECT job_id, file_index, file_name FROM job_item_previews WHERE job_id IN (${placeholders}) AND created_at >= ? ORDER BY file_index ASC`
             ).bind(...slice, cutoffIso2)
           ]);
           const fRows = bRes[0]?.results || [];
@@ -10605,11 +10659,18 @@ var onRequest = async (ctx) => {
           for (const pr of pRows) {
             if (pr?.job_id) previewJobIds.add(String(pr.job_id));
           }
+          const piRows = bRes[2]?.results || [];
+          for (const pir of piRows) {
+            if (!pir?.job_id) continue;
+            const list = previewItemsByJob.get(pir.job_id) || [];
+            list.push({ fileIndex: Number(pir.file_index), fileName: pir.file_name ?? null });
+            previewItemsByJob.set(pir.job_id, list);
+          }
         }
       }
       const jobs = (jobRows || []).map((r) => {
         const jid = String(r.id);
-        return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid));
+        return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid), previewItemsByJob.get(jid));
       });
       const appSettings = await getAppSettings(env);
       if (!isFast && appSettings.seedboxEnabled !== false) {
@@ -11137,6 +11198,7 @@ var onRequest = async (ctx) => {
         await env.DB.batch([
           env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(id),
           env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(id),
+          env.DB.prepare("DELETE FROM job_item_previews WHERE job_id = ?").bind(id),
           env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(id),
           env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(id)
         ]);
@@ -11156,10 +11218,20 @@ var onRequest = async (ctx) => {
     if (mPrev && request.method === "GET") {
       const size = (url.searchParams.get("size") || "thumb").toLowerCase() === "full" ? "full" : "thumb";
       const col = size === "full" ? "full_b64" : "thumb_b64";
+      const idxRaw = url.searchParams.get("idx");
+      const reqIdx = idxRaw && /^\d+$/.test(idxRaw) ? Number(idxRaw) : null;
       await ensurePreviewTable(env);
-      const row = await env.DB.prepare(
-        `SELECT mime_type, ${col} AS b64, created_at FROM job_previews WHERE job_id = ?`
-      ).bind(mPrev[1]).first();
+      let row = null;
+      if (reqIdx !== null && reqIdx >= 1) {
+        row = await env.DB.prepare(
+          `SELECT mime_type, ${col} AS b64, created_at FROM job_item_previews WHERE job_id = ? AND file_index = ?`
+        ).bind(mPrev[1], reqIdx).first();
+      }
+      if (!row && (reqIdx === null || reqIdx === 1)) {
+        row = await env.DB.prepare(
+          `SELECT mime_type, ${col} AS b64, created_at FROM job_previews WHERE job_id = ?`
+        ).bind(mPrev[1]).first();
+      }
       if (!row?.b64 || row.created_at < previewCutoffIso()) {
         return errorJson("Preview not found or expired", 404);
       }
@@ -11181,10 +11253,13 @@ var onRequest = async (ctx) => {
       const body = await readJsonBody(request);
       const cleanTitle = String(body.title || "").replace(/[\r\n\t\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
       if (!cleanTitle) return errorJson("Enter a non-empty filename.", 400);
-      const row = await env.DB.prepare("SELECT id, status, config_json FROM jobs WHERE id = ?").bind(mRename[1]).first();
+      const row = await env.DB.prepare("SELECT id, status, total_files_count, config_json FROM jobs WHERE id = ?").bind(mRename[1]).first();
       if (!row) return errorJson("Job not found", 404);
       if (["completed", "failed", "cancelled"].includes(row.status)) {
         return errorJson(`Cannot rename a ${row.status} job \u2014 only active jobs can be renamed before upload.`, 409);
+      }
+      if ((row.total_files_count || 1) > 1) {
+        return errorJson("Multi-file jobs keep each file\u2019s individual name \u2014 single-title rename is only available for single-file jobs.", 400);
       }
       const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
       curCfg.customName = cleanTitle;
@@ -11766,6 +11841,7 @@ var onRequest = async (ctx) => {
         await env.DB.batch([
           env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(mRetry[1]),
           env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(mRetry[1]),
+          env.DB.prepare("DELETE FROM job_item_previews WHERE job_id = ?").bind(mRetry[1]),
           env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(mRetry[1]),
           env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(mRetry[1])
         ]);
@@ -11795,6 +11871,7 @@ var onRequest = async (ctx) => {
       await env.DB.batch([
         env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(mJob[1]),
+        env.DB.prepare("DELETE FROM job_item_previews WHERE job_id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(mJob[1])
       ]);

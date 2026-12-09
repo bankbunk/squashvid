@@ -397,8 +397,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  jobPreviewUrl: (id: string, size: 'thumb' | 'full' = 'thumb') =>
-    `/api/jobs/${encodeURIComponent(id)}/preview?size=${size}`,
+  jobPreviewUrl: (id: string, size: 'thumb' | 'full' = 'thumb', fileIndex?: number) =>
+    `/api/jobs/${encodeURIComponent(id)}/preview?size=${size}${fileIndex && fileIndex >= 1 ? `&idx=${fileIndex}` : ''}`,
 
   retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string }) =>
     req<{ ok: boolean; jobId: string; deferred?: boolean }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {

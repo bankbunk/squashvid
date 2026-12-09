@@ -761,6 +761,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         live_renamed_name: str | None = None
         global_item_counter = 0
         preview_uploaded = False
+        uploaded_preview_indices: set[int] = set()
         latest_sheet_path: str | None = None
         skip_encode_active = bool(config.get("skipEncodeRequested", False))
         skip_warning_added = False
@@ -776,11 +777,16 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             file_size_bytes: int = 0,
             allow_small_stub: bool = True,
             save_sheet_path: str | None = None,
+            file_index: int | None = None,
+            file_name: str | None = None,
+            make_primary: bool = False,
         ) -> str | None:
             nonlocal preview_uploaded, latest_sheet_path
             if not is_video_file(video_path):
                 return None
-            if preview_uploaded and not save_sheet_path:
+            already_idx = file_index is not None and file_index in uploaded_preview_indices
+            need_dashboard_upload = (not preview_uploaded) or (file_index is not None and not already_idx)
+            if not need_dashboard_upload and not save_sheet_path:
                 return latest_sheet_path
             # In multi-file / streaming-wave jobs (e.g. DVD5 VIDEO_TS.VOB menus + main movie),
             # defer preview on tiny <15 MB or <15s stubs until a real video arrives.
@@ -797,11 +803,23 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 if collage:
                     if save_sheet_path and collage.get("tg_jpeg_path"):
                         latest_sheet_path = str(collage["tg_jpeg_path"])
-                    if not preview_uploaded and (allow_small_stub or not is_small_stub):
-                        ok = client.upload_preview(collage)
+                    if need_dashboard_upload and (allow_small_stub or not is_small_stub):
+                        set_primary = make_primary or (not preview_uploaded)
+                        ok = client.upload_preview(
+                            collage,
+                            file_index=file_index,
+                            file_name=file_name or os.path.basename(video_path),
+                            is_primary=set_primary,
+                        )
                         if ok:
-                            preview_uploaded = True
-                            log_info("[preview] collage uploaded to dashboard")
+                            if set_primary:
+                                preview_uploaded = True
+                            if file_index is not None:
+                                uploaded_preview_indices.add(file_index)
+                            log_info(
+                                f"[preview] collage uploaded to dashboard"
+                                + (f" (file #{file_index})" if file_index is not None else "")
+                            )
                     return collage.get("tg_jpeg_path")
             except Exception as p_exc:
                 log_info(f"[preview] ignored preview error ({p_exc})")
@@ -1037,32 +1055,53 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         largest_in, work_dir=work_dir, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
                     )
 
-            # Prefer generating the job preview upfront from the largest real video in this wave/batch
-            # (avoids tiny DVD menu/lead-in .VOB stubs when real episodes/movies are already downloaded).
-            if not preview_uploaded and work_queue:
-                vid_candidates = [
-                    (os.path.getsize(fp), fp)
-                    for fp, _, _ in work_queue
-                    if os.path.isfile(fp) and is_video_file(fp)
-                ]
-                vid_candidates.sort(key=lambda t: t[0], reverse=True)
-                more_files_coming = defer_raw_delete or (total_planned_items > global_item_counter + len(work_queue))
-                for cand_sz, cand_path in vid_candidates[:3]:
-                    if preview_uploaded:
-                        break
-                    if more_files_coming and cand_sz < 15_000_000:
+            # Up-front fast ffprobe pass across all local video files in this wave/batch (~0.15s/file)
+            # so multi-file jobs immediately report the true combined duration AND compute fair
+            # duration-weighted encode budgets instead of dividing 300m equally across mismatched clips.
+            preprobed_info: dict[str, dict[str, Any]] = {}
+            preprobed_durs: dict[str, float] = {}
+            preprobed_counted: set[str] = set()
+            batch_start_idx = global_item_counter
+            if work_queue:
+                for fp, _, _ in work_queue:
+                    if not os.path.isfile(fp) or not is_video_file(fp):
                         continue
                     try:
-                        c_info = probe_media(cand_path)
-                        c_dur = float(c_info.get("durationSec") or 0.0)
+                        p_inf = probe_media(fp)
                     except Exception:
-                        c_dur = 0.0
+                        p_inf = {}
+                    preprobed_info[fp] = p_inf
+                    d_sec = float(p_inf.get("durationSec") or 0.0)
+                    preprobed_durs[fp] = d_sec
+                    if d_sec > 0:
+                        total_duration_sec += d_sec
+                        preprobed_counted.add(fp)
+
+                # Upload up-front 12-frame collages for up to 6 non-stub videos in this batch so the
+                # user can inspect every video's preview immediately without waiting hours for File 2/3.
+                vid_entries: list[tuple[int, int, str, float]] = []
+                for loc_i, (fp, _, _) in enumerate(work_queue, start=1):
+                    if os.path.isfile(fp) and is_video_file(fp):
+                        vid_entries.append((batch_start_idx + loc_i, os.path.getsize(fp), fp, preprobed_durs.get(fp, 0.0)))
+                more_files_coming = defer_raw_delete or (total_planned_items > batch_start_idx + len(work_queue))
+                # Pick largest video as primary card thumbnail (avoids tiny DVD menu/lead-in .VOB stubs)
+                largest_idx = max(vid_entries, key=lambda t: t[1])[0] if vid_entries else None
+                uploaded_upfront = 0
+                for f_idx, f_sz, f_path, f_dur in vid_entries:
+                    if uploaded_upfront >= 6:
+                        break
+                    if more_files_coming and f_sz < 15_000_000 and len(vid_entries) > 1:
+                        continue
                     _maybe_upload_preview(
-                        cand_path,
-                        c_dur,
-                        file_size_bytes=cand_sz,
-                        allow_small_stub=not more_files_coming,
+                        f_path,
+                        f_dur,
+                        file_size_bytes=f_sz,
+                        allow_small_stub=(not more_files_coming and len(vid_entries) == 1),
+                        file_index=f_idx,
+                        file_name=os.path.basename(f_path),
+                        make_primary=(f_idx == largest_idx and not preview_uploaded),
                     )
+                    uploaded_upfront += 1
 
             for local_i, (src_path, should_encode, is_gen_temp) in enumerate(work_queue, start=1):
                 if not os.path.isfile(src_path) or os.path.getsize(src_path) <= 0:
@@ -1116,15 +1155,20 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 info: dict[str, Any] = {}
                 item_sheet_path: str | None = None
 
-                if effective_should_encode or (is_vid_item and (not preview_uploaded or wants_telegram)):
-                    try:
-                        info = probe_media(src_path)
-                    except Exception:
-                        info = {}
+                if effective_should_encode or (is_vid_item and (not preview_uploaded or idx not in uploaded_preview_indices or wants_telegram)):
+                    if src_path in preprobed_info:
+                        info = preprobed_info[src_path]
+                    else:
+                        try:
+                            info = probe_media(src_path)
+                        except Exception:
+                            info = {}
                     item_dur = float(info.get("durationSec") or 0.0)
-                    total_duration_sec += item_dur
-                    if first_input_info is None and info:
-                        first_input_info = {
+                    if src_path not in preprobed_counted and item_dur > 0:
+                        total_duration_sec += item_dur
+                        preprobed_counted.add(src_path)
+                    current_input_info: dict[str, Any] | None = (
+                        {
                             "codec": info.get("codec"),
                             "width": info.get("width"),
                             "height": info.get("height"),
@@ -1136,7 +1180,12 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             "audioBitrateKbps": info.get("audioBitrateKbps"),
                             "audioSampleRate": info.get("audioSampleRate"),
                         }
-                    if is_vid_item and (not preview_uploaded or wants_telegram):
+                        if info
+                        else None
+                    )
+                    if first_input_info is None and current_input_info:
+                        first_input_info = current_input_info
+                    if is_vid_item and (not preview_uploaded or idx not in uploaded_preview_indices or wants_telegram):
                         is_last_possible = (not defer_raw_delete) and (idx >= total_items)
                         need_item_sheet = wants_telegram and not pack_all_zip
                         sheet_target = os.path.join(item_out_dir, "tg_sheet.jpg") if need_item_sheet else None
@@ -1146,7 +1195,11 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             file_size_bytes=in_size,
                             allow_small_stub=is_last_possible or (total_items == 1) or bool(sheet_target),
                             save_sheet_path=sheet_target,
+                            file_index=idx,
+                            file_name=item_base,
                         )
+                else:
+                    current_input_info = None
                 if pack_all_zip and not item_sheet_path:
                     item_sheet_path = latest_sheet_path
 
@@ -1163,31 +1216,53 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                 "input_size_bytes": total_input_bytes,
                                 "disk_cleaned": disk_cleaned,
                                 "duration_sec": round(total_duration_sec, 2) if total_duration_sec > 0 else None,
-                                "input_info": first_input_info,
+                                "input_info": current_input_info or first_input_info,
                             },
                             force=True,
                         )
                         if not info:
                             info = probe_media(src_path)
                             item_dur = float(info.get("durationSec") or 0.0)
-                            total_duration_sec += item_dur
+                            if src_path not in preprobed_counted and item_dur > 0:
+                                total_duration_sec += item_dur
+                                preprobed_counted.add(src_path)
 
                         elapsed_total = time.monotonic() - started_at
-                        remaining_for_item = max(300.0, (MAX_JOB_BUDGET_SEC - elapsed_total) / max(1, total_items - idx + 1))
+                        # Duration-weighted budget share: a 45m 4K video paired with two 5m clips gets ~82%
+                        # of the remaining 300m budget instead of an unfair 1/3 equal split.
+                        rem_batch_dur = 0.0
+                        for rem_fp, rem_enc, _ in work_queue[local_i - 1:]:
+                            if rem_enc and os.path.isfile(rem_fp):
+                                rem_batch_dur += max(60.0, float(preprobed_durs.get(rem_fp) or 1200.0))
+                        rem_in_batch = len(work_queue) - (local_i - 1)
+                        future_wave_items = max(0, total_items - idx + 1 - rem_in_batch)
+                        this_dur_w = max(60.0, item_dur or 1200.0)
+                        rem_total_dur = max(this_dur_w, rem_batch_dur) + future_wave_items * max(600.0, this_dur_w)
+                        budget_share = max(0.05, min(1.0, this_dur_w / max(60.0, rem_total_dur)))
+                        remaining_for_item = max(300.0, (MAX_JOB_BUDGET_SEC - elapsed_total) * budget_share)
                         probe_est = estimate_via_sample(
                             src_path, info, config, item_out_dir,
                             remaining_budget_sec=remaining_for_item,
                             bunkr_max_bytes=bunkr_max_bytes,
                         )
-                        if first_probe_est is None and probe_est.get("estTimeSec", 0) > 0:
-                            first_probe_est = {
+                        current_probe_est: dict[str, Any] | None = (
+                            {
                                 "estTimeSec": probe_est["estTimeSec"],
                                 "estSizeBytes": probe_est["estSizeBytes"],
                                 "sampleFps": probe_est["sampleFps"],
                                 "sampleSpeed": probe_est["sampleSpeed"],
                                 "adjustedPreset": probe_est.get("adjustedPreset"),
                                 "reason": probe_est.get("reason"),
+                                "fileIndex": idx,
+                                "fileName": item_base,
+                                "inputBytes": in_size,
+                                "durationSec": round(item_dur, 2) if item_dur > 0 else None,
                             }
+                            if probe_est.get("estTimeSec", 0) > 0
+                            else None
+                        )
+                        if first_probe_est is None and current_probe_est is not None:
+                            first_probe_est = current_probe_est
                         if probe_est.get("reason"):
                             warnings.append(probe_est["reason"])
 
@@ -1233,8 +1308,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             total_files_count=total_items,
                             extra={
                                 "duration_sec": round(total_duration_sec, 2),
-                                "input_info": first_input_info,
-                                "probe_est": first_probe_est,
+                                "input_info": current_input_info or first_input_info,
+                                "probe_est": current_probe_est or first_probe_est,
                             },
                             force=True,
                         )

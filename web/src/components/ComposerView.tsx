@@ -177,6 +177,7 @@ interface ComposerViewProps {
   onRefreshTelegramRecipients?: () => Promise<void>;
   onOpenSettings?: () => void;
   runnerCores: number;
+  isPrivateRepo?: boolean;
   prefillUrl?: string | null;
   onPrefillConsumed?: () => void;
   onDispatched: (jobIds: string[]) => void;
@@ -201,6 +202,7 @@ export function ComposerView({
   onRefreshTelegramRecipients,
   onOpenSettings,
   runnerCores,
+  isPrivateRepo = false,
   prefillUrl,
   onPrefillConsumed,
   onDispatched,
@@ -554,6 +556,8 @@ export function ComposerView({
       const nextPack = chooseDefaultTorrentPackMode(next.files, freshSet, {
         noCompress: cur?.noCompress,
         isPrivate: Boolean(next.is_private),
+        useSeedbox: cur?.engine ? cur.engine === 'seedbox' : seedboxOk,
+        isPublicRepo: !isPrivateRepo,
       });
       return {
         ...prev,
@@ -589,6 +593,8 @@ export function ComposerView({
     const defaultPack = chooseDefaultTorrentPackMode(files, initialSel, {
       isPrivate: Boolean(torrent.isPrivate),
       noCompress: false,
+      useSeedbox: true,
+      isPublicRepo: !isPrivateRepo,
     });
     const sbMatch: SeedboxMatchInfo = {
       hash: torrent.hash,
@@ -762,6 +768,8 @@ export function ComposerView({
         const defaultPack = chooseDefaultTorrentPackMode(insp.files, initialSel, {
           isPrivate: isPriv,
           noCompress: false,
+          useSeedbox: seedboxOk,
+          isPublicRepo: !isPrivateRepo,
         });
         const doneCount = insp.already_done_count ?? insp.files.filter((f) => f.history?.status === 'completed').length;
         setLocalTorrents((prev) => [
@@ -923,13 +931,15 @@ export function ComposerView({
   }
 
   function getUrlTorrentOpts(url: string): UrlTorrentOpts {
-    return urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: 'balanced' };
+    const defMode: TorrentPackMode = seedboxOk || !isPrivateRepo ? 'parallel' : 'balanced';
+    return urlTorrentOpts[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: defMode };
   }
 
   function updateUrlTorrentOpts(url: string, patch: Partial<UrlTorrentOpts>) {
+    const defMode: TorrentPackMode = seedboxOk || !isPrivateRepo ? 'parallel' : 'balanced';
     setUrlTorrentOpts((prev) => ({
       ...prev,
-      [url]: { ...(prev[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: 'balanced' }), ...patch },
+      [url]: { ...(prev[url] || { noCompress: false, bundleNonVideo: false, packZip: false, packMode: defMode }), ...patch },
     }));
   }
 
@@ -2148,6 +2158,8 @@ export function ComposerView({
                               const autoPack = chooseDefaultTorrentPackMode(pickerFiles, next, {
                                 noCompress: uo.noCompress,
                                 isPrivate: Boolean(rem?.is_private || pf.isPrivate),
+                                useSeedbox: (sbDec?.engine || (seedboxOk ? 'seedbox' : 'runner')) === 'seedbox',
+                                isPublicRepo: !isPrivateRepo,
                               });
                               if (autoPack !== uo.packMode) {
                                 updateUrlTorrentOpts(pf.normalizedUrl, { packMode: autoPack });
@@ -2173,6 +2185,8 @@ export function ComposerView({
                                     packMode: chooseDefaultTorrentPackMode(pickerFiles, selSet || new Set(), {
                                       noCompress: v,
                                       isPrivate: Boolean(rem?.is_private || pf.isPrivate),
+                                      useSeedbox: (sbDec?.engine || (seedboxOk ? 'seedbox' : 'runner')) === 'seedbox',
+                                      isPublicRepo: !isPrivateRepo,
                                     }),
                                   }
                                 : {}),
@@ -2296,6 +2310,8 @@ export function ComposerView({
                             packMode: chooseDefaultTorrentPackMode(lt.files, next, {
                               noCompress: lt.noCompress,
                               isPrivate: Boolean(lt.isPrivate),
+                              useSeedbox: Boolean(lt.fromSeedbox || (sbDec?.engine || (seedboxOk ? 'seedbox' : 'runner')) === 'seedbox'),
+                              isPublicRepo: !isPrivateRepo,
                             }),
                           }
                         : {}),
@@ -2320,6 +2336,8 @@ export function ComposerView({
                             packMode: chooseDefaultTorrentPackMode(lt.files, lt.selectedIds, {
                               noCompress: v,
                               isPrivate: Boolean(lt.isPrivate),
+                              useSeedbox: Boolean(lt.fromSeedbox || (sbDec?.engine || (seedboxOk ? 'seedbox' : 'runner')) === 'seedbox'),
+                              isPublicRepo: !isPrivateRepo,
                             }),
                           }
                         : {}),
