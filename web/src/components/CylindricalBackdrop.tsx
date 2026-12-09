@@ -228,13 +228,7 @@ function paintStippleBackdrop(canvas: HTMLCanvasElement, w: number, h: number, t
   ctx.putImageData(img, 0, 0);
 }
 
-export function CylindricalBackdrop({
-  tone = 'emerald',
-  pulse = false,
-}: {
-  tone?: BackdropTone;
-  pulse?: boolean;
-}) {
+export function CylindricalBackdrop({ tone = 'emerald' }: { tone?: BackdropTone }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastBakedRef = useRef<{ w: number; h: number; tone: BackdropTone } | null>(null);
 
@@ -279,12 +273,5 @@ export function CylindricalBackdrop({
     };
   }, [tone]);
 
-  return (
-    <canvas
-      ref={canvasRef}
-      className={`backdrop-canvas${pulse ? ' is-pulse' : ''}`}
-      data-tone={tone}
-      aria-hidden="true"
-    />
-  );
+  return <canvas ref={canvasRef} className="backdrop-canvas" data-tone={tone} aria-hidden="true" />;
 }

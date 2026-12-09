@@ -811,9 +811,6 @@ export function App() {
         ? 'amber'
         : 'emerald';
 
-  const backdropPulse =
-    backdropTone === 'emerald' && page === 'jobs' && hasLiveWork && (wakingSync || jobsLoading);
-
   const statsLoading = !bootstrapHydrated && !jobsHydrated;
 
   return (
@@ -830,7 +827,7 @@ export function App() {
         />
       ) : authState === 'authed' ? (
         <>
-          <CylindricalBackdrop tone={backdropTone} pulse={backdropPulse} />
+          <CylindricalBackdrop tone={backdropTone} />
           <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
