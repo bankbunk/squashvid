@@ -153,16 +153,30 @@ export function TorrentFileBrowser({
   onSeedboxRatioLimitChange,
   defaultPrivateRatio = 1,
 }: TorrentFileBrowserProps) {
-  const initialPartialOnBox = useMemo(() => {
+  const initialView = useMemo(() => {
     const hasProg = files.some((f) => typeof f.progress === 'number');
-    if (!hasProg) return false;
-    const activeCnt = files.filter(isFileActiveOnBox).length;
-    return activeCnt > 0 && activeCnt < files.length;
-  }, [files]);
+    const activeOnBox = hasProg ? files.filter(isFileActiveOnBox) : [];
+    const isPartialOnBox = hasProg && activeOnBox.length > 0 && activeOnBox.length < files.length;
+    const unprocessedOnBox = activeOnBox.filter(
+      (f) => f.history?.status !== 'completed' && f.history?.status !== 'active',
+    ).length;
+    const vidCnt = files.filter((f) => f.isVideo).length;
+    const otherCnt = files.length - vidCnt;
+    let defaultTab: TypeFilter = 'all';
+    if (isPartialOnBox && unprocessedOnBox > 0) {
+      defaultTab = 'on_box';
+    } else if (!noCompress && vidCnt > 0 && otherCnt > 0) {
+      defaultTab = 'videos';
+    }
+    return {
+      defaultTab,
+      defaultSort: (isPartialOnBox ? 'seedbox' : 'default') as SortMode,
+    };
+  }, [files, noCompress]);
 
   const [search, setSearch] = useState('');
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>(() => (initialPartialOnBox ? 'on_box' : 'all'));
-  const [sortMode, setSortMode] = useState<SortMode>(() => (initialPartialOnBox ? 'seedbox' : 'default'));
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>(() => initialView.defaultTab);
+  const [sortMode, setSortMode] = useState<SortMode>(() => initialView.defaultSort);
   const [expanded, setExpanded] = useState(false);
   const [wrapNames, setWrapNames] = useState(false);
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});

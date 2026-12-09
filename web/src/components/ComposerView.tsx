@@ -2283,7 +2283,13 @@ export function ComposerView({
                       </span>
                     ) : null}
                     <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{lt.title}</span>
-                    <span className="badge cyan">{fmtBytes(selBytes)} selected</span>
+                    {lt.selectedIds.size > 0 ? (
+                      <span className="badge cyan">
+                        {selBytes > 0 ? `${fmtBytes(selBytes)} selected` : `${lt.selectedIds.size} selected`}
+                      </span>
+                    ) : (
+                      <span className="badge">0 selected</span>
+                    )}
                   </div>
                   <button
                     type="button"
