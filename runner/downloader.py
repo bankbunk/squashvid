@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html as html_lib
 import json
 import os
 import re
@@ -99,7 +100,7 @@ def detect_source_type(url: str, override: str = "auto") -> str:
         return "mediafire"
     if host == "mega.nz" or host.endswith(".mega.nz") or host == "mega.co.nz":
         return "mega"
-    if re.search(r"(^|\.)bunkr[a-z]*\.[a-z]{2,}$", host):
+    if re.search(r"(^|\.)bunkr[a-z0-9-]*\.[a-z]{2,}$", host):
         return "bunkr"
     if any(path.endswith(ext) for ext in (".zip", ".7z", ".rar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
         return "archive"
@@ -277,6 +278,24 @@ def probe_remote_size(
                     total = sum(int(fm.get("size") or 0) for i, fm in enumerate(fms, start=1) if not wanted or i in wanted)
                     return total or None
 
+        if source_type == "bunkr":
+            parsed_b = urllib.parse.urlparse(url)
+            if not re.match(r"^/a/[A-Za-z0-9_-]+", parsed_b.path or "", re.I):
+                b_fid = str(config.get("bunkrFileId") or "").strip() or None
+                signed_u, b_ref, _ = resolve_bunkr_file(url, bunkr_file_id=b_fid)
+                r2 = requests.get(
+                    signed_u,
+                    headers={**headers, "Referer": b_ref, "Range": "bytes=0-0"},
+                    allow_redirects=True,
+                    timeout=15,
+                    stream=True,
+                )
+                cr = r2.headers.get("Content-Range", "")
+                r2.close()
+                m_sz = re.search(r"/(\d+)$", cr)
+                if m_sz:
+                    return int(m_sz.group(1))
+
         if source_type in ("direct", "archive", "dropbox"):
             target = _rewrite_dropbox(url) if source_type == "dropbox" else url
             probe_hdrs = _apply_gofile_auth(target, headers)
@@ -387,49 +406,306 @@ def _resolve_mediafire(url: str) -> str:
     raise RuntimeError("Could not locate direct MediaFire download link")
 
 
-def _resolve_bunkr(url: str) -> tuple[str, str]:
-    """Resolve a Bunkr share page (/f/ or /v/) to a direct media URL + referer."""
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if any(ext in parsed.path.lower() for ext in VIDEO_EXTS) and not parsed.path.lower().startswith(("/f/", "/v/", "/d/")):
-        return url, "https://get.bunkrr.su/"
-    from curl_cffi import requests as cfreq
+_BUNKR_HOME_CACHE: tuple[str, float] | None = None
+_BUNKR_FALLBACK_HOSTS = ("bunkr.cr", "bunkr.pk", "bunkr.si", "bunkr.sk")
 
-    resp = cfreq.get(url, impersonate="chrome", timeout=25)
-    if resp.status_code != 200:
-        return url, f"https://{host}/"
-    html = resp.text
-    # Try /api/vs decryption (current Bunkr slug endpoint)
-    slug_m = re.search(r"/(?:f|v|d)/([A-Za-z0-9._-]+)", parsed.path)
-    if slug_m:
+
+def _bunkr_home_host() -> str:
+    global _BUNKR_HOME_CACHE
+    now = time.monotonic()
+    if _BUNKR_HOME_CACHE and (now - _BUNKR_HOME_CACHE[1]) < 600.0:
+        return _BUNKR_HOME_CACHE[0]
+    host = "bunkr.cr"
+    token = (os.environ.get("BUNKR_TOKEN") or "").strip()
+    if token:
         try:
-            vs = cfreq.post(
-                f"https://{host}/api/vs",
-                json={"slug": slug_m.group(1)},
-                headers={"Referer": url, "Origin": f"https://{host}"},
-                impersonate="chrome",
-                timeout=20,
+            r = requests.get(
+                "https://dash.bunkr.cr/api/albums",
+                headers={
+                    "token": token,
+                    "Accept": "application/json",
+                    "Origin": "https://dash.bunkr.cr",
+                    "Referer": "https://dash.bunkr.cr/",
+                    "User-Agent": DEFAULT_UA,
+                },
+                timeout=10,
             )
-            if vs.status_code == 200:
-                vj = vs.json()
-                if vj.get("encrypted") and vj.get("url") and vj.get("timestamp"):
-                    key = f"SECRET_KEY_{int(vj['timestamp']) // 3600}".encode("utf-8")
-                    raw = base64.b64decode(vj["url"])
-                    decoded = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw)).decode("utf-8")
-                    if decoded.startswith("http"):
-                        return decoded, f"https://{host}/"
-                elif vj.get("url", "").startswith("http"):
-                    return vj["url"], f"https://{host}/"
+            if r.status_code == 200:
+                hd = str(r.json().get("homeDomain") or "").strip()
+                if hd.startswith("http"):
+                    parsed = urllib.parse.urlparse(hd)
+                    if parsed.hostname:
+                        host = parsed.hostname.lower()
         except Exception:
             pass
-    soup = BeautifulSoup(html, "html.parser")
-    for sel in ("video source[src]", "a#czmDownload[href]", "a[download][href]"):
-        el = soup.select_one(sel)
-        if el:
-            src = el.get("src") or el.get("href")
-            if src and str(src).startswith("http"):
-                return str(src), f"https://{host}/"
-    return url, f"https://{host}/"
+    _BUNKR_HOME_CACHE = (host, now)
+    return host
+
+
+def _bunkr_candidate_hosts(orig_host: str) -> list[str]:
+    out: list[str] = []
+    for h in (orig_host, _bunkr_home_host(), *_BUNKR_FALLBACK_HOSTS):
+        clean = (h or "").strip().lower()
+        if not clean or clean.startswith(("dash.", "dl.")):
+            continue
+        if clean not in out:
+            out.append(clean)
+    return out
+
+
+def _bunkr_http_get(url: str, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, str, str]:
+    hdrs = {"User-Agent": DEFAULT_UA, **(headers or {})}
+    try:
+        from curl_cffi import requests as cfreq
+
+        r = cfreq.get(url, headers=hdrs, impersonate="chrome", timeout=timeout, allow_redirects=True)
+        return int(r.status_code), r.text, str(r.url)
+    except Exception:
+        r2 = requests.get(url, headers=hdrs, timeout=timeout, allow_redirects=True)
+        return int(r2.status_code), r2.text, str(r2.url)
+
+
+def _bunkr_sanitize_out_name(name: str | None) -> str | None:
+    if not name:
+        return None
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", html_lib.unescape(name)).strip().strip(".")
+    clean = re.sub(r"\s+", " ", clean)
+    if not clean:
+        return None
+    if len(clean) > 180:
+        stem, ext = os.path.splitext(clean)
+        clean = f"{stem[: max(10, 180 - len(ext))].rstrip(' ._')}{ext}"
+    return clean
+
+
+def resolve_bunkr_file(url: str, bunkr_file_id: str | None = None) -> tuple[str, str, str | None]:
+    """Resolve any Bunkr file page (/f/, /v/, /d/, /i/, dl.*/file/<id>) to (signed_cdn_url, referer, original_filename)."""
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    low_path = path.lower()
+
+    # Already a direct CDN media link (not a /f/, /v/, /d/, /i/, /file/ page)
+    if (
+        not bunkr_file_id
+        and any(low_path.endswith(ext) for ext in (VIDEO_EXTS | ARCHIVE_EXTS))
+        and not low_path.startswith(("/f/", "/v/", "/d/", "/i/", "/file/"))
+        and "cdn." in host
+    ):
+        return url, f"https://{host}/", _bunkr_sanitize_out_name(os.path.basename(urllib.parse.unquote(path)))
+
+    dl_host = ""
+    fid = (bunkr_file_id or "").strip() if bunkr_file_id else ""
+    working_url = url.strip()
+    page_html = ""
+
+    m_direct_dl = re.match(r"^/file/(\d+)", path, re.I)
+    if host.startswith("dl.") and m_direct_dl:
+        dl_host = host
+        fid = m_direct_dl.group(1)
+    elif fid and fid.isdigit():
+        home_h = _bunkr_home_host()
+        dl_host = f"dl.{home_h}" if not home_h.startswith("dl.") else home_h
+    else:
+        hosts = _bunkr_candidate_hosts(host)
+        last_status: int | None = None
+        for cand_host in hosts:
+            cand_url = f"https://{cand_host}{path}" + (f"?{parsed.query}" if parsed.query else "")
+            try:
+                status, body, final_u = _bunkr_http_get(cand_url, timeout=22)
+                last_status = status
+                if status in (404, 410):
+                    if cand_host in ("bunkr.cr", _bunkr_home_host()):
+                        raise RuntimeError(f"Bunkr file not found or deleted (HTTP {status})")
+                    continue
+                if status != 200:
+                    continue
+                page_html = body
+                working_url = final_u or cand_url
+                m_dl = re.search(r"https?://(dl\.bunkr[a-z0-9.-]*\.[a-z]{2,})/file/(\d+)", body, re.I)
+                if m_dl:
+                    dl_host = m_dl.group(1)
+                    fid = m_dl.group(2)
+                    break
+            except RuntimeError:
+                raise
+            except Exception:
+                continue
+
+        if not fid and page_html:
+            # Fallback: direct video/download tags in HTML if Bunkr ever renders inline media
+            soup = BeautifulSoup(page_html, "html.parser")
+            for sel in ("video source[src]", "a#czmDownload[href]", "a[download][href]"):
+                el = soup.select_one(sel)
+                if el:
+                    src = el.get("src") or el.get("href")
+                    if src and str(src).startswith("http"):
+                        return str(src), working_url, None
+        if not fid:
+            raise RuntimeError(
+                f"Could not resolve Bunkr file download page (last HTTP {last_status or 'error'})"
+            )
+
+    # Fetch dl.* page dynamically to discover current API path & SIGN_SERVICE_URL (future-proof!)
+    api_path = "/api/_001_v2"
+    sign_url = "https://glb-apisign.cdn.cr/sign"
+    fallback_name: str | None = None
+    dl_page_url = f"https://{dl_host}/file/{fid}"
+    try:
+        st_dl, dl_html, _ = _bunkr_http_get(dl_page_url, headers={"Referer": working_url}, timeout=18)
+        if st_dl in (404, 410):
+            raise RuntimeError(f"Bunkr download file #{fid} not found (HTTP {st_dl})")
+        if st_dl == 200:
+            m_api = re.search(r"fetch\(\s*['\"](/api/[^'\"]+)['\"]", dl_html, re.I)
+            if m_api:
+                api_path = m_api.group(1)
+            m_sign = re.search(r"SIGN_SERVICE_URL\s*=\s*['\"]([^'\"]+)['\"]", dl_html, re.I)
+            if m_sign:
+                sign_url = m_sign.group(1)
+            m_h1 = re.search(r"<h1[^>]*>([\s\S]*?)</h1>", dl_html, re.I)
+            if m_h1:
+                fallback_name = _bunkr_sanitize_out_name(re.sub(r"<[^>]+>", "", m_h1.group(1)).strip())
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+    # Step 1: JSON metadata POST -> { mediafiles, path, original }
+    r_meta = requests.post(
+        f"https://{dl_host}{api_path}",
+        json={"id": str(fid)},
+        headers={
+            "Origin": f"https://{dl_host}",
+            "Referer": dl_page_url,
+            "User-Agent": DEFAULT_UA,
+            "Accept": "application/json",
+        },
+        timeout=25,
+    )
+    if r_meta.status_code != 200:
+        raise RuntimeError(f"Bunkr metadata API ({api_path}) failed with HTTP {r_meta.status_code}")
+    meta = r_meta.json()
+    mediafiles = str(meta.get("mediafiles") or "").strip().rstrip("/")
+    media_path = str(meta.get("path") or "").strip()
+    if not mediafiles or not media_path:
+        raise RuntimeError(f"Bunkr metadata response missing CDN path for file #{fid}")
+    orig_name = _bunkr_sanitize_out_name(str(meta.get("original") or "").strip()) or fallback_name
+
+    # Step 2: Sign CDN path -> { token, ex }
+    raw_cdn = f"{mediafiles}{media_path}"
+    cdn_path = urllib.parse.unquote(urllib.parse.urlparse(raw_cdn).path)
+    r_sign = requests.get(
+        sign_url,
+        params={"path": cdn_path},
+        headers={
+            "Origin": f"https://{dl_host}",
+            "Referer": f"https://{dl_host}/",
+            "User-Agent": DEFAULT_UA,
+        },
+        timeout=20,
+    )
+    if r_sign.status_code != 200:
+        raise RuntimeError(f"Bunkr CDN sign API failed with HTTP {r_sign.status_code}")
+    sig = r_sign.json()
+    token = sig.get("token")
+    ex = sig.get("ex")
+    if not token or ex is None:
+        raise RuntimeError("Bunkr CDN sign API did not return token/ex")
+
+    qs_params: dict[str, Any] = {}
+    if orig_name:
+        qs_params["n"] = orig_name
+    qs_params["token"] = str(token)
+    qs_params["ex"] = str(ex)
+    signed_url = f"{raw_cdn}?{urllib.parse.urlencode(qs_params)}"
+    return signed_url, f"https://{dl_host}/", orig_name
+
+
+def resolve_bunkr_album(url: str, selected_files: str | None = None) -> list[tuple[str, str | None, str | None]]:
+    """Resolve a Bunkr /a/<id> album page into list of (file_page_url, bunkr_file_id, original_name)."""
+    parsed = urllib.parse.urlparse(url.strip())
+    m_alb = re.match(r"^/a/([A-Za-z0-9_-]+)", parsed.path or "", re.I)
+    if not m_alb:
+        raise RuntimeError("Invalid Bunkr album URL (expected /a/<id>)")
+    ident = m_alb.group(1)
+    hosts = _bunkr_candidate_hosts((parsed.hostname or "").lower())
+
+    body = ""
+    working_host = hosts[0] if hosts else "bunkr.cr"
+    for cand_host in hosts:
+        try:
+            st, html_txt, final_u = _bunkr_http_get(f"https://{cand_host}/a/{ident}?advanced=1", timeout=25)
+            if st in (404, 410):
+                if cand_host in ("bunkr.cr", _bunkr_home_host()):
+                    raise RuntimeError(f"Bunkr album not found (HTTP {st})")
+                continue
+            if st == 200 and ("albumFiles" in html_txt or "theItem" in html_txt or "/f/" in html_txt):
+                body = html_txt
+                working_host = (urllib.parse.urlparse(final_u).hostname or cand_host).lower()
+                break
+        except RuntimeError:
+            raise
+        except Exception:
+            continue
+
+    if not body:
+        raise RuntimeError("Failed to fetch Bunkr album page across mirrors")
+
+    items: list[tuple[str, str | None, str | None]] = []
+    seen: set[str] = set()
+    af_m = re.search(r"window\.albumFiles\s*=\s*\[([\s\S]*?)\]\s*;", body)
+    if af_m:
+        for obj_m in re.finditer(r"\{([^{}]*)\}", af_m.group(1)):
+            blk = obj_m.group(1)
+            sm = re.search(r'\bslug\s*:\s*"([^"]+)"', blk)
+            if not sm:
+                continue
+            slug = sm.group(1).strip()
+            if not slug or slug in seen:
+                continue
+            seen.add(slug)
+            im = re.search(r"\bid\s*:\s*(\d+)", blk)
+            om = re.search(r'\boriginal\s*:\s*"((?:\\.|[^"\\])*)"', blk)
+            nm = re.search(r'\bname\s*:\s*"((?:\\.|[^"\\])*)"', blk)
+            raw_nm = None
+            for grp in (om, nm):
+                if grp:
+                    try:
+                        raw_nm = json.loads(f'"{grp.group(1)}"')
+                    except Exception:
+                        raw_nm = grp.group(1)
+                    break
+            items.append((f"https://{working_host}/f/{slug}", im.group(1) if im else None, _bunkr_sanitize_out_name(raw_nm)))
+
+    if not items:
+        for blk in re.split(r'(?=<div[^>]*class="[^"]*\btheItem\b)', body)[1:]:
+            hm = re.search(r'href=["\'](?:https?://[^"\']+)?/f/([A-Za-z0-9._-]+)["\']', blk, re.I)
+            if not hm:
+                continue
+            slug = hm.group(1)
+            if slug in seen:
+                continue
+            seen.add(slug)
+            nm = re.search(r'class="[^"]*\btheName\b[^"]*"[^>]*>([\s\S]*?)</p>', blk, re.I) or re.search(
+                r'\btitle="([^"]+)"', blk, re.I
+            )
+            raw_nm = re.sub(r"<[^>]+>", "", nm.group(1)).strip() if nm else None
+            items.append((f"https://{working_host}/f/{slug}", None, _bunkr_sanitize_out_name(raw_nm)))
+
+    if not items:
+        raise RuntimeError("No downloadable files found in Bunkr album")
+
+    if selected_files and selected_files != "all":
+        wanted = _expand_index_set(selected_files)
+        items = [it for idx, it in enumerate(items, start=1) if idx in wanted]
+        if not items:
+            raise RuntimeError("No matching files selected in Bunkr album")
+    return items
+
+
+def _resolve_bunkr(url: str) -> tuple[str, str]:
+    direct, ref, _ = resolve_bunkr_file(url)
+    return direct, ref
 
 
 def _run_aria2_http(
@@ -972,9 +1248,26 @@ def download_source(
             raise RuntimeError(f"MEGA download failed: {res.stderr[-300:]}")
 
     elif source_type == "bunkr":
-        direct, ref = _resolve_bunkr(url)
-        bk_headers = {**headers, "Referer": ref}
-        downloaded = _run_aria2_http(direct, raw_dir, bk_headers, progress_cb=progress_cb)
+        parsed_bk = urllib.parse.urlparse(url.strip())
+        if re.match(r"^/a/[A-Za-z0-9_-]+", parsed_bk.path or "", re.I):
+            bk_items = resolve_bunkr_album(url, selected_files=selected_files)
+            total_bk = len(bk_items)
+            for idx_b, (f_url, f_id, f_hint_name) in enumerate(bk_items, start=1):
+                direct, ref, orig_name = resolve_bunkr_file(f_url, bunkr_file_id=f_id)
+                out_nm = orig_name or f_hint_name
+                bk_headers = {**headers, "Referer": ref}
+
+                def _bk_cb(pct: float, spd: str | None, eta: int | None, _: str | None, _i: int = idx_b) -> None:
+                    if progress_cb:
+                        overall = ((_i - 1) + pct / 100.0) / total_bk * 100.0
+                        progress_cb(overall, spd, eta, f"Downloading Bunkr file {_i}/{total_bk}")
+
+                downloaded.extend(_run_aria2_http(direct, raw_dir, bk_headers, out_name=out_nm, progress_cb=_bk_cb))
+        else:
+            b_fid = str(config.get("bunkrFileId") or "").strip() or None
+            direct, ref, orig_name = resolve_bunkr_file(url, bunkr_file_id=b_fid)
+            bk_headers = {**headers, "Referer": ref}
+            downloaded = _run_aria2_http(direct, raw_dir, bk_headers, out_name=orig_name, progress_cb=progress_cb)
 
     else:
         # Direct or archive; attach official GOFILE_TOKEN automatically for *.gofile.io/download/...

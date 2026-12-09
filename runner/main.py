@@ -19,12 +19,15 @@ from bunkr import BUNKR_SAFE_MAX_BYTES, BunkrClient, sanitize_filename
 from crypto_util import is_public_repo, log_info, mask_path, mask_url, mask_value
 from disk import ensure_space
 from downloader import (
+    DEFAULT_UA,
+    _run_aria2_http,
     detect_source_type,
     download_source,
     inspect_source,
     is_archive_file,
     is_video_file,
     probe_remote_size,
+    resolve_bunkr_file,
     resolve_torrent_metadata,
 )
 from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
@@ -277,6 +280,231 @@ def run_inspect(job_id: str, client: WebhookClient) -> int:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def run_relay_to_telegram(
+    job_id: str,
+    payload: dict[str, Any],
+    client: WebhookClient,
+    work_dir: str,
+    started_at: float,
+) -> int:
+    """Fast no-encode relay: download already-completed Bunkr/Release file(s) and send to Telegram."""
+    parent_job_id = str(payload.get("parent_job_id") or "").strip()
+    title = str(payload.get("title") or "Video")
+    album_name = payload.get("album_name")
+    album_url = payload.get("album_url")
+    has_parent_preview = bool(payload.get("has_parent_preview", False))
+    raw_recs = payload.get("telegram_recipients")
+    recipients = (
+        [str(r).strip() for r in raw_recs if str(r).strip().isdigit()]
+        if isinstance(raw_recs, list)
+        else []
+    )
+    files = payload.get("files") if isinstance(payload.get("files"), list) else []
+
+    get_telegram_env()
+    mask_value(title)
+    mask_value(album_name)
+    mask_url(album_url)
+    for rc in recipients:
+        mask_value(rc)
+
+    if not files:
+        raise RuntimeError("No downloadable files found to send to Telegram.")
+    check_telegram_upload_ready(None, recipients)
+
+    # If any relayed file is a non-video archive (.zip/.z01), reuse the parent job's saved 12-frame preview!
+    parent_sheet_jpg: str | None = None
+    has_non_video = any(not is_video_file(str(f.get("file_name") or "")) for f in files if isinstance(f, dict))
+    if has_parent_preview and has_non_video and parent_job_id:
+        prev_data = client.fetch_job_preview(parent_job_id)
+        if prev_data:
+            raw_bytes, prev_mime = prev_data
+            ext = ".jpg" if "jpeg" in prev_mime or "jpg" in prev_mime else ".webp"
+            src_prev = os.path.join(work_dir, f"parent_prev{ext}")
+            with open(src_prev, "wb") as fh:
+                fh.write(raw_bytes)
+            if ext == ".jpg":
+                parent_sheet_jpg = src_prev
+            else:
+                jpg_out = os.path.join(work_dir, "parent_prev.jpg")
+                res = subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", src_prev, "-q:v", "3", jpg_out],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                if res.returncode == 0 and os.path.isfile(jpg_out) and os.path.getsize(jpg_out) > 2000:
+                    parent_sheet_jpg = jpg_out
+
+    disk_cleaned = False
+    total_files = len(files)
+    delivered_msgs: list[dict[str, Any]] = []
+    delivered_recs_set: set[str] = set()
+    sent_non_video_sheet = False
+
+    def _on_cleanup(msg: str) -> None:
+        client.progress("cleanup", msg, 5.0, force=True)
+
+    for idx, f_item in enumerate(files, start=1):
+        if not isinstance(f_item, dict):
+            continue
+        client.check_cancelled()
+        f_url = str(f_item.get("url") or "").strip()
+        f_name = sanitize_filename(str(f_item.get("file_name") or f"file_{idx}"))
+        f_idx = int(f_item.get("file_index") if f_item.get("file_index") is not None else (idx - 1))
+        f_album_url = str(f_item.get("album_url") or album_url or "").strip() or None
+        f_in_bytes = f_item.get("input_size_bytes")
+        f_out_bytes = f_item.get("output_size_bytes")
+        f_dur = float(f_item.get("duration_sec") or 0.0)
+        p_idx = int(f_item.get("part_index") or 1)
+        p_tot = int(f_item.get("part_total") or 1)
+        mask_url(f_url)
+        mask_value(f_name)
+
+        if not f_url.startswith(("http://", "https://")):
+            raise RuntimeError(f"File #{idx} has no downloadable HTTP URL.")
+
+        item_base = ((idx - 1) / max(1, total_files)) * 100.0
+        item_span = 100.0 / max(1, total_files)
+        dl_dir = os.path.join(work_dir, f"relay_{idx}")
+        os.makedirs(dl_dir, exist_ok=True)
+
+        if isinstance(f_out_bytes, (int, float)) and f_out_bytes > 0 and not disk_cleaned:
+            disk_cleaned, _ = ensure_space(
+                int(f_out_bytes), work_dir=work_dir, audio_only=True, already_cleaned=disk_cleaned, on_cleanup_start=_on_cleanup
+            )
+
+        client.progress(
+            "downloading",
+            f"Fetching from Bunkr ({idx}/{total_files})..." if total_files > 1 else "Fetching from Bunkr...",
+            item_base + 2.0,
+            current_file_index=idx,
+            total_files_count=total_files,
+            force=True,
+        )
+
+        stype = detect_source_type(f_url)
+        dl_headers = {"User-Agent": DEFAULT_UA}
+        is_bunkr_link = stype == "bunkr"
+        if is_bunkr_link:
+            signed_url, bk_ref, resolved_name = resolve_bunkr_file(f_url)
+            dl_headers["Referer"] = bk_ref
+            target_url = signed_url
+            out_nm = f_name or resolved_name
+        else:
+            target_url = f_url
+            out_nm = f_name
+            gh_tok = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+            if gh_tok and "github.com/" in f_url.lower():
+                dl_headers["Authorization"] = f"Bearer {gh_tok}"
+
+        def _dl_cb(pct: float, spd: str | None, eta: int | None, _lbl: str | None, _b: float = item_base, _s: float = item_span) -> None:
+            client.progress(
+                "downloading",
+                f"Fetching {idx}/{total_files} ({pct:.0f}%)" if total_files > 1 else f"Fetching from Bunkr ({pct:.0f}%)",
+                _b + (pct / 100.0) * (_s * 0.45),
+                speed_text=spd,
+                eta_sec=eta,
+                current_file_index=idx,
+                total_files_count=total_files,
+            )
+
+        dl_files = _run_aria2_http(target_url, dl_dir, dl_headers, out_name=out_nm, progress_cb=_dl_cb)
+        if not dl_files or not os.path.isfile(dl_files[0]):
+            raise RuntimeError(f"Failed to download file #{idx} from source URL.")
+        local_path = dl_files[0]
+
+        width = 0
+        height = 0
+        sheet_path: str | None = None
+        is_vid = is_video_file(local_path)
+        if is_vid:
+            try:
+                info = probe_media(local_path)
+                f_dur = float(info.get("durationSec") or f_dur or 0.0)
+                width = int(info.get("width") or 0)
+                height = int(info.get("height") or 0)
+            except Exception:
+                pass
+            try:
+                sheet_dest = os.path.join(dl_dir, "tg_sheet.jpg")
+                collage = generate_video_collage(local_path, duration_sec=f_dur, work_dir=dl_dir, tg_out_path=sheet_dest)
+                if collage and collage.get("tg_jpeg_path"):
+                    sheet_path = str(collage["tg_jpeg_path"])
+            except Exception as p_exc:
+                log_info(f"[relay] contact sheet skipped ({p_exc})")
+        elif parent_sheet_jpg and not sent_non_video_sheet and (p_idx == 1 or idx == 1):
+            sheet_path = parent_sheet_jpg
+            sent_non_video_sheet = True
+
+        def _tg_cb(done_b: int, tot_b: int, mbps: float, _b: float = item_base, _s: float = item_span) -> None:
+            frac = done_b / max(1, tot_b)
+            eta_s = int((tot_b - done_b) / max(1.0, mbps * 1_000_000)) if mbps > 0.05 else None
+            client.progress(
+                "uploading",
+                f"Sending to Telegram {idx}/{total_files} ({frac * 100:.0f}%)" if total_files > 1 else f"Sending to Telegram ({frac * 100:.0f}%)",
+                _b + _s * (0.45 + frac * 0.55),
+                speed_text=f"{mbps:.1f} MB/s" if mbps > 0 else None,
+                eta_sec=eta_s,
+                current_file_index=idx,
+                total_files_count=total_files,
+            )
+
+        client.progress(
+            "uploading",
+            f"Sending file {idx}/{total_files} to Telegram..." if total_files > 1 else "Sending to Telegram...",
+            item_base + item_span * 0.45,
+            current_file_index=idx,
+            total_files_count=total_files,
+            force=True,
+        )
+
+        tg_res = upload_telegram_output(
+            local_path,
+            f_name,
+            input_bytes=int(f_in_bytes) if isinstance(f_in_bytes, (int, float)) and p_idx == 1 else None,
+            width=width,
+            height=height,
+            duration_sec=f_dur,
+            part_index=p_idx,
+            part_total=p_tot,
+            wall_sec=int(time.monotonic() - started_at),
+            bunkr_url=f_url if is_bunkr_link else None,
+            album_name=str(album_name) if album_name else None,
+            album_url=f_album_url,
+            tg_meta=None,
+            recipients=recipients,
+            contact_sheet_path=sheet_path,
+            webhook_client=client,
+            progress_cb=_tg_cb,
+        )
+        for dcid in tg_res.get("delivered_chat_ids") or []:
+            delivered_recs_set.add(str(dcid))
+        p_cid = str(tg_res.get("primary_chat_id") or "").strip()
+        p_mids = tg_res.get("primary_message_ids")
+        if p_cid and isinstance(p_mids, list) and p_mids:
+            delivered_msgs.append({
+                "file_index": f_idx,
+                "file_name": f_name,
+                "file_url": f_url,
+                "chat_id": p_cid,
+                "message_ids": [int(m) for m in p_mids if int(m) > 0],
+            })
+
+        shutil.rmtree(dl_dir, ignore_errors=True)
+
+    client.complete({
+        "status": "completed",
+        "stage_label": f"Sent {total_files} file{'s' if total_files != 1 else ''} to Telegram",
+        "progress_pct": 100.0,
+        "gh_duration_sec": int(time.monotonic() - started_at),
+        "telegram_delivered": True,
+        "telegram_delivered_msgs": delivered_msgs,
+        "delivered_recipients": sorted(delivered_recs_set),
+    })
+    return 0
+
+
 def run_compress(job_id: str, client: WebhookClient) -> int:
     started_at = time.monotonic()
     cores = os.cpu_count() or 2
@@ -288,6 +516,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
     bunkr_token = (os.environ.get("BUNKR_TOKEN") or "").strip()
     bunkr = BunkrClient(bunkr_token) if bunkr_token else None
     runtime_ctx: dict[str, Any] = {}
+    seedbox_secrets: list[str] = []
 
     try:
         client.progress(
@@ -295,6 +524,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             extra={"runner_cores": cores}, force=True
         )
         payload = client.fetch_job_payload(kind="job")
+        if payload.get("relay_mode"):
+            return run_relay_to_telegram(job_id, payload, client, work_dir, started_at)
         url = (payload.get("source_url") or "").strip()
         config: dict[str, Any] = payload.get("config") or {}
         cookies_text: str | None = payload.get("cookies")
@@ -421,7 +652,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 except Exception:
                     pass
 
-        no_compress = bool(config.get("torrentNoCompress", False)) and source_type in ("torrent", "magnet")
+        direct_relay = bool(config.get("directRelay", False))
+        no_compress = (bool(config.get("torrentNoCompress", False)) and source_type in ("torrent", "magnet")) or direct_relay
         bundle_non_video = bool(config.get("torrentBundleNonVideo", False)) and source_type in ("torrent", "magnet")
         pack_all_zip = bool(config.get("torrentPackZip", False)) and no_compress
         planned_waves: list[dict[str, Any]] = []
@@ -484,6 +716,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         first_output_info: dict[str, Any] | None = None
         first_probe_est: dict[str, Any] | None = None
         uploaded_records: list[dict[str, Any]] = []
+        telegram_delivered_msgs: list[dict[str, Any]] = []
+        delivered_recipients_set: set[str] = set()
         used_destination = delivery
         telegram_delivered_count = 0
         release_tag: str | None = None
@@ -699,6 +933,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             nonlocal disk_cleaned, total_input_bytes, total_output_bytes, total_duration_sec
             nonlocal first_input_info, first_output_info, first_probe_est
             nonlocal used_destination, telegram_delivered_count, release_tag, album_id, album_name, album_url
+            nonlocal delivery, wants_bunkr, wants_telegram, telegram_recipients
             nonlocal global_item_counter
 
             batch_len = max(1, len(work_queue))
@@ -710,6 +945,41 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 raw_root_guess,
             )
             last_dest_sync_at = 0.0
+
+            def _sync_live_destination(force: bool = False) -> None:
+                nonlocal last_dest_sync_at, album_id, album_name, album_url
+                nonlocal delivery, used_destination, wants_bunkr, wants_telegram, telegram_recipients
+                if not force and last_dest_sync_at != 0.0 and (time.monotonic() - last_dest_sync_at) < 20.0:
+                    return
+                last_dest_sync_at = time.monotonic()
+                latest_dest = client.fetch_destination()
+                if latest_dest is None:
+                    return
+                if wants_bunkr:
+                    new_aid = latest_dest.get("album_id")
+                    if new_aid != album_id:
+                        album_id = new_aid
+                        album_name = latest_dest.get("album_name")
+                        album_url = latest_dest.get("album_url")
+                        mask_value(album_name)
+                        mask_value(album_url)
+                        log_info(f"[bunkr] destination updated before upload (album_set={bool(album_id)})")
+                new_dlv = latest_dest.get("delivery")
+                new_recs = latest_dest.get("telegram_recipients")
+                if new_dlv in ("telegram", "both") and isinstance(new_recs, list) and len(new_recs) > 0:
+                    changed_tg = (not wants_telegram) or (set(new_recs) != set(telegram_recipients))
+                    if changed_tg:
+                        telegram_recipients = list(new_recs)
+                        for _rc in telegram_recipients:
+                            mask_value(_rc)
+                        try:
+                            check_telegram_upload_ready(tg_meta, telegram_recipients)
+                            wants_telegram = True
+                            delivery = "both" if wants_bunkr else "telegram"
+                            used_destination = delivery
+                            log_info(f"[telegram] live-synced delivery={delivery} ({len(telegram_recipients)} recipient(s))")
+                        except Exception as tg_sync_exc:
+                            warnings.append(f"Live Telegram delivery skipped ({tg_sync_exc}).")
 
             if not disk_cleaned and work_queue:
                 largest_in = max(os.path.getsize(f) for f, _, _ in work_queue if os.path.isfile(f))
@@ -1102,18 +1372,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         force=True,
                     )
 
-                    if wants_bunkr and (last_dest_sync_at == 0.0 or (time.monotonic() - last_dest_sync_at) >= 20.0):
-                        last_dest_sync_at = time.monotonic()
-                        latest_dest = client.fetch_destination()
-                        if latest_dest is not None:
-                            new_aid = latest_dest.get("album_id")
-                            if new_aid != album_id:
-                                album_id = new_aid
-                                album_name = latest_dest.get("album_name")
-                                album_url = latest_dest.get("album_url")
-                                mask_value(album_name)
-                                mask_value(album_url)
-                                log_info(f"[bunkr] destination updated before upload (album_set={bool(album_id)})")
+                    _sync_live_destination(force=True)
 
                     up_result: dict[str, Any] | None = None
                     dest_used = delivery if wants_bunkr else "telegram"
@@ -1144,6 +1403,21 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             used_destination = "github_release"
                             release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
                             up_result = rel_items[0]
+
+                        # Re-sync right after Bunkr upload so mid-upload "Send to Telegram" runs immediately off local disk!
+                        _sync_live_destination(force=True)
+                        if wants_telegram:
+                            dest_used = "both" if dest_used == "bunkr" else dest_used
+
+                    # If Send to Telegram was added mid-run after probing, generate the 12-frame contact sheet now!
+                    if wants_telegram and not item_sheet_path and not pack_all_zip and is_video_file(up_path) and os.path.isfile(up_path):
+                        item_sheet_path = _maybe_upload_preview(
+                            up_path,
+                            item_dur,
+                            file_size_bytes=up_size,
+                            allow_small_stub=True,
+                            save_sheet_path=os.path.join(item_out_dir, "tg_sheet.jpg"),
+                        )
 
                     if wants_telegram:
                         def _tg_up_progress(done_b: int, tot_b: int, mbps: float) -> None:
@@ -1200,6 +1474,18 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                     f"Delivered to {ok_cnt}/{tot_cnt} Telegram recipients ({len(failed_map)} failed: {first_reason})."
                                 )
                             telegram_delivered_count += 1
+                            for _dcid in tg_res.get("delivered_chat_ids") or []:
+                                delivered_recipients_set.add(str(_dcid))
+                            _pcid = str(tg_res.get("primary_chat_id") or "").strip()
+                            _pmids = tg_res.get("primary_message_ids")
+                            if _pcid and isinstance(_pmids, list) and _pmids:
+                                telegram_delivered_msgs.append({
+                                    "file_index": len(uploaded_records),
+                                    "file_name": up_name,
+                                    "file_url": bunkr_file_url,
+                                    "chat_id": _pcid,
+                                    "message_ids": [int(m) for m in _pmids if int(m) > 0],
+                                })
                             if up_result is None:
                                 up_result = tg_res
                                 dest_used = "telegram"
@@ -1582,6 +1868,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             "probe_est": first_probe_est,
             "destination": used_destination,
             "telegram_delivered": telegram_delivered_count > 0 and telegram_delivered_count == len(uploaded_records),
+            "telegram_delivered_msgs": telegram_delivered_msgs,
+            "delivered_recipients": sorted(delivered_recipients_set),
             "release_tag": release_tag,
             "album_id": album_id,
             "album_name": album_name,

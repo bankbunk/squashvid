@@ -4,6 +4,7 @@ import { ARCHIVE_EXTENSIONS, VIDEO_EXTENSIONS } from '../../shared/presets.ts';
 import { classifyTorrentTrackers, computeTorrentInfoHash, extractMagnetTrackers, parseTorrentBytes } from '../../shared/bencode.ts';
 import { isAllowedHttpUrl, nowIso, randomId } from './env.ts';
 import { sha256Hex, toBase64 } from './crypto.ts';
+import { BUNKR_HOST_RE, resolveBunkrAlbumMeta, resolveBunkrFileMeta } from './bunkr.ts';
 
 const GIB = 1024 ** 3;
 const DEFAULT_FREE_BYTES = 14 * GIB;
@@ -53,7 +54,7 @@ export function classifySourceUrl(rawUrl: string, override: SourceType = 'auto')
   if (host.includes('dropbox.com') || host.includes('dropboxusercontent.com')) return 'dropbox';
   if (host.includes('mediafire.com')) return 'mediafire';
   if (host === 'mega.nz' || host.endsWith('.mega.nz') || host === 'mega.co.nz') return 'mega';
-  if (/(^|\.)bunkr[a-z]*\.[a-z]{2,}$/.test(host)) return 'bunkr';
+  if (BUNKR_HOST_RE.test(host)) return 'bunkr';
   if (
     path.endsWith('.tar.gz') ||
     path.endsWith('.tar.xz') ||
@@ -529,7 +530,87 @@ export async function runPreflightForUrl(
       };
     }
 
-    if (sourceType === 'gdrive' || sourceType === 'mediafire' || sourceType === 'bunkr') {
+    if (sourceType === 'bunkr') {
+      const parsedB = new URL(trimmed);
+      if (/^\/a\/[A-Za-z0-9_-]+/i.test(parsedB.pathname)) {
+        const alb = await resolveBunkrAlbumMeta(trimmed, env);
+        if (alb.ok && alb.files.length > 0) {
+          const files: InspectedFileItem[] = alb.files.map((f, i) => {
+            const ext = getExt(f.name);
+            return {
+              id: String(i + 1),
+              name: f.name,
+              path: f.name,
+              sizeBytes: f.sizeBytes,
+              isVideo: VIDEO_EXTENSIONS.has(ext),
+              ext,
+              directUrl: f.directUrl,
+            };
+          });
+          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
+          const df = diskFlags(total || null, false);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: 'ready',
+            httpStatus: 200,
+            filename: alb.title || filenameFromUrl(trimmed),
+            sizeBytes: total || null,
+            files,
+            ...df,
+            message: `Bunkr album verified · ${files.length} file${files.length === 1 ? '' : 's'}`,
+            duplicateJob,
+          };
+        }
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType,
+          status: alb.notFound ? 'error' : 'unverified',
+          httpStatus: alb.httpStatus,
+          filename: alb.title || filenameFromUrl(trimmed),
+          message: alb.error || 'Could not inspect Bunkr album; runner will retry directly.',
+          duplicateJob,
+        };
+      }
+
+      const bf = await resolveBunkrFileMeta(trimmed, env);
+      if (bf.ok) {
+        const fname = bf.filename || filenameFromUrl(trimmed);
+        const isArc = ARCHIVE_EXTENSIONS.has(getExt(fname));
+        const df = diskFlags(bf.sizeBytes, isArc);
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType,
+          status: df.exceedsRunnerDisk ? 'error' : 'ready',
+          httpStatus: 200,
+          filename: fname,
+          sizeBytes: bf.sizeBytes ?? null,
+          acceptRanges: true,
+          ...df,
+          message: df.exceedsRunnerDisk
+            ? 'File exceeds ~58 GB runner disk cap'
+            : bf.sizeBytes
+              ? `Verified via Bunkr API · 16x resume supported${df.needsDiskCleanup ? ' · auto disk cleanup will run' : ''}`
+              : 'Verified via Bunkr API',
+          duplicateJob,
+        };
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType,
+        status: bf.notFound ? 'error' : 'unverified',
+        httpStatus: bf.httpStatus,
+        filename: filenameFromUrl(trimmed),
+        message: bf.error || 'Bunkr edge check failed — runner will retry with mirror fallback.',
+        duplicateJob,
+      };
+    }
+
+    if (sourceType === 'gdrive' || sourceType === 'mediafire') {
       const r = await fetchWithTimeout(trimmed, { method: 'GET', headers: { ...reqHeaders, Range: 'bytes=0-2048' } }, 5000).catch(() => null);
       if (r && (r.status === 404 || r.status === 410)) {
         return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: 'error', httpStatus: r.status, message: `Link appears deleted (HTTP ${r.status})`, duplicateJob };

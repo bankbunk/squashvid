@@ -350,6 +350,18 @@ progress.sb-meter.is-warn{--sb-fill:var(--amber)}
 progress.sb-meter::-webkit-progress-bar{background:transparent}
 progress.sb-meter::-webkit-progress-value{background:var(--sb-fill);border-radius:2px;transition:inline-size 220ms linear}
 progress.sb-meter::-moz-progress-bar{background:var(--sb-fill);border-radius:2px;transition:inline-size 220ms linear}
+.btn-cyan{border-color:rgba(34,211,238,.36);color:var(--cyan);background:rgba(34,211,238,.07)}
+.btn-cyan:hover:not(:disabled){border-color:rgba(34,211,238,.6);background:rgba(34,211,238,.14);color:#67e8f9}
+.relay-banner{display:flex;flex-direction:column;gap:6px;padding:7px 10px;border-radius:var(--radius-sm);border:1px solid rgba(34,211,238,.28);background:rgba(34,211,238,.06)}
+.relay-banner.is-done{border-color:rgba(52,211,153,.3);background:rgba(16,185,129,.07)}
+.relay-banner.is-failed{border-color:rgba(248,113,113,.35);background:rgba(239,68,68,.08)}
+progress.relay-progress{appearance:none;border:0 solid;overflow:clip;container-type:inline-size;display:block;width:100%;height:4px;border-radius:999px;background:rgba(255,255,255,.08);--relay-indet-dur:1.5s}
+progress.relay-progress::-webkit-progress-bar{background:transparent}
+progress.relay-progress::-webkit-progress-value{background:var(--cyan);border-radius:999px;transition:inline-size 260ms linear;animation:var(--relay-anim,revert-rule)}
+progress.relay-progress::-moz-progress-bar{background:var(--cyan);border-radius:999px;transition:inline-size 260ms linear;animation:var(--relay-anim,revert-rule)}
+progress.relay-progress:indeterminate{--relay-anim:relay-indet var(--relay-indet-dur) infinite linear}
+progress.relay-progress:dir(rtl):indeterminate{--relay-anim:relay-indet var(--relay-indet-dur) infinite linear reverse}
+@keyframes relay-indet{from,to{inline-size:32%;margin-right:auto}from{translate:-100%}to{translate:100cqi}}
 .empty-state{padding:44px 16px;text-align:center;color:var(--text-3);display:flex;flex-direction:column;align-items:center;gap:8px}
 @media (max-width: 920px){
   .kpi-grid{grid-template-columns:repeat(2,1fr)}
@@ -368,6 +380,9 @@ progress.sb-meter::-moz-progress-bar{background:var(--sb-fill);border-radius:2px
 }
 @media (prefers-reduced-motion: reduce){
   *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}
+  progress.relay-progress{--relay-indet-dur:10s}
+  progress.relay-progress:indeterminate::-webkit-progress-value{animation-duration:10s !important}
+  progress.relay-progress:indeterminate::-moz-progress-bar{animation-duration:10s !important}
   .skel::after{animation:none}
   .toast{transform:none}
   .void-splash{transition-duration:120ms !important}

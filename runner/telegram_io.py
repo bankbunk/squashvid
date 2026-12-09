@@ -1624,7 +1624,7 @@ async def _mtproto_upload_async(
                 except Exception as fb_exc:
                     failed[fail_cid] = f"{fail_desc}; MTProto fallback: {fb_exc}"
 
-        return str(primary_cid), primary_msg_id, delivered, failed
+        return str(primary_cid), primary_msg_id, primary_msg_ids, delivered, failed
     except Exception as exc:
         if slot.is_pooled and not isinstance(exc, (_InvalidPooledSession, _AuthFloodWaitSignal, JobCancelledError)) and _is_session_invalid_error(exc):
             raise _InvalidPooledSession(exc.__class__.__name__) from exc
@@ -1785,6 +1785,8 @@ def upload_telegram_output(
                     )
                 return {
                     "message_id": lead_mid,
+                    "primary_chat_id": primary_cid,
+                    "primary_message_ids": primary_mids,
                     "url": f"telegram://{primary_cid}/{lead_mid}",
                     "name": display_name,
                     "size": size,
@@ -1799,7 +1801,7 @@ def upload_telegram_output(
         if not api_id or not api_hash:
             raise RuntimeError("TG_API_ID and TG_API_HASH are required to upload files larger than 50 MB to Telegram.")
 
-        primary_cid_mt, sent_id, delivered_mt, failed_mt = _run_with_mtproto_slot(
+        primary_cid_mt, sent_id, primary_mids_mt, delivered_mt, failed_mt = _run_with_mtproto_slot(
             webhook_client,
             bot_token=bot_token,
             label="Waiting for Telegram upload slot...",
@@ -1836,6 +1838,8 @@ def upload_telegram_output(
             )
         return {
             "message_id": sent_id,
+            "primary_chat_id": primary_cid_mt,
+            "primary_message_ids": primary_mids_mt,
             "url": f"telegram://{primary_cid_mt}/{sent_id}",
             "name": display_name,
             "size": size,

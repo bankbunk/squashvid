@@ -221,3 +221,428 @@ export async function bunkrDeleteFile(env: Env, fileId: number): Promise<void> {
   }
   throw new Error(`Bunkr delete returned HTTP ${res.status}`);
 }
+
+// ---------------------------------------------------------------------------
+// Future-proof Bunkr file (/f/, /v/, /d/, /i/, dl.*/file/<id>) & album (/a/) resolver
+// ---------------------------------------------------------------------------
+
+export const BUNKR_HOST_RE = /(^|\.)bunkr[a-z0-9-]*\.[a-z]{2,}$/i;
+const BUNKR_FALLBACK_HOSTS = ['bunkr.cr', 'bunkr.pk', 'bunkr.si', 'bunkr.sk'];
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+let cachedHomeDomain = 'https://bunkr.cr';
+let cachedHomeDomainAt = 0;
+
+async function fetchTimed(url: string, init: RequestInit = {}, timeoutMs = 6500): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal, redirect: 'follow' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+function decodeJsString(s: string): string {
+  try {
+    return JSON.parse(`"${s}"`);
+  } catch {
+    return s
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
+  }
+}
+
+function parseHumanBytes(text: string | null | undefined): number | null {
+  if (!text) return null;
+  const m = text.match(/(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|TiB|GiB|MiB|KiB|B)\b/i);
+  if (!m) return null;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mult: Record<string, number> = {
+    b: 1,
+    kb: 1024,
+    kib: 1024,
+    mb: 1024 ** 2,
+    mib: 1024 ** 2,
+    gb: 1024 ** 3,
+    gib: 1024 ** 3,
+    tb: 1024 ** 4,
+    tib: 1024 ** 4,
+  };
+  return Math.round(val * (mult[unit] || 1));
+}
+
+export async function getBunkrHomeDomain(env?: Env): Promise<string> {
+  if (Date.now() - cachedHomeDomainAt < 600_000) return cachedHomeDomain;
+  if (env?.BUNKR_TOKEN) {
+    try {
+      const r = await fetchTimed(`${BUNKR_API}/albums`, { headers: bunkrHeaders(env.BUNKR_TOKEN) }, 4500);
+      if (r.ok) {
+        const j = (await r.json()) as { homeDomain?: string };
+        if (j.homeDomain && /^https?:\/\//i.test(j.homeDomain)) {
+          cachedHomeDomain = j.homeDomain.replace(/\/$/, '');
+          cachedHomeDomainAt = Date.now();
+          return cachedHomeDomain;
+        }
+      }
+    } catch {
+      /* keep cached default */
+    }
+  }
+  return cachedHomeDomain;
+}
+
+async function buildCandidateHosts(origHost: string, env?: Env): Promise<string[]> {
+  const home = await getBunkrHomeDomain(env);
+  let homeHost = 'bunkr.cr';
+  try {
+    homeHost = new URL(home).hostname.toLowerCase();
+  } catch {
+    /* ignore */
+  }
+  const out: string[] = [];
+  const push = (h: string) => {
+    const clean = h.trim().toLowerCase();
+    if (!clean || clean.startsWith('dash.') || clean.startsWith('dl.')) return;
+    if (!out.includes(clean)) out.push(clean);
+  };
+  push(origHost);
+  push(homeHost);
+  for (const h of BUNKR_FALLBACK_HOSTS) push(h);
+  return out;
+}
+
+export interface ResolvedBunkrFile {
+  ok: boolean;
+  notFound?: boolean;
+  httpStatus?: number;
+  id?: string;
+  filename?: string;
+  sizeBytes?: number | null;
+  canonicalUrl?: string;
+  dlHost?: string;
+  error?: string;
+}
+
+export async function resolveBunkrFileMeta(rawUrl: string, env?: Env): Promise<ResolvedBunkrFile> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: 'Invalid URL' };
+  }
+  const origHost = u.hostname.toLowerCase();
+  const path = u.pathname;
+
+  let dlHost = '';
+  let fileId = '';
+  let workingUrl = rawUrl.trim();
+  let lastStatus: number | undefined;
+
+  // Direct dl.bunkr.*/file/<id> URL
+  const mDirectDl = path.match(/^\/file\/(\d+)/i);
+  if (origHost.startsWith('dl.') && mDirectDl) {
+    dlHost = origHost;
+    fileId = mDirectDl[1];
+  } else {
+    const hosts = await buildCandidateHosts(origHost, env);
+    let saw404 = false;
+    for (const host of hosts) {
+      const tryUrl = `https://${host}${path}${u.search}`;
+      try {
+        const r = await fetchTimed(tryUrl, { headers: { 'User-Agent': BROWSER_UA } }, 5500);
+        lastStatus = r.status;
+        if (r.status === 404 || r.status === 410) {
+          saw404 = true;
+          // If canonical domain says 404, file is genuinely deleted
+          if (host === hosts[1] || hosts.length === 1 || host === 'bunkr.cr') {
+            return { ok: false, notFound: true, httpStatus: r.status, error: `Bunkr file not found (HTTP ${r.status})` };
+          }
+          continue;
+        }
+        if (!r.ok) continue;
+        const html = await r.text();
+        const mDl = html.match(/https?:\/\/(dl\.bunkr[a-z0-9.-]*\.[a-z]{2,})\/file\/(\d+)/i);
+        if (mDl) {
+          dlHost = mDl[1];
+          fileId = mDl[2];
+          workingUrl = r.url || tryUrl;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!fileId) {
+      return {
+        ok: false,
+        notFound: saw404,
+        httpStatus: lastStatus,
+        error: saw404 ? 'Bunkr file not found (404)' : `Could not resolve Bunkr download link (HTTP ${lastStatus ?? 'timeout'})`,
+      };
+    }
+  }
+
+  // Fetch dl.* page dynamically to read apiPath & SIGN_SERVICE_URL (future-proof!)
+  let apiPath = '/api/_001_v2';
+  let signUrl = 'https://glb-apisign.cdn.cr/sign';
+  let fallbackName = '';
+  let fallbackSize: number | null = null;
+  try {
+    const rDl = await fetchTimed(
+      `https://${dlHost}/file/${fileId}`,
+      { headers: { 'User-Agent': BROWSER_UA, Referer: workingUrl } },
+      5000,
+    );
+    if (rDl.ok) {
+      const dlHtml = await rDl.text();
+      const mApi = dlHtml.match(/fetch\(\s*['"](\/api\/[^'"]+)['"]/i);
+      if (mApi) apiPath = mApi[1];
+      const mSign = dlHtml.match(/SIGN_SERVICE_URL\s*=\s*['"]([^'"]+)['"]/i);
+      if (mSign) signUrl = mSign[1];
+      const mH1 = dlHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+      if (mH1) fallbackName = decodeHtmlEntities(mH1[1].replace(/<[^>]+>/g, '').trim());
+      const mSz = dlHtml.match(/<p[^>]*class="[^"]*text-xs[^"]*"[^>]*>([^<]+)<\/p>/i);
+      if (mSz) fallbackSize = parseHumanBytes(mSz[1]);
+    }
+  } catch {
+    /* keep defaults */
+  }
+
+  // Call JSON metadata endpoint
+  let filename = fallbackName;
+  let sizeBytes = fallbackSize;
+  try {
+    const rMeta = await fetchTimed(
+      `https://${dlHost}${apiPath}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: `https://${dlHost}`,
+          Referer: `https://${dlHost}/file/${fileId}`,
+          'User-Agent': BROWSER_UA,
+        },
+        body: JSON.stringify({ id: fileId }),
+      },
+      5500,
+    );
+    if (rMeta.ok) {
+      const meta = (await rMeta.json()) as { mediafiles?: string; path?: string; original?: string };
+      if (meta.original) filename = meta.original.trim();
+      if (meta.mediafiles && meta.path) {
+        // Fetch exact byte size via signed Range 0-0 probe (fast, confirms CDN liveness)
+        try {
+          const rawCdn = `${meta.mediafiles}${meta.path}`;
+          const cdnPath = decodeURIComponent(new URL(rawCdn).pathname);
+          const rSign = await fetchTimed(
+            `${signUrl}?path=${encodeURIComponent(cdnPath)}`,
+            { headers: { Origin: `https://${dlHost}`, Referer: `https://${dlHost}/`, 'User-Agent': BROWSER_UA } },
+            4000,
+          );
+          if (rSign.ok) {
+            const sig = (await rSign.json()) as { token?: string; ex?: string | number };
+            if (sig.token && sig.ex !== undefined) {
+              const signed = new URL(rawCdn);
+              if (filename) signed.searchParams.set('n', filename);
+              signed.searchParams.set('token', String(sig.token));
+              signed.searchParams.set('ex', String(sig.ex));
+              const rProbe = await fetchTimed(
+                signed.toString(),
+                {
+                  method: 'GET',
+                  headers: { Range: 'bytes=0-0', Referer: `https://${dlHost}/`, 'User-Agent': BROWSER_UA },
+                },
+                4000,
+              );
+              const cr = rProbe.headers.get('Content-Range') || '';
+              const mTot = cr.match(/\/(\d+)$/);
+              if (mTot) sizeBytes = Number(mTot[1]);
+              else {
+                const cl = rProbe.headers.get('Content-Length');
+                if (cl && /^\d+$/.test(cl) && Number(cl) > 1) sizeBytes = Number(cl);
+              }
+              try {
+                await rProbe.body?.cancel();
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        } catch {
+          /* fallbackSize already populated from dl.* page */
+        }
+      }
+    }
+  } catch {
+    /* use fallbackName/fallbackSize */
+  }
+
+  return {
+    ok: true,
+    httpStatus: 200,
+    id: fileId,
+    filename: filename || `bunkr_${fileId}.mp4`,
+    sizeBytes,
+    canonicalUrl: workingUrl,
+    dlHost,
+  };
+}
+
+export interface ResolvedBunkrAlbumItem {
+  bunkrId?: string;
+  name: string;
+  slug: string;
+  sizeBytes: number | null;
+  directUrl: string;
+}
+
+export interface ResolvedBunkrAlbum {
+  ok: boolean;
+  notFound?: boolean;
+  httpStatus?: number;
+  title?: string;
+  canonicalHost?: string;
+  files: ResolvedBunkrAlbumItem[];
+  error?: string;
+}
+
+export async function resolveBunkrAlbumMeta(rawUrl: string, env?: Env): Promise<ResolvedBunkrAlbum> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, files: [], error: 'Invalid URL' };
+  }
+  const mAlb = u.pathname.match(/^\/a\/([A-Za-z0-9_-]+)/i);
+  if (!mAlb) return { ok: false, files: [], error: 'Not a Bunkr album URL' };
+  const albumIdent = mAlb[1];
+  const hosts = await buildCandidateHosts(u.hostname.toLowerCase(), env);
+
+  let html = '';
+  let workingHost = hosts[0] || 'bunkr.cr';
+  let lastStatus: number | undefined;
+  let saw404 = false;
+
+  for (const host of hosts) {
+    try {
+      const r = await fetchTimed(
+        `https://${host}/a/${albumIdent}?advanced=1`,
+        { headers: { 'User-Agent': BROWSER_UA } },
+        6500,
+      );
+      lastStatus = r.status;
+      if (r.status === 404 || r.status === 410) {
+        saw404 = true;
+        if (host === 'bunkr.cr' || host === hosts[1]) {
+          return { ok: false, notFound: true, httpStatus: r.status, files: [], error: `Bunkr album not found (HTTP ${r.status})` };
+        }
+        continue;
+      }
+      if (!r.ok) continue;
+      const body = await r.text();
+      if (body.includes('albumFiles') || body.includes('theItem') || body.includes('/f/')) {
+        html = body;
+        try {
+          workingHost = new URL(r.url).hostname.toLowerCase();
+        } catch {
+          workingHost = host;
+        }
+        break;
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (!html) {
+    return {
+      ok: false,
+      notFound: saw404,
+      httpStatus: lastStatus,
+      files: [],
+      error: saw404 ? 'Bunkr album not found (404)' : `Could not fetch Bunkr album (HTTP ${lastStatus ?? 'timeout'})`,
+    };
+  }
+
+  const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const albumTitle = h1Match ? decodeHtmlEntities(h1Match[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : `Bunkr Album ${albumIdent}`;
+
+  const items: ResolvedBunkrAlbumItem[] = [];
+  const seenSlugs = new Set<string>();
+
+  // 1. Prefer window.albumFiles JS array (complete list with exact byte sizes & IDs)
+  const afMatch = html.match(/window\.albumFiles\s*=\s*\[([\s\S]*?)\]\s*;/);
+  if (afMatch) {
+    const objRegex = /\{([^{}]*)\}/g;
+    let om: RegExpExecArray | null;
+    while ((om = objRegex.exec(afMatch[1])) !== null) {
+      const blk = om[1];
+      const slugM = blk.match(/\bslug\s*:\s*"([^"]+)"/);
+      if (!slugM) continue;
+      const slug = slugM[1].trim();
+      if (!slug || seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+      const idM = blk.match(/\bid\s*:\s*(\d+)/);
+      const origM = blk.match(/\boriginal\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const nameM = blk.match(/\bname\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const sizeM = blk.match(/\bsize\s*:\s*(\d+)/);
+      const rawName = origM ? decodeJsString(origM[1]) : nameM ? decodeJsString(nameM[1]) : slug;
+      items.push({
+        bunkrId: idM ? idM[1] : undefined,
+        name: decodeHtmlEntities(rawName).trim() || slug,
+        slug,
+        sizeBytes: sizeM ? Number(sizeM[1]) : null,
+        directUrl: `https://${workingHost}/f/${slug}`,
+      });
+    }
+  }
+
+  // 2. Fallback: parse .theItem DOM blocks
+  if (items.length === 0) {
+    const blocks = html.split(/(?=<div[^>]*class="[^"]*\btheItem\b)/);
+    for (let i = 1; i < blocks.length; i++) {
+      const blk = blocks[i];
+      const hrefM = blk.match(/href=["'](?:https?:\/\/[^"']+)?\/f\/([A-Za-z0-9._-]+)["']/i);
+      if (!hrefM) continue;
+      const slug = hrefM[1];
+      if (seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+      const nameM =
+        blk.match(/class="[^"]*\btheName\b[^"]*"[^>]*>([\s\S]*?)<\/p>/i) ||
+        blk.match(/\btitle="([^"]+)"/i);
+      const sizeM = blk.match(/class="[^"]*\btheSize\b[^"]*"[^>]*>([^<]+)<\/p>/i);
+      const name = nameM ? decodeHtmlEntities(nameM[1].replace(/<[^>]+>/g, '').trim()) : slug;
+      items.push({
+        name: name || slug,
+        slug,
+        sizeBytes: sizeM ? parseHumanBytes(sizeM[1]) : null,
+        directUrl: `https://${workingHost}/f/${slug}`,
+      });
+    }
+  }
+
+  return {
+    ok: items.length > 0,
+    httpStatus: 200,
+    title: albumTitle,
+    canonicalHost: workingHost,
+    files: items,
+    error: items.length === 0 ? 'Bunkr album appears empty or private' : undefined,
+  };
+}

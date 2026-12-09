@@ -423,10 +423,16 @@ export function App() {
     return () => clearTimeout(t);
   }, [authState, statusFilter, searchQuery, loadJobs]);
 
-  // Gentle 15-second polling while jobs are active (matches 12s runner heartbeat,
+  const hasActiveRelay = jobs.some(
+    (j) =>
+      j.config?.telegramRelay &&
+      (j.config.telegramRelay.status === 'queued' || j.config.telegramRelay.status === 'running'),
+  );
+
+  // Gentle 15-second polling while jobs or in-place Telegram relays are active (matches 12s runner heartbeat,
   // pauses when tab is hidden or verification is needed, and reconciles GitHub only ~1/min)
   useEffect(() => {
-    if (authState !== 'authed' || stats.activeJobs === 0 || verifyNeeded) return;
+    if (authState !== 'authed' || (stats.activeJobs === 0 && !hasActiveRelay) || verifyNeeded) return;
     const t = setInterval(() => {
       if (document.hidden) return;
       pollTickRef.current += 1;
@@ -445,7 +451,7 @@ export function App() {
       clearInterval(t);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [authState, stats.activeJobs, verifyNeeded, loadJobs]);
+  }, [authState, stats.activeJobs, hasActiveRelay, verifyNeeded, loadJobs]);
 
   // Auto-save GUI composer state to Cloudflare D1 (debounced 900ms to prevent slider bursts)
   const handleComposerStateChange = useCallback((next: ComposerSavedState) => {
@@ -508,6 +514,11 @@ export function App() {
     (job: JobRecord) => {
       const cleanCfg: EncoderConfig = { ...job.config };
       delete cleanCfg.telegramRecipients;
+      delete cleanCfg.telegramSentRecipients;
+      delete cleanCfg.telegramDeliveredMsgs;
+      delete cleanCfg.telegramRelay;
+      delete cleanCfg.directRelay;
+      delete cleanCfg.bunkrFileId;
       delete cleanCfg.skipEncodeRequested;
       delete cleanCfg.skipEncodeDelivery;
       delete cleanCfg.skipEncodeRecipients;
@@ -744,7 +755,20 @@ export function App() {
             notify={notify}
           />
         ) : page === 'vault' ? (
-          <VaultView albums={albums} albumsLoading={!bootstrapHydrated} onRefreshAlbums={refreshAlbums} notify={notify} />
+          <VaultView
+            albums={albums}
+            albumsLoading={!bootstrapHydrated}
+            onRefreshAlbums={refreshAlbums}
+            telegramRecipients={telegramRecipients}
+            onRefreshTelegramRecipients={refreshTelegramRecipients}
+            onOpenSettings={() => setPage('settings')}
+            onSentToTelegram={() => {
+              setPage('jobs');
+              setStatusFilter('all');
+              void loadJobs({ silent: false, reconcile: false });
+            }}
+            notify={notify}
+          />
         ) : (
           <SettingsView
             settings={appSettings}

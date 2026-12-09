@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  SlidersHorizontal,
   Square,
   Trash2,
   AlertTriangle,
@@ -24,6 +25,7 @@ import {
   Expand,
   FastForward,
   X,
+  Zap,
 } from 'lucide-react';
 import type { BunkrAlbum, DashboardStats, DeliveryMode, JobRecord, JobStatus, TelegramRecipientOption } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
@@ -55,6 +57,34 @@ function stageIndex(status: JobStatus): number {
 function isActiveStatus(s: JobStatus): boolean {
   return s !== 'completed' && s !== 'failed' && s !== 'cancelled';
 }
+
+function canInstantCopyJobFiles(job: JobRecord, fileId?: string): boolean {
+  const stored = job.config?.telegramDeliveredMsgs;
+  if (!Array.isArray(stored) || stored.length === 0) return false;
+  const targets = fileId ? job.files.filter((f) => f.id === fileId) : job.files;
+  if (targets.length === 0) return false;
+  return targets.every((tf) => {
+    const idx = job.files.findIndex((f) => f.id === tf.id);
+    return stored.some(
+      (m) =>
+        m.fileIndex === idx ||
+        (Boolean(tf.url) && m.fileUrl === tf.url) ||
+        m.fileName === tf.file_name,
+    );
+  });
+}
+
+type SendTgTarget =
+  | {
+      kind: 'job';
+      job: JobRecord;
+      fileId?: string;
+      fileName?: string;
+      isActiveJob: boolean;
+      isEditingActiveTg: boolean;
+      canInstantCopy: boolean;
+    }
+  | { kind: 'bulk'; jobIds: string[] };
 
 interface JobsViewProps {
   jobs: JobRecord[];
@@ -120,6 +150,8 @@ export function JobsView({
   const [skipEncodeRecipients, setSkipEncodeRecipients] = useState<string[]>([]);
   const [submittingSkipEncode, setSubmittingSkipEncode] = useState(false);
   const [retryRecipientJob, setRetryRecipientJob] = useState<JobRecord | null>(null);
+  const [sendTgTarget, setSendTgTarget] = useState<SendTgTarget | null>(null);
+  const [sendingTg, setSendingTg] = useState(false);
   const [refreshingTgRecs, setRefreshingTgRecs] = useState(false);
 
   const recipientNameMap = useMemo(() => {
@@ -393,6 +425,88 @@ export function JobsView({
     }
   }
 
+  async function handleConfirmSendTg(recipientIds: string[]) {
+    if (!sendTgTarget || recipientIds.length === 0) return;
+    setSendingTg(true);
+    try {
+      if (sendTgTarget.kind === 'bulk') {
+        const res = await api.bulkSendJobsToTelegram(sendTgTarget.jobIds, recipientIds);
+        const n = res.updatedIds.length;
+        if (n === 0) {
+          notify('Selected job(s) already finished; no Telegram destination updated.', 'info');
+        } else {
+          const extra = res.uploadingIds.length
+            ? ` (${res.uploadingIds.length} uploading — runner will send right after Bunkr finishes)`
+            : '';
+          notify(
+            `Added Telegram delivery (${recipientIds.length} user${recipientIds.length === 1 ? '' : 's'}) to ${n} active job${n === 1 ? '' : 's'}${extra}`,
+            'ok',
+          );
+        }
+        setSelectedIds(new Set());
+        setSendTgTarget(null);
+        await onRefresh();
+        return;
+      }
+
+      const { job, fileId, isActiveJob, isEditingActiveTg } = sendTgTarget;
+      const res = await api.sendJobToTelegram(job.id, {
+        recipients: recipientIds,
+        ...(fileId ? { fileIds: [fileId] } : {}),
+        ...(isActiveJob && isEditingActiveTg ? { replaceRecipients: true } : {}),
+      });
+      if (res.mode === 'instant') {
+        const failedCnt = Object.keys(res.failedRecipients || {}).length;
+        notify(
+          failedCnt > 0
+            ? `Sent instantly to ${res.deliveredCount || 0} Telegram user(s) (${failedCnt} failed)`
+            : `Sent instantly to ${res.deliveredCount || recipientIds.length} Telegram user${(res.deliveredCount || recipientIds.length) === 1 ? '' : 's'}`,
+          failedCnt > 0 ? 'warn' : 'ok',
+        );
+      } else if (res.mode === 'live_sync') {
+        notify(
+          isEditingActiveTg
+            ? `Updated Telegram recipients (${res.recipients?.length || recipientIds.length}) — runner will sync before sending`
+            : `Will also send to Telegram (${recipientIds.length} user${recipientIds.length === 1 ? '' : 's'}) automatically — zero extra runner`,
+          'ok',
+        );
+      } else {
+        notify(
+          `Sending ${res.fileCount || 1} file${(res.fileCount || 1) === 1 ? '' : 's'} from Bunkr → Telegram (${recipientIds.length} user${recipientIds.length === 1 ? '' : 's'})`,
+          'ok',
+        );
+      }
+      setSendTgTarget(null);
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to send to Telegram', 'err');
+    } finally {
+      setSendingTg(false);
+    }
+  }
+
+  async function handleCancelRelay(jobId: string) {
+    setBusyId(jobId);
+    try {
+      await api.cancelJobTelegramRelay(jobId);
+      notify('Cancelled Telegram send', 'info');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not cancel Telegram send', 'err');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDismissRelay(jobId: string) {
+    try {
+      await api.dismissJobTelegramRelay(jobId);
+      await onRefresh();
+    } catch {
+      /* ignore */
+    }
+  }
+
   async function handleDeleteReleaseOnly(job: JobRecord) {
     setBusyId(job.id);
     try {
@@ -597,7 +711,7 @@ export function JobsView({
           <div className="row-wrap" style={{ gap: 8 }}>
             <span className="badge cyan">{selectedActiveIds.length} active selected</span>
             <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
-              Change Bunkr upload album before these runners finish encoding
+              Update Bunkr album or add Telegram delivery before these runners finish
             </span>
           </div>
           <div className="row" style={{ gap: 6 }}>
@@ -606,7 +720,14 @@ export function JobsView({
               className="btn btn-sm btn-primary"
               onClick={() => openAlbumPicker(selectedActiveIds)}
             >
-              <FolderInput size={13} /> Change Album ({selectedActiveIds.length})
+              <FolderInput size={13} aria-hidden="true" /> Change Album ({selectedActiveIds.length})
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-cyan"
+              onClick={() => setSendTgTarget({ kind: 'bulk', jobIds: selectedActiveIds })}
+            >
+              <Send size={12} aria-hidden="true" /> + Send to TG ({selectedActiveIds.length})
             </button>
             <button
               type="button"
@@ -693,6 +814,16 @@ export function JobsView({
             const skipAlreadyRequested = Boolean(job.config?.skipEncodeRequested);
 
             const isSelected = active && selectedIds.has(job.id);
+            const activeRelay = job.config?.telegramRelay || null;
+            const relayBusy = Boolean(activeRelay && (activeRelay.status === 'queued' || activeRelay.status === 'running'));
+            const canInstantJob = !active && job.status === 'completed' && canInstantCopyJobFiles(job);
+            const canSendCompletedTg = !active && job.status === 'completed' && (allLinks.length > 0 || canInstantJob);
+            const activeWantsTg =
+              active &&
+              (job.destination === 'telegram' ||
+                job.destination === 'both' ||
+                job.config?.delivery === 'telegram' ||
+                job.config?.delivery === 'both');
             const isTorrentSrc = job.source_type === 'torrent' || job.source_type === 'magnet';
             const routeName = isTorrentSrc
               ? job.output_info?.torrentRoute ||
@@ -850,6 +981,8 @@ export function JobsView({
                             <span className="badge" title="Packed preserving folder tree into stored split .zip parts">Split .zip</span>
                           ) : null}
                         </>
+                      ) : job.config?.directRelay ? (
+                        <span className="badge cyan" title="Sent directly without FFmpeg compression">Direct Send</span>
                       ) : skipAlreadyRequested && active ? (
                         <span className="badge amber" title="Compression will be skipped and the raw file uploaded directly">Sending Raw</span>
                       ) : null}
@@ -880,7 +1013,7 @@ export function JobsView({
                           </span>
                         );
                       })() : null}
-                       {!job.config?.torrentNoCompress ? (
+                       {!job.config?.torrentNoCompress && !job.config?.directRelay ? (
                          <span className="badge" title={job.runner_cores ? `${job.preset_name} · ${job.runner_cores}-core runner` : job.preset_name}>
                            {job.preset_name}
                          </span>
@@ -996,6 +1129,33 @@ export function JobsView({
                     ) : null}
                     {active ? (
                       <>
+                        <button
+                          type="button"
+                          className={`btn btn-xs ${activeWantsTg ? '' : 'btn-cyan'}`}
+                          disabled={isBusy}
+                          aria-label={
+                            activeWantsTg
+                              ? `Edit Telegram recipients for ${job.title}`
+                              : `Send to Telegram: ${job.title}`
+                          }
+                          title={
+                            activeWantsTg
+                              ? 'Add or change Telegram recipients before this runner sends to Telegram'
+                              : 'Also send this running job to Telegram automatically (zero extra runner)'
+                          }
+                          onClick={() =>
+                            setSendTgTarget({
+                              kind: 'job',
+                              job,
+                              isActiveJob: true,
+                              isEditingActiveTg: activeWantsTg,
+                              canInstantCopy: false,
+                            })
+                          }
+                        >
+                          <Send size={10} aria-hidden="true" />
+                          {activeWantsTg ? 'TG' : 'Send to TG'}
+                        </button>
                         {canSkipEncode ? (
                           <button
                             type="button"
@@ -1008,7 +1168,7 @@ export function JobsView({
                                 : 'Stop compression and immediately upload the original raw file'
                             }
                           >
-                            <FastForward size={11} />
+                            <FastForward size={11} aria-hidden="true" />
                             {skipAlreadyRequested ? 'Sending Raw…' : 'Send Raw'}
                           </button>
                         ) : null}
@@ -1018,12 +1178,45 @@ export function JobsView({
                           disabled={isBusy}
                           onClick={() => void handleCancel(job.id)}
                         >
-                          {isBusy ? <Loader2 size={11} className="spin" /> : <Square size={10} />}
+                          {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Square size={10} aria-hidden="true" />}
                           Cancel
                         </button>
                       </>
                     ) : (
                       <>
+                        {canSendCompletedTg ? (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-cyan"
+                            disabled={isBusy || relayBusy}
+                            aria-label={`Send to Telegram: ${job.title}`}
+                            title={
+                              relayBusy
+                                ? 'Currently sending to Telegram…'
+                                : canInstantJob
+                                  ? 'Send to Telegram instantly (zero runner copy)'
+                                  : 'Send to Telegram (fetches from Bunkr, zero re-encoding)'
+                            }
+                            onClick={() =>
+                              setSendTgTarget({
+                                kind: 'job',
+                                job,
+                                isActiveJob: false,
+                                isEditingActiveTg: false,
+                                canInstantCopy: canInstantJob,
+                              })
+                            }
+                          >
+                            {relayBusy ? (
+                              <Loader2 size={10} className="spin" aria-hidden="true" />
+                            ) : canInstantJob ? (
+                              <Zap size={10} aria-hidden="true" />
+                            ) : (
+                              <Send size={10} aria-hidden="true" />
+                            )}
+                            {relayBusy ? 'Sending…' : 'Send to TG'}
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className="btn btn-xs"
@@ -1031,7 +1224,7 @@ export function JobsView({
                           onClick={() => void handleRetry(job)}
                           title="Re-run with same settings"
                         >
-                          {isBusy ? <Loader2 size={11} className="spin" /> : <RotateCcw size={11} />}
+                          {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <RotateCcw size={11} aria-hidden="true" />}
                           Retry
                         </button>
                         <button
@@ -1040,7 +1233,7 @@ export function JobsView({
                           onClick={() => onLoadIntoComposer(job)}
                           title="Load URL & settings back into Composer to tweak"
                         >
-                          <Send size={10} /> Tweak
+                          <SlidersHorizontal size={10} aria-hidden="true" /> Tweak
                         </button>
                         {job.release_tag ? (
                           <button
@@ -1138,6 +1331,85 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                   </div>
                 ) : null}
 
+                {/* In-Place Telegram Relay Progress Banner (for Completed Jobs) */}
+                {!active && activeRelay ? (() => {
+                  const relNames = (activeRelay.recipients || []).map((rid) => recipientNameMap.get(rid) || rid);
+                  const relTargetTxt =
+                    relNames.length === 1
+                      ? relNames[0]
+                      : relNames.length > 1
+                        ? `${relNames.length} users`
+                        : 'Telegram';
+                  const isRunning = activeRelay.status === 'queued' || activeRelay.status === 'running';
+                  return (
+                    <div
+                      className={`relay-banner${activeRelay.status === 'failed' ? ' is-failed' : activeRelay.status === 'completed' ? ' is-done' : ''}`}
+                      role={activeRelay.status === 'failed' ? 'alert' : 'status'}
+                    >
+                      <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                        <div className="row-wrap mono" style={{ gap: 6, fontSize: 11.5, color: 'var(--text-2)' }}>
+                          {isRunning ? (
+                            <Loader2 size={12} className="spin" style={{ color: 'var(--cyan)' }} aria-hidden="true" />
+                          ) : activeRelay.status === 'completed' ? (
+                            <Check size={12} style={{ color: 'var(--accent-bright)' }} aria-hidden="true" />
+                          ) : (
+                            <AlertTriangle size={12} style={{ color: '#f87171' }} aria-hidden="true" />
+                          )}
+                          <span style={{ color: 'var(--text-1)', fontWeight: 500 }}>
+                            {activeRelay.stageLabel || 'Sending to Telegram…'}
+                          </span>
+                          <span title={relNames.join(', ')}>→ {relTargetTxt}</span>
+                          {activeRelay.status === 'running' && activeRelay.progressPct > 0 ? (
+                            <span style={{ color: 'var(--cyan)' }}>{activeRelay.progressPct.toFixed(0)}%</span>
+                          ) : null}
+                          {isRunning && activeRelay.speedText ? <span>· {activeRelay.speedText}</span> : null}
+                          {isRunning && activeRelay.etaSec && activeRelay.etaSec > 0 ? (
+                            <span>· ETA {fmtDuration(activeRelay.etaSec)}</span>
+                          ) : null}
+                        </div>
+                        <div className="row" style={{ gap: 5 }}>
+                          {activeRelay.ghRunUrl ? (
+                            <a href={activeRelay.ghRunUrl} target="_blank" rel="noreferrer" className="btn btn-xs">
+                              Run <ExternalLink size={10} aria-hidden="true" />
+                            </a>
+                          ) : null}
+                          {isRunning ? (
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-danger"
+                              disabled={isBusy}
+                              onClick={() => void handleCancelRelay(job.id)}
+                            >
+                              Cancel
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              aria-label="Dismiss Telegram send status"
+                              onClick={() => void handleDismissRelay(job.id)}
+                            >
+                              <X size={11} aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {isRunning ? (
+                        <progress
+                          className="relay-progress"
+                          max={100}
+                          value={activeRelay.status === 'running' && activeRelay.progressPct > 0 ? Math.min(100, activeRelay.progressPct) : undefined}
+                          aria-label={`Sending ${job.title} to Telegram`}
+                        />
+                      ) : activeRelay.error ? (
+                        <div className="mono" style={{ fontSize: 11, color: '#fca5a5', wordBreak: 'break-word' }}>
+                          {activeRelay.error}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })() : null}
+
                 {/* Warnings & Errors */}
                 {job.warnings.length > 0 ? (
                   <div className="alert warn" style={{ padding: '6px 10px', fontSize: 11.5 }}>
@@ -1181,10 +1453,41 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
                               </span>
                             </div>
                             <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                              {job.status === 'completed' &&
+                              (/^https?:\/\//i.test(f.url) || canInstantCopyJobFiles(job, f.id)) ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  disabled={isBusy || relayBusy}
+                                  aria-label={`Send to Telegram: ${f.file_name}`}
+                                  title={
+                                    canInstantCopyJobFiles(job, f.id)
+                                      ? 'Send this file to Telegram instantly'
+                                      : 'Send this file from Bunkr to Telegram'
+                                  }
+                                  onClick={() =>
+                                    setSendTgTarget({
+                                      kind: 'job',
+                                      job,
+                                      fileId: f.id,
+                                      fileName: f.file_name,
+                                      isActiveJob: false,
+                                      isEditingActiveTg: false,
+                                      canInstantCopy: canInstantCopyJobFiles(job, f.id),
+                                    })
+                                  }
+                                >
+                                  {canInstantCopyJobFiles(job, f.id) ? (
+                                    <Zap size={10} aria-hidden="true" />
+                                  ) : (
+                                    <Send size={10} aria-hidden="true" />
+                                  )}
+                                </button>
+                              ) : null}
                               {/^https?:\/\//i.test(f.url) ? (
                                 <>
                                   <a href={f.url} target="_blank" rel="noreferrer" className="btn btn-xs btn-primary">
-                                    Open <ExternalLink size={10} />
+                                    Open <ExternalLink size={10} aria-hidden="true" />
                                   </a>
                                 </>
                               ) : (
@@ -1462,6 +1765,94 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
           setRetryRecipientJob(null);
           if (target) void handleRetry(target, ids);
         }}
+      />
+
+      {/* Universal Send to Telegram Modal (Active Live Sync, Bulk Active, Instant Copy, & Bunkr Relay) */}
+      <TelegramRecipientModal
+        open={Boolean(sendTgTarget)}
+        delivery={
+          sendTgTarget?.kind === 'job' &&
+          sendTgTarget.isActiveJob &&
+          sendTgTarget.job.destination === 'telegram'
+            ? 'telegram'
+            : sendTgTarget?.kind === 'bulk' || (sendTgTarget?.kind === 'job' && sendTgTarget.isActiveJob)
+              ? 'both'
+              : 'telegram'
+        }
+        titleOverride={
+          sendTgTarget?.kind === 'bulk'
+            ? `Add Telegram Delivery (${sendTgTarget.jobIds.length} active runners)`
+            : sendTgTarget?.kind === 'job' && sendTgTarget.isActiveJob
+              ? sendTgTarget.isEditingActiveTg
+                ? 'Edit Active Telegram Recipients'
+                : 'Also Send Running Job to Telegram'
+              : sendTgTarget?.kind === 'job' && sendTgTarget.canInstantCopy
+                ? 'Send to Telegram (Instant Copy)'
+                : 'Send to Telegram'
+        }
+        noteText={
+          sendTgTarget?.kind === 'bulk'
+            ? 'Adds Telegram delivery to all selected active runners — synced live right before & after Bunkr upload (zero extra runners).'
+            : sendTgTarget?.kind === 'job' && sendTgTarget.isActiveJob
+              ? sendTgTarget.isEditingActiveTg
+                ? 'Update who receives this job once the runner finishes — synced live before Telegram upload begins.'
+                : 'Runner automatically syncs this before and right after Bunkr upload finishes, sending the finished file straight from disk with a 12-frame sheet.'
+              : sendTgTarget?.kind === 'job' && sendTgTarget.canInstantCopy
+                ? 'Instant zero-runner copy — sends the video + 12-frame contact sheet immediately with no forwarded header.'
+                : 'Fetches directly from Bunkr with zero re-encoding, attaches a 12-frame contact sheet, and updates this card in place.'
+        }
+        summaryText={
+          sendTgTarget?.kind === 'bulk'
+            ? `${sendTgTarget.jobIds.length} active runners`
+            : sendTgTarget?.kind === 'job'
+              ? sendTgTarget.fileName || sendTgTarget.job.title
+              : undefined
+        }
+        confirmVerb={
+          sendTgTarget?.kind === 'bulk'
+            ? 'Apply'
+            : sendTgTarget?.kind === 'job' && sendTgTarget.isActiveJob
+              ? sendTgTarget.isEditingActiveTg
+                ? 'Save Recipients'
+                : 'Add Telegram'
+              : sendTgTarget?.kind === 'job' && sendTgTarget.canInstantCopy
+                ? 'Send Now'
+                : 'Send'
+        }
+        recipients={telegramRecipients}
+        originSenderIds={
+          sendTgTarget?.kind === 'job' && sendTgTarget.job.config?.tgMeta?.chatId
+            ? [String(sendTgTarget.job.config.tgMeta.chatId)]
+            : undefined
+        }
+        sentRecipientIds={
+          sendTgTarget?.kind === 'job' && !sendTgTarget.isActiveJob && !sendTgTarget.fileId
+            ? Array.isArray(sendTgTarget.job.config?.telegramSentRecipients) &&
+              sendTgTarget.job.config.telegramSentRecipients.length > 0
+              ? sendTgTarget.job.config.telegramSentRecipients
+              : sendTgTarget.job.destination === 'telegram' || sendTgTarget.job.destination === 'both'
+                ? sendTgTarget.job.config?.telegramRecipients || []
+                : undefined
+            : undefined
+        }
+        initialSelectedIds={
+          sendTgTarget?.kind === 'job' && sendTgTarget.isActiveJob && sendTgTarget.isEditingActiveTg
+            ? sendTgTarget.job.config?.telegramRecipients || []
+            : undefined
+        }
+        submitting={sendingTg}
+        refreshing={refreshingTgRecs}
+        onRefreshRecipients={
+          onRefreshTelegramRecipients
+            ? () => {
+                setRefreshingTgRecs(true);
+                void onRefreshTelegramRecipients().finally(() => setRefreshingTgRecs(false));
+              }
+            : undefined
+        }
+        onOpenSettings={onOpenSettings}
+        onClose={() => setSendTgTarget(null)}
+        onConfirm={(ids) => void handleConfirmSendTg(ids)}
       />
 
       {/* Full HD Video Collage Lightbox Viewer */}

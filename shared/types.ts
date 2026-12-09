@@ -183,6 +183,31 @@ export interface TorrentFileHistoryItem {
   completedAt?: string | null;
 }
 
+export interface TelegramRelayState {
+  relayId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  stageLabel: string;
+  progressPct: number;
+  speedText?: string | null;
+  etaSec?: number | null;
+  recipients: string[];
+  fileIds?: string[];
+  ghRunId?: number | null;
+  ghRunUrl?: string | null;
+  error?: string | null;
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+}
+
+export interface TelegramDeliveredMessageRef {
+  fileIndex: number;
+  fileName: string;
+  chatId: string;
+  messageIds: number[];
+  fileUrl?: string | null;
+}
+
 export interface EncoderConfig {
   // Video tab
   videoCodec: VideoCodec;
@@ -260,6 +285,11 @@ export interface EncoderConfig {
   skipEncodeRecipients?: string[]; // Optional explicit Telegram recipient IDs when skipping encode mid-job
   delivery?: DeliveryMode;
   telegramRecipients?: string[]; // Explicit numeric Telegram user IDs to deliver output media to (never falls back to TG_OWNER_ID)
+  telegramSentRecipients?: string[]; // Recipients who have already received all files of this job on Telegram
+  telegramDeliveredMsgs?: TelegramDeliveredMessageRef[]; // Bot-owned chatId+messageIds for instant zero-runner copyMessages re-sends
+  telegramRelay?: TelegramRelayState | null; // Live in-place Bunkr -> Telegram relay progress for completed jobs
+  directRelay?: boolean; // Direct passthrough send without FFmpeg encoding (e.g., Vault -> Telegram)
+  bunkrFileId?: string; // Optional numeric Bunkr file ID (skips /f/<slug> lookup)
   tgMeta?: TelegramSourceMeta;
 }
 

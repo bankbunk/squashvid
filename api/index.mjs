@@ -371,6 +371,348 @@ async function bunkrDeleteFile(env, fileId) {
   }
   throw new Error(`Bunkr delete returned HTTP ${res.status}`);
 }
+var BUNKR_HOST_RE = /(^|\.)bunkr[a-z0-9-]*\.[a-z]{2,}$/i;
+var BUNKR_FALLBACK_HOSTS = ["bunkr.cr", "bunkr.pk", "bunkr.si", "bunkr.sk"];
+var BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+var cachedHomeDomain = "https://bunkr.cr";
+var cachedHomeDomainAt = 0;
+async function fetchTimed(url, init = {}, timeoutMs = 6500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal, redirect: "follow" });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function decodeHtmlEntities(s) {
+  return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+function decodeJsString(s) {
+  try {
+    return JSON.parse(`"${s}"`);
+  } catch {
+    return s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+}
+function parseHumanBytes(text) {
+  if (!text) return null;
+  const m = text.match(/(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|TiB|GiB|MiB|KiB|B)\b/i);
+  if (!m) return null;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mult = {
+    b: 1,
+    kb: 1024,
+    kib: 1024,
+    mb: 1024 ** 2,
+    mib: 1024 ** 2,
+    gb: 1024 ** 3,
+    gib: 1024 ** 3,
+    tb: 1024 ** 4,
+    tib: 1024 ** 4
+  };
+  return Math.round(val * (mult[unit] || 1));
+}
+async function getBunkrHomeDomain(env) {
+  if (Date.now() - cachedHomeDomainAt < 6e5) return cachedHomeDomain;
+  if (env?.BUNKR_TOKEN) {
+    try {
+      const r = await fetchTimed(`${BUNKR_API}/albums`, { headers: bunkrHeaders(env.BUNKR_TOKEN) }, 4500);
+      if (r.ok) {
+        const j = await r.json();
+        if (j.homeDomain && /^https?:\/\//i.test(j.homeDomain)) {
+          cachedHomeDomain = j.homeDomain.replace(/\/$/, "");
+          cachedHomeDomainAt = Date.now();
+          return cachedHomeDomain;
+        }
+      }
+    } catch {
+    }
+  }
+  return cachedHomeDomain;
+}
+async function buildCandidateHosts(origHost, env) {
+  const home = await getBunkrHomeDomain(env);
+  let homeHost = "bunkr.cr";
+  try {
+    homeHost = new URL(home).hostname.toLowerCase();
+  } catch {
+  }
+  const out = [];
+  const push = (h) => {
+    const clean = h.trim().toLowerCase();
+    if (!clean || clean.startsWith("dash.") || clean.startsWith("dl.")) return;
+    if (!out.includes(clean)) out.push(clean);
+  };
+  push(origHost);
+  push(homeHost);
+  for (const h of BUNKR_FALLBACK_HOSTS) push(h);
+  return out;
+}
+async function resolveBunkrFileMeta(rawUrl, env) {
+  let u;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "Invalid URL" };
+  }
+  const origHost = u.hostname.toLowerCase();
+  const path = u.pathname;
+  let dlHost = "";
+  let fileId = "";
+  let workingUrl = rawUrl.trim();
+  let lastStatus;
+  const mDirectDl = path.match(/^\/file\/(\d+)/i);
+  if (origHost.startsWith("dl.") && mDirectDl) {
+    dlHost = origHost;
+    fileId = mDirectDl[1];
+  } else {
+    const hosts = await buildCandidateHosts(origHost, env);
+    let saw404 = false;
+    for (const host of hosts) {
+      const tryUrl = `https://${host}${path}${u.search}`;
+      try {
+        const r = await fetchTimed(tryUrl, { headers: { "User-Agent": BROWSER_UA } }, 5500);
+        lastStatus = r.status;
+        if (r.status === 404 || r.status === 410) {
+          saw404 = true;
+          if (host === hosts[1] || hosts.length === 1 || host === "bunkr.cr") {
+            return { ok: false, notFound: true, httpStatus: r.status, error: `Bunkr file not found (HTTP ${r.status})` };
+          }
+          continue;
+        }
+        if (!r.ok) continue;
+        const html = await r.text();
+        const mDl = html.match(/https?:\/\/(dl\.bunkr[a-z0-9.-]*\.[a-z]{2,})\/file\/(\d+)/i);
+        if (mDl) {
+          dlHost = mDl[1];
+          fileId = mDl[2];
+          workingUrl = r.url || tryUrl;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!fileId) {
+      return {
+        ok: false,
+        notFound: saw404,
+        httpStatus: lastStatus,
+        error: saw404 ? "Bunkr file not found (404)" : `Could not resolve Bunkr download link (HTTP ${lastStatus ?? "timeout"})`
+      };
+    }
+  }
+  let apiPath = "/api/_001_v2";
+  let signUrl = "https://glb-apisign.cdn.cr/sign";
+  let fallbackName = "";
+  let fallbackSize = null;
+  try {
+    const rDl = await fetchTimed(
+      `https://${dlHost}/file/${fileId}`,
+      { headers: { "User-Agent": BROWSER_UA, Referer: workingUrl } },
+      5e3
+    );
+    if (rDl.ok) {
+      const dlHtml = await rDl.text();
+      const mApi = dlHtml.match(/fetch\(\s*['"](\/api\/[^'"]+)['"]/i);
+      if (mApi) apiPath = mApi[1];
+      const mSign = dlHtml.match(/SIGN_SERVICE_URL\s*=\s*['"]([^'"]+)['"]/i);
+      if (mSign) signUrl = mSign[1];
+      const mH1 = dlHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+      if (mH1) fallbackName = decodeHtmlEntities(mH1[1].replace(/<[^>]+>/g, "").trim());
+      const mSz = dlHtml.match(/<p[^>]*class="[^"]*text-xs[^"]*"[^>]*>([^<]+)<\/p>/i);
+      if (mSz) fallbackSize = parseHumanBytes(mSz[1]);
+    }
+  } catch {
+  }
+  let filename = fallbackName;
+  let sizeBytes = fallbackSize;
+  try {
+    const rMeta = await fetchTimed(
+      `https://${dlHost}${apiPath}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: `https://${dlHost}`,
+          Referer: `https://${dlHost}/file/${fileId}`,
+          "User-Agent": BROWSER_UA
+        },
+        body: JSON.stringify({ id: fileId })
+      },
+      5500
+    );
+    if (rMeta.ok) {
+      const meta = await rMeta.json();
+      if (meta.original) filename = meta.original.trim();
+      if (meta.mediafiles && meta.path) {
+        try {
+          const rawCdn = `${meta.mediafiles}${meta.path}`;
+          const cdnPath = decodeURIComponent(new URL(rawCdn).pathname);
+          const rSign = await fetchTimed(
+            `${signUrl}?path=${encodeURIComponent(cdnPath)}`,
+            { headers: { Origin: `https://${dlHost}`, Referer: `https://${dlHost}/`, "User-Agent": BROWSER_UA } },
+            4e3
+          );
+          if (rSign.ok) {
+            const sig = await rSign.json();
+            if (sig.token && sig.ex !== void 0) {
+              const signed = new URL(rawCdn);
+              if (filename) signed.searchParams.set("n", filename);
+              signed.searchParams.set("token", String(sig.token));
+              signed.searchParams.set("ex", String(sig.ex));
+              const rProbe = await fetchTimed(
+                signed.toString(),
+                {
+                  method: "GET",
+                  headers: { Range: "bytes=0-0", Referer: `https://${dlHost}/`, "User-Agent": BROWSER_UA }
+                },
+                4e3
+              );
+              const cr = rProbe.headers.get("Content-Range") || "";
+              const mTot = cr.match(/\/(\d+)$/);
+              if (mTot) sizeBytes = Number(mTot[1]);
+              else {
+                const cl = rProbe.headers.get("Content-Length");
+                if (cl && /^\d+$/.test(cl) && Number(cl) > 1) sizeBytes = Number(cl);
+              }
+              try {
+                await rProbe.body?.cancel();
+              } catch {
+              }
+            }
+          }
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+  return {
+    ok: true,
+    httpStatus: 200,
+    id: fileId,
+    filename: filename || `bunkr_${fileId}.mp4`,
+    sizeBytes,
+    canonicalUrl: workingUrl,
+    dlHost
+  };
+}
+async function resolveBunkrAlbumMeta(rawUrl, env) {
+  let u;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, files: [], error: "Invalid URL" };
+  }
+  const mAlb = u.pathname.match(/^\/a\/([A-Za-z0-9_-]+)/i);
+  if (!mAlb) return { ok: false, files: [], error: "Not a Bunkr album URL" };
+  const albumIdent = mAlb[1];
+  const hosts = await buildCandidateHosts(u.hostname.toLowerCase(), env);
+  let html = "";
+  let workingHost = hosts[0] || "bunkr.cr";
+  let lastStatus;
+  let saw404 = false;
+  for (const host of hosts) {
+    try {
+      const r = await fetchTimed(
+        `https://${host}/a/${albumIdent}?advanced=1`,
+        { headers: { "User-Agent": BROWSER_UA } },
+        6500
+      );
+      lastStatus = r.status;
+      if (r.status === 404 || r.status === 410) {
+        saw404 = true;
+        if (host === "bunkr.cr" || host === hosts[1]) {
+          return { ok: false, notFound: true, httpStatus: r.status, files: [], error: `Bunkr album not found (HTTP ${r.status})` };
+        }
+        continue;
+      }
+      if (!r.ok) continue;
+      const body = await r.text();
+      if (body.includes("albumFiles") || body.includes("theItem") || body.includes("/f/")) {
+        html = body;
+        try {
+          workingHost = new URL(r.url).hostname.toLowerCase();
+        } catch {
+          workingHost = host;
+        }
+        break;
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (!html) {
+    return {
+      ok: false,
+      notFound: saw404,
+      httpStatus: lastStatus,
+      files: [],
+      error: saw404 ? "Bunkr album not found (404)" : `Could not fetch Bunkr album (HTTP ${lastStatus ?? "timeout"})`
+    };
+  }
+  const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const albumTitle = h1Match ? decodeHtmlEntities(h1Match[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()) : `Bunkr Album ${albumIdent}`;
+  const items = [];
+  const seenSlugs = /* @__PURE__ */ new Set();
+  const afMatch = html.match(/window\.albumFiles\s*=\s*\[([\s\S]*?)\]\s*;/);
+  if (afMatch) {
+    const objRegex = /\{([^{}]*)\}/g;
+    let om;
+    while ((om = objRegex.exec(afMatch[1])) !== null) {
+      const blk = om[1];
+      const slugM = blk.match(/\bslug\s*:\s*"([^"]+)"/);
+      if (!slugM) continue;
+      const slug = slugM[1].trim();
+      if (!slug || seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+      const idM = blk.match(/\bid\s*:\s*(\d+)/);
+      const origM = blk.match(/\boriginal\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const nameM = blk.match(/\bname\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const sizeM = blk.match(/\bsize\s*:\s*(\d+)/);
+      const rawName = origM ? decodeJsString(origM[1]) : nameM ? decodeJsString(nameM[1]) : slug;
+      items.push({
+        bunkrId: idM ? idM[1] : void 0,
+        name: decodeHtmlEntities(rawName).trim() || slug,
+        slug,
+        sizeBytes: sizeM ? Number(sizeM[1]) : null,
+        directUrl: `https://${workingHost}/f/${slug}`
+      });
+    }
+  }
+  if (items.length === 0) {
+    const blocks = html.split(/(?=<div[^>]*class="[^"]*\btheItem\b)/);
+    for (let i = 1; i < blocks.length; i++) {
+      const blk = blocks[i];
+      const hrefM = blk.match(/href=["'](?:https?:\/\/[^"']+)?\/f\/([A-Za-z0-9._-]+)["']/i);
+      if (!hrefM) continue;
+      const slug = hrefM[1];
+      if (seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+      const nameM = blk.match(/class="[^"]*\btheName\b[^"]*"[^>]*>([\s\S]*?)<\/p>/i) || blk.match(/\btitle="([^"]+)"/i);
+      const sizeM = blk.match(/class="[^"]*\btheSize\b[^"]*"[^>]*>([^<]+)<\/p>/i);
+      const name = nameM ? decodeHtmlEntities(nameM[1].replace(/<[^>]+>/g, "").trim()) : slug;
+      items.push({
+        name: name || slug,
+        slug,
+        sizeBytes: sizeM ? parseHumanBytes(sizeM[1]) : null,
+        directUrl: `https://${workingHost}/f/${slug}`
+      });
+    }
+  }
+  return {
+    ok: items.length > 0,
+    httpStatus: 200,
+    title: albumTitle,
+    canonicalHost: workingHost,
+    files: items,
+    error: items.length === 0 ? "Bunkr album appears empty or private" : void 0
+  };
+}
 
 // shared/presets.ts
 var BASE_ENCODER_CONFIG = {
@@ -1633,7 +1975,7 @@ function isRetryableError(err) {
   if (msg.includes("auth rejected")) return false;
   return err.name === "TypeError" || msg.includes("fetch failed") || msg.includes("network") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("socket") || msg.includes("timed out");
 }
-async function fetchTimed(url, init, timeoutMs) {
+async function fetchTimed2(url, init, timeoutMs) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -1667,7 +2009,7 @@ async function loginQbt(cfg, timeoutMs, force = false) {
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const res = await fetchTimed(
+        const res = await fetchTimed2(
           `${cfg.qbtUrl}/api/v2/auth/login`,
           {
             method: "POST",
@@ -1723,7 +2065,7 @@ async function qbtFetch(cfg, path, init = {}, timeoutMs = 8e3, opts = {}) {
     headers.set("Referer", `${cfg.qbtUrl}/`);
     if (sid) headers.set("Cookie", sid);
     const body = opts.buildBody ? opts.buildBody() : init.body;
-    return fetchTimed(`${cfg.qbtUrl}${path}`, { ...init, body, headers }, timeoutMs);
+    return fetchTimed2(`${cfg.qbtUrl}${path}`, { ...init, body, headers }, timeoutMs);
   };
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -3138,7 +3480,7 @@ function classifySourceUrl(rawUrl, override = "auto") {
   if (host.includes("dropbox.com") || host.includes("dropboxusercontent.com")) return "dropbox";
   if (host.includes("mediafire.com")) return "mediafire";
   if (host === "mega.nz" || host.endsWith(".mega.nz") || host === "mega.co.nz") return "mega";
-  if (/(^|\.)bunkr[a-z]*\.[a-z]{2,}$/.test(host)) return "bunkr";
+  if (BUNKR_HOST_RE.test(host)) return "bunkr";
   if (path.endsWith(".tar.gz") || path.endsWith(".tar.xz") || path.endsWith(".tar.bz2") || ARCHIVE_EXTENSIONS.has(getExt3(path))) {
     return "archive";
   }
@@ -3590,7 +3932,81 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
         duplicateJob
       };
     }
-    if (sourceType === "gdrive" || sourceType === "mediafire" || sourceType === "bunkr") {
+    if (sourceType === "bunkr") {
+      const parsedB = new URL(trimmed);
+      if (/^\/a\/[A-Za-z0-9_-]+/i.test(parsedB.pathname)) {
+        const alb = await resolveBunkrAlbumMeta(trimmed, env);
+        if (alb.ok && alb.files.length > 0) {
+          const files = alb.files.map((f, i) => {
+            const ext = getExt3(f.name);
+            return {
+              id: String(i + 1),
+              name: f.name,
+              path: f.name,
+              sizeBytes: f.sizeBytes,
+              isVideo: VIDEO_EXTENSIONS.has(ext),
+              ext,
+              directUrl: f.directUrl
+            };
+          });
+          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
+          const df2 = diskFlags(total || null, false);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType,
+            status: "ready",
+            httpStatus: 200,
+            filename: alb.title || filenameFromUrl(trimmed),
+            sizeBytes: total || null,
+            files,
+            ...df2,
+            message: `Bunkr album verified \xB7 ${files.length} file${files.length === 1 ? "" : "s"}`,
+            duplicateJob
+          };
+        }
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType,
+          status: alb.notFound ? "error" : "unverified",
+          httpStatus: alb.httpStatus,
+          filename: alb.title || filenameFromUrl(trimmed),
+          message: alb.error || "Could not inspect Bunkr album; runner will retry directly.",
+          duplicateJob
+        };
+      }
+      const bf = await resolveBunkrFileMeta(trimmed, env);
+      if (bf.ok) {
+        const fname2 = bf.filename || filenameFromUrl(trimmed);
+        const isArc2 = ARCHIVE_EXTENSIONS.has(getExt3(fname2));
+        const df2 = diskFlags(bf.sizeBytes, isArc2);
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType,
+          status: df2.exceedsRunnerDisk ? "error" : "ready",
+          httpStatus: 200,
+          filename: fname2,
+          sizeBytes: bf.sizeBytes ?? null,
+          acceptRanges: true,
+          ...df2,
+          message: df2.exceedsRunnerDisk ? "File exceeds ~58 GB runner disk cap" : bf.sizeBytes ? `Verified via Bunkr API \xB7 16x resume supported${df2.needsDiskCleanup ? " \xB7 auto disk cleanup will run" : ""}` : "Verified via Bunkr API",
+          duplicateJob
+        };
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType,
+        status: bf.notFound ? "error" : "unverified",
+        httpStatus: bf.httpStatus,
+        filename: filenameFromUrl(trimmed),
+        message: bf.error || "Bunkr edge check failed \u2014 runner will retry with mirror fallback.",
+        duplicateJob
+      };
+    }
+    if (sourceType === "gdrive" || sourceType === "mediafire") {
       const r = await fetchWithTimeout(trimmed, { method: "GET", headers: { ...reqHeaders, Range: "bytes=0-2048" } }, 5e3).catch(() => null);
       if (r && (r.status === 404 || r.status === 410)) {
         return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: r.status, message: `Link appears deleted (HTTP ${r.status})`, duplicateJob };
@@ -7056,6 +7472,97 @@ async function sendTelegramTestPing(env) {
   });
   return res.ok ? { ok: true } : { ok: false, error: res.description || "Failed to send test message" };
 }
+async function copyTelegramMessagesToRecipients(env, groups, recipientIds) {
+  const { botToken } = await resolveTelegramCreds(env);
+  if (!botToken) {
+    return {
+      ok: false,
+      deliveredChatIds: [],
+      failedRecipients: Object.fromEntries(recipientIds.map((r) => [r, "Bot token not configured"])),
+      sourceMissing: false
+    };
+  }
+  const delivered = [];
+  const failed = {};
+  let sourceMissing = false;
+  const isSourceMissingErr = (desc) => {
+    const low = desc.toLowerCase();
+    return low.includes("message to copy not found") || low.includes("message_id_invalid") || low.includes("message_ids_empty") || low.includes("messages not found");
+  };
+  for (const rawRec of recipientIds) {
+    const recId = String(rawRec || "").trim();
+    if (!/^\d{5,16}$/.test(recId)) continue;
+    let recFailedReason = "";
+    for (const grp of groups) {
+      const mids = Array.from(new Set(grp.messageIds.map((m) => Number(m)).filter((m) => Number.isInteger(m) && m > 0))).sort(
+        (a, b) => a - b
+      );
+      if (!mids.length || !grp.fromChatId) continue;
+      if (mids.length > 1) {
+        const res = await tgApi(botToken, "copyMessages", {
+          chat_id: recId,
+          from_chat_id: grp.fromChatId,
+          message_ids: mids
+        });
+        if (!res.ok) {
+          const desc = res.description || "copyMessages failed";
+          if (isSourceMissingErr(desc)) {
+            sourceMissing = true;
+            recFailedReason = desc;
+            break;
+          }
+          let seqOk = true;
+          for (const mid of mids) {
+            const sr = await tgApi(botToken, "copyMessage", {
+              chat_id: recId,
+              from_chat_id: grp.fromChatId,
+              message_id: mid
+            });
+            if (!sr.ok) {
+              const sDesc = sr.description || desc;
+              if (isSourceMissingErr(sDesc)) sourceMissing = true;
+              recFailedReason = sDesc;
+              seqOk = false;
+              break;
+            }
+          }
+          if (!seqOk) break;
+        }
+      } else {
+        const buttons = [];
+        if (grp.bunkrUrl && /^https?:\/\//i.test(grp.bunkrUrl)) buttons.push({ text: "\u{1F517} Open on Bunkr", url: grp.bunkrUrl });
+        if (grp.albumUrl && /^https?:\/\//i.test(grp.albumUrl)) buttons.push({ text: "\u{1F4C2} Bunkr Album", url: grp.albumUrl });
+        const payload = {
+          chat_id: recId,
+          from_chat_id: grp.fromChatId,
+          message_id: mids[0]
+        };
+        if (buttons.length > 0) {
+          payload.reply_markup = { inline_keyboard: [buttons] };
+        }
+        const res = await tgApi(botToken, "copyMessage", payload);
+        if (!res.ok) {
+          const desc = res.description || "copyMessage failed";
+          if (isSourceMissingErr(desc)) sourceMissing = true;
+          recFailedReason = desc;
+          break;
+        }
+      }
+    }
+    if (recFailedReason) {
+      failed[recId] = recFailedReason;
+      if (sourceMissing) break;
+    } else {
+      delivered.push(recId);
+    }
+  }
+  return {
+    ok: delivered.length > 0 && !sourceMissing,
+    deliveredChatIds: delivered,
+    failedRecipients: failed,
+    sourceMissing
+  };
+}
 async function reassignSingleJobAlbum(env, jobId, album) {
   const row = await env.DB.prepare("SELECT id, status FROM jobs WHERE id = ?").bind(jobId).first();
   if (!row) return { ok: false, error: "Job not found" };
@@ -7415,6 +7922,52 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
 }
 
 // functions/api/[[route]].ts
+function parseRelayParentId(id) {
+  const m = String(id || "").match(/^rel_([A-Za-z0-9_-]+)__[A-Za-z0-9_-]+$/);
+  return m ? m[1] : null;
+}
+function mergeUniqueRecipientIds(...lists) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const id = String(raw || "").trim();
+      if (/^\d{5,16}$/.test(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
+}
+function normalizeDeliveredMsgRefs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item;
+    const chatId = String(obj.chatId ?? obj.chat_id ?? "").trim();
+    const rawMids = obj.messageIds ?? obj.message_ids;
+    const mids = Array.isArray(rawMids) ? Array.from(new Set(rawMids.map((m) => Number(m)).filter((m) => Number.isInteger(m) && m > 0))).sort((a, b) => a - b) : [];
+    if (!/^\d{5,16}$/.test(chatId) || mids.length === 0) continue;
+    out.push({
+      fileIndex: Number(obj.fileIndex ?? obj.file_index ?? out.length),
+      fileName: String(obj.fileName ?? obj.file_name ?? `file_${out.length + 1}`),
+      chatId,
+      messageIds: mids,
+      fileUrl: obj.fileUrl ? String(obj.fileUrl) : obj.file_url ? String(obj.file_url) : null
+    });
+  }
+  return out;
+}
+function mergeDeliveredMsgRefs(existing, incoming) {
+  const map = /* @__PURE__ */ new Map();
+  const keyOf = (m) => `${m.fileIndex}:${m.fileUrl || m.fileName}`;
+  for (const m of existing || []) map.set(keyOf(m), m);
+  for (const m of incoming) map.set(keyOf(m), m);
+  return Array.from(map.values()).sort((a, b) => a.fileIndex - b.fileIndex);
+}
 function expandSelectedIndexSet(expr) {
   if (!expr || expr === "all") return null;
   const out = /* @__PURE__ */ new Set();
@@ -8079,9 +8632,17 @@ async function handleWebhook(ctx, path) {
   const mPayload = path.match(/^\/api\/webhook\/payload\/(job|inspect)\/([A-Za-z0-9_-]+)$/);
   if (request.method === "GET" && mPayload) {
     const [, kind, id] = mPayload;
+    const relayParent = kind === "job" ? parseRelayParentId(id) : null;
+    if (relayParent) {
+      const pJob = await env.DB.prepare("SELECT config_json FROM jobs WHERE id = ?").bind(relayParent).first();
+      const pCfg = safeJsonParse(pJob?.config_json, {});
+      if (pCfg.telegramRelay?.relayId === id && pCfg.telegramRelay.status === "cancelled") {
+        return json({ ok: true, cancelled: true });
+      }
+    }
     const row = await env.DB.prepare("SELECT payload_enc, fetch_count FROM job_payloads WHERE id = ? AND kind = ?").bind(id, kind).first();
     if (!row) {
-      if (kind === "job") {
+      if (kind === "job" && !relayParent) {
         const jRow = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(id).first();
         if (jRow?.status === "cancelled") {
           return json({ ok: true, cancelled: true });
@@ -8095,15 +8656,44 @@ async function handleWebhook(ctx, path) {
   }
   const mDest = path.match(/^\/api\/webhook\/destination\/([A-Za-z0-9_-]+)$/);
   if (request.method === "GET" && mDest) {
-    const row = await env.DB.prepare("SELECT album_id, album_name, album_url, status FROM jobs WHERE id = ?").bind(mDest[1]).first();
+    const destId = mDest[1];
+    const relayParent = parseRelayParentId(destId);
+    if (relayParent) {
+      const pJob = await env.DB.prepare("SELECT config_json FROM jobs WHERE id = ?").bind(relayParent).first();
+      if (!pJob) return errorJson("Job not found", 404);
+      const pCfg = safeJsonParse(pJob.config_json, {});
+      const isCancelled = pCfg.telegramRelay?.relayId === destId && pCfg.telegramRelay.status === "cancelled";
+      return json({
+        ok: true,
+        album_id: null,
+        album_name: null,
+        album_url: null,
+        status: isCancelled ? "cancelled" : "uploading"
+      });
+    }
+    const row = await env.DB.prepare(
+      "SELECT album_id, album_name, album_url, status, destination, config_json FROM jobs WHERE id = ?"
+    ).bind(destId).first();
     if (!row) return errorJson("Job not found", 404);
+    const cfg = safeJsonParse(row.config_json, {});
+    const effDelivery = row.destination === "telegram" || row.destination === "both" ? row.destination : cfg.delivery === "telegram" || cfg.delivery === "both" ? cfg.delivery : "bunkr";
+    const tgRecs = mergeUniqueRecipientIds(cfg.telegramRecipients);
     return json({
       ok: true,
       album_id: row.album_id ?? null,
       album_name: row.album_name ?? null,
       album_url: row.album_url ?? null,
-      status: row.status
+      status: row.status,
+      delivery: effDelivery,
+      telegram_recipients: tgRecs
     });
+  }
+  const mPrevHook = path.match(/^\/api\/webhook\/preview\/([A-Za-z0-9_-]+)$/);
+  if (request.method === "GET" && mPrevHook) {
+    await ensurePreviewTable(env);
+    const pRow = await env.DB.prepare("SELECT mime_type, full_b64 FROM job_previews WHERE job_id = ?").bind(mPrevHook[1]).first();
+    if (!pRow?.full_b64) return errorJson("Preview not found", 404);
+    return json({ ok: true, mime_type: pRow.mime_type || "image/webp", full_b64: pRow.full_b64 });
   }
   const mTor = path.match(/^\/api\/webhook\/torrent\/([A-Za-z0-9_-]+)$/);
   if (request.method === "GET" && mTor) {
@@ -8149,6 +8739,33 @@ async function handleWebhook(ctx, path) {
     const d = JSON.parse(td2.decode(bodyBytes) || "{}");
     const jobId = String(d.job_id || "");
     if (!jobId) return errorJson("Missing job_id");
+    const relayParent = parseRelayParentId(jobId);
+    if (relayParent) {
+      const pRow = await env.DB.prepare("SELECT config_json FROM jobs WHERE id = ?").bind(relayParent).first();
+      if (!pRow) return json({ ok: true, cancelled: true });
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(pRow.config_json, {}) };
+      const curRel = pCfg.telegramRelay;
+      if (!curRel || curRel.relayId !== jobId) {
+        return json({ ok: true, cancelled: false });
+      }
+      if (curRel.status === "cancelled") {
+        return json({ ok: true, cancelled: true });
+      }
+      const ts = nowIso();
+      pCfg.telegramRelay = {
+        ...curRel,
+        status: "running",
+        stageLabel: String(d.stage_label || curRel.stageLabel || "Sending to Telegram..."),
+        progressPct: typeof d.progress_pct === "number" ? d.progress_pct : curRel.progressPct,
+        speedText: d.speed_text === null ? null : d.speed_text !== void 0 ? String(d.speed_text) : curRel.speedText,
+        etaSec: d.eta_sec === null ? null : typeof d.eta_sec === "number" ? d.eta_sec : curRel.etaSec,
+        ghRunId: typeof d.gh_run_id === "number" ? d.gh_run_id : curRel.ghRunId,
+        ghRunUrl: typeof d.gh_run_url === "string" ? d.gh_run_url : curRel.ghRunUrl,
+        updatedAt: ts
+      };
+      await env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(pCfg), ts, relayParent).run();
+      return json({ ok: true, cancelled: false });
+    }
     const sets = ["updated_at = ?"];
     const vals = [nowIso()];
     const add = (col, val) => {
@@ -8197,6 +8814,63 @@ async function handleWebhook(ctx, path) {
     const d = JSON.parse(td2.decode(bodyBytes) || "{}");
     const jobId = String(d.job_id || "");
     if (!jobId) return errorJson("Missing job_id");
+    const relayParent = parseRelayParentId(jobId);
+    if (relayParent) {
+      const status2 = d.status === "completed" ? "completed" : "failed";
+      const ts2 = nowIso();
+      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
+      const pRow = await env.DB.prepare("SELECT id, title, destination, config_json FROM jobs WHERE id = ?").bind(relayParent).first();
+      if (!pRow) return json({ ok: true });
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(pRow.config_json, {}) };
+      const curRel = pCfg.telegramRelay;
+      const incomingMsgs = normalizeDeliveredMsgRefs(d.telegram_delivered_msgs);
+      const deliveredRecs2 = mergeUniqueRecipientIds(
+        Array.isArray(d.delivered_recipients) ? d.delivered_recipients : null,
+        status2 === "completed" ? curRel?.recipients : null
+      );
+      if (incomingMsgs.length > 0) {
+        pCfg.telegramDeliveredMsgs = mergeDeliveredMsgRefs(pCfg.telegramDeliveredMsgs, incomingMsgs);
+      }
+      let nextDest = pRow.destination;
+      const isWholeJob = !curRel?.fileIds || curRel.fileIds.length === 0;
+      if (status2 === "completed" && deliveredRecs2.length > 0) {
+        pCfg.telegramRecipients = mergeUniqueRecipientIds(pCfg.telegramRecipients, deliveredRecs2);
+        if (isWholeJob) {
+          pCfg.telegramSentRecipients = mergeUniqueRecipientIds(pCfg.telegramSentRecipients, deliveredRecs2);
+          if (nextDest === "bunkr") {
+            nextDest = "both";
+            pCfg.delivery = "both";
+          }
+        }
+      }
+      if (curRel && curRel.relayId === jobId) {
+        pCfg.telegramRelay = {
+          ...curRel,
+          status: curRel.status === "cancelled" ? "cancelled" : status2,
+          stageLabel: String(d.stage_label || (status2 === "completed" ? "Sent to Telegram" : "Telegram send failed")),
+          progressPct: status2 === "completed" ? 100 : curRel.progressPct,
+          speedText: null,
+          etaSec: null,
+          ghRunId: typeof d.gh_run_id === "number" ? d.gh_run_id : curRel.ghRunId,
+          ghRunUrl: typeof d.gh_run_url === "string" ? d.gh_run_url : curRel.ghRunUrl,
+          error: d.error_message ? String(d.error_message).slice(0, 600) : null,
+          updatedAt: ts2,
+          completedAt: ts2
+        };
+      }
+      await env.DB.prepare("UPDATE jobs SET config_json = ?, destination = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(pCfg), nextDest, ts2, relayParent).run();
+      ctx.waitUntil(
+        logActivity(env, {
+          level: status2 === "completed" ? "ok" : "err",
+          category: "telegram",
+          action: status2 === "completed" ? "telegram.relay_completed" : "telegram.relay_failed",
+          message: status2 === "completed" ? `Sent "${pRow.title.slice(0, 80)}" to ${deliveredRecs2.length} Telegram recipient(s)` : `Failed sending "${pRow.title.slice(0, 80)}" to Telegram: ${String(d.error_message || "error").slice(0, 160)}`,
+          entityId: relayParent
+        }).catch(() => {
+        })
+      );
+      return json({ ok: true });
+    }
     const status = d.status === "completed" ? "completed" : "failed";
     const ts = nowIso();
     const files = Array.isArray(d.files) ? d.files : [];
@@ -8292,6 +8966,23 @@ async function handleWebhook(ctx, path) {
     await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
     const jobRow = await env.DB.prepare("SELECT title, album_name, album_url, gh_run_id, destination, config_json FROM jobs WHERE id = ?").bind(jobId).first();
     const jobCfg = safeJsonParse(jobRow?.config_json, {});
+    const deliveredMsgs = normalizeDeliveredMsgRefs(d.telegram_delivered_msgs);
+    const deliveredRecs = mergeUniqueRecipientIds(
+      Array.isArray(d.delivered_recipients) ? d.delivered_recipients : null
+    );
+    if (status === "completed" && (deliveredMsgs.length > 0 || deliveredRecs.length > 0)) {
+      const mergedCfg = { ...jobCfg };
+      if (deliveredMsgs.length > 0) {
+        mergedCfg.telegramDeliveredMsgs = mergeDeliveredMsgRefs(jobCfg.telegramDeliveredMsgs, deliveredMsgs);
+      }
+      if (deliveredRecs.length > 0) {
+        mergedCfg.telegramRecipients = mergeUniqueRecipientIds(jobCfg.telegramRecipients, deliveredRecs);
+        if (d.telegram_delivered === true) {
+          mergedCfg.telegramSentRecipients = mergeUniqueRecipientIds(jobCfg.telegramSentRecipients, deliveredRecs);
+        }
+      }
+      await env.DB.prepare("UPDATE jobs SET config_json = ? WHERE id = ?").bind(JSON.stringify(mergedCfg), jobId).run();
+    }
     const targetChatId = jobCfg.tgMeta?.chatId ? String(jobCfg.tgMeta.chatId).trim() : null;
     const targetChatIds = Array.isArray(jobCfg.telegramRecipients) && jobCfg.telegramRecipients.length > 0 ? jobCfg.telegramRecipients.map((c) => String(c || "").trim()).filter((c) => /^\d{5,16}$/.test(c)) : targetChatId ? [targetChatId] : null;
     const settings = await getAppSettings(env);
@@ -8366,9 +9057,18 @@ async function handleWebhook(ctx, path) {
     const supportsPool = d.supports_pool === true;
     const hasLocalSession = d.has_local_session === true;
     if (action === "acquire") {
-      const jrow = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(jid).first();
-      if (jrow?.status === "cancelled") {
-        return json({ ok: true, acquired: false, cancelled: true, retryAfterSec: 0 });
+      const relayParent = parseRelayParentId(jid);
+      if (relayParent) {
+        const prow = await env.DB.prepare("SELECT config_json FROM jobs WHERE id = ?").bind(relayParent).first();
+        const pcfg = safeJsonParse(prow?.config_json, {});
+        if (pcfg.telegramRelay?.relayId === jid && pcfg.telegramRelay.status === "cancelled") {
+          return json({ ok: true, acquired: false, cancelled: true, retryAfterSec: 0 });
+        }
+      } else {
+        const jrow = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(jid).first();
+        if (jrow?.status === "cancelled") {
+          return json({ ok: true, acquired: false, cancelled: true, retryAfterSec: 0 });
+        }
       }
     }
     const emptySlots = () => Array.from({ length: MAX_TG_SLOTS }, (_, i) => ({
@@ -10022,6 +10722,316 @@ var onRequest = async (ctx) => {
       }
       return withCookie(json({ ok: true, delivery: nextDest, status: row.status }), slidingCookie);
     }
+    if (path === "/api/jobs/bulk-send-telegram" && request.method === "POST") {
+      const body = await readJsonBody(request);
+      const jobIds = Array.isArray(body.jobIds) ? Array.from(new Set(body.jobIds.map((x) => String(x || "").trim()).filter((x) => /^[A-Za-z0-9_-]{4,64}$/.test(x)))) : [];
+      if (!jobIds.length) return errorJson("Select at least one active job.");
+      const checked = await validateTelegramRecipients(env, body.recipients);
+      if (!checked.configured) return errorJson("Telegram bot is not configured yet.", 400);
+      if (!checked.valid.length) return errorJson("Select at least one Telegram recipient.", 400);
+      const ts = nowIso();
+      const updatedIds = [];
+      const uploadingIds = [];
+      const skippedIds = [];
+      for (const jid of jobIds) {
+        const row = await env.DB.prepare("SELECT id, status, destination, config_json FROM jobs WHERE id = ?").bind(jid).first();
+        if (!row || ["completed", "failed", "cancelled"].includes(row.status)) {
+          skippedIds.push(jid);
+          continue;
+        }
+        const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+        const nextDest = row.destination === "telegram" ? "telegram" : "both";
+        const mergedRecs = mergeUniqueRecipientIds(curCfg.telegramRecipients, checked.valid);
+        curCfg.delivery = nextDest;
+        curCfg.telegramRecipients = mergedRecs;
+        await env.DB.prepare(
+          `UPDATE jobs SET config_json = ?, destination = ?, updated_at = ?
+           WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`
+        ).bind(JSON.stringify(curCfg), nextDest, ts, jid).run();
+        updatedIds.push(jid);
+        if (row.status === "uploading") uploadingIds.push(jid);
+        const pRow = await env.DB.prepare("SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = ?").bind(jid, "job").first();
+        if (pRow?.payload_enc) {
+          try {
+            const dec = await decryptPayloadAesGcm(pRow.payload_enc, env.PAYLOAD_SECRET);
+            const pCfg = dec.config && typeof dec.config === "object" ? dec.config : {};
+            pCfg.delivery = nextDest;
+            pCfg.telegramRecipients = mergedRecs;
+            dec.delivery = nextDest;
+            dec.telegram_recipients = mergedRecs;
+            dec.config = pCfg;
+            const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+            await env.DB.prepare("UPDATE job_payloads SET payload_enc = ? WHERE id = ?").bind(reEnc, jid).run();
+          } catch {
+          }
+        }
+      }
+      return withCookie(json({ ok: true, updatedIds, uploadingIds, skippedIds, recipients: checked.valid }), slidingCookie);
+    }
+    const mSendTgCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram\/cancel$/);
+    if (mSendTgCancel && request.method === "POST") {
+      const row = await env.DB.prepare("SELECT id, config_json FROM jobs WHERE id = ?").bind(mSendTgCancel[1]).first();
+      if (!row) return errorJson("Job not found", 404);
+      const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+      const rel = curCfg.telegramRelay;
+      if (!rel || !["queued", "running"].includes(rel.status)) {
+        return withCookie(json({ ok: true, alreadyStopped: true }), slidingCookie);
+      }
+      const ts = nowIso();
+      curCfg.telegramRelay = {
+        ...rel,
+        status: "cancelled",
+        stageLabel: "Cancelled",
+        speedText: null,
+        etaSec: null,
+        updatedAt: ts,
+        completedAt: ts
+      };
+      await env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(curCfg), ts, row.id).run();
+      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(rel.relayId).run();
+      let ghCancelled = false;
+      if (rel.ghRunId) {
+        ghCancelled = await cancelWorkflowRun(env, rel.ghRunId).catch(() => false);
+      }
+      return withCookie(json({ ok: true, ghCancelled }), slidingCookie);
+    }
+    const mSendTgDismiss = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram\/dismiss$/);
+    if (mSendTgDismiss && request.method === "POST") {
+      const row = await env.DB.prepare("SELECT id, config_json FROM jobs WHERE id = ?").bind(mSendTgDismiss[1]).first();
+      if (!row) return errorJson("Job not found", 404);
+      const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+      if (curCfg.telegramRelay && !["queued", "running"].includes(curCfg.telegramRelay.status)) {
+        curCfg.telegramRelay = null;
+        await env.DB.prepare("UPDATE jobs SET config_json = ? WHERE id = ?").bind(JSON.stringify(curCfg), row.id).run();
+      }
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+    const mSendTg = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram$/);
+    if (mSendTg && request.method === "POST") {
+      const body = await readJsonBody(request);
+      const checked = await validateTelegramRecipients(env, body.recipients);
+      if (!checked.configured) return errorJson("Telegram bot is not configured yet.", 400);
+      if (!checked.valid.length) return errorJson("Select at least one Telegram recipient.", 400);
+      const jobRow = await env.DB.prepare(
+        "SELECT id, title, status, destination, album_name, album_url, input_size_bytes, duration_sec, config_json FROM jobs WHERE id = ?"
+      ).bind(mSendTg[1]).first();
+      if (!jobRow) return errorJson("Job not found", 404);
+      if (jobRow.status === "failed" || jobRow.status === "cancelled") {
+        return errorJson(`Cannot send a ${jobRow.status} job to Telegram \u2014 use Retry instead.`, 409);
+      }
+      const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(jobRow.config_json, {}) };
+      const ts = nowIso();
+      if (jobRow.status !== "completed") {
+        const nextDest = jobRow.destination === "telegram" ? "telegram" : "both";
+        const nextRecs = body.replaceRecipients ? checked.valid : mergeUniqueRecipientIds(curCfg.telegramRecipients, checked.valid);
+        curCfg.delivery = nextDest;
+        curCfg.telegramRecipients = nextRecs;
+        await env.DB.prepare(
+          `UPDATE jobs SET config_json = ?, destination = ?, updated_at = ?
+           WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`
+        ).bind(JSON.stringify(curCfg), nextDest, ts, jobRow.id).run();
+        const pRow = await env.DB.prepare("SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = ?").bind(jobRow.id, "job").first();
+        if (pRow?.payload_enc) {
+          try {
+            const dec = await decryptPayloadAesGcm(pRow.payload_enc, env.PAYLOAD_SECRET);
+            const pCfg = dec.config && typeof dec.config === "object" ? dec.config : {};
+            pCfg.delivery = nextDest;
+            pCfg.telegramRecipients = nextRecs;
+            dec.delivery = nextDest;
+            dec.telegram_recipients = nextRecs;
+            dec.config = pCfg;
+            const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+            await env.DB.prepare("UPDATE job_payloads SET payload_enc = ? WHERE id = ?").bind(reEnc, jobRow.id).run();
+          } catch {
+          }
+        }
+        return withCookie(
+          json({
+            ok: true,
+            mode: "live_sync",
+            status: jobRow.status,
+            destination: nextDest,
+            recipients: nextRecs
+          }),
+          slidingCookie
+        );
+      }
+      const { results: allFileRows } = await env.DB.prepare(
+        `SELECT id, job_id, file_name, original_name, input_size_bytes, output_size_bytes, duration_sec,
+                url, album_url, destination, part_index, part_total, skipped_reencode, created_at
+         FROM job_files WHERE job_id = ? ORDER BY rowid ASC`
+      ).bind(jobRow.id).all();
+      const allFiles = allFileRows || [];
+      if (allFiles.length === 0) {
+        return errorJson("This completed job has no recorded output files to send.", 400);
+      }
+      const reqFileIds = Array.isArray(body.fileIds) ? body.fileIds.map((x) => String(x || "").trim()).filter(Boolean) : [];
+      const targetFiles = reqFileIds.length > 0 ? allFiles.filter((f) => reqFileIds.includes(f.id)) : allFiles;
+      if (targetFiles.length === 0) {
+        return errorJson("Requested file(s) not found on this job.", 404);
+      }
+      const isWholeJob = targetFiles.length === allFiles.length;
+      const storedMsgs = normalizeDeliveredMsgRefs(curCfg.telegramDeliveredMsgs);
+      if (storedMsgs.length > 0) {
+        const matchedGroups = [];
+        for (const tf of targetFiles) {
+          const tfIdx = allFiles.findIndex((f) => f.id === tf.id);
+          const match = storedMsgs.find((m) => m.fileIndex === tfIdx) || storedMsgs.find((m) => tf.url && m.fileUrl === tf.url) || storedMsgs.find((m) => m.fileName === tf.file_name);
+          if (!match) {
+            matchedGroups.length = 0;
+            break;
+          }
+          matchedGroups.push({
+            fromChatId: match.chatId,
+            messageIds: match.messageIds,
+            bunkrUrl: /^https?:\/\//i.test(tf.url || "") ? tf.url : null,
+            albumUrl: tf.album_url || jobRow.album_url || null
+          });
+        }
+        if (matchedGroups.length === targetFiles.length) {
+          const copyRes = await copyTelegramMessagesToRecipients(env, matchedGroups, checked.valid);
+          if (copyRes.ok) {
+            const nextRecs = mergeUniqueRecipientIds(curCfg.telegramRecipients, copyRes.deliveredChatIds);
+            curCfg.telegramRecipients = nextRecs;
+            let nextDest = jobRow.destination;
+            if (isWholeJob) {
+              curCfg.telegramSentRecipients = mergeUniqueRecipientIds(curCfg.telegramSentRecipients, copyRes.deliveredChatIds);
+              if (nextDest === "bunkr") {
+                nextDest = "both";
+                curCfg.delivery = "both";
+              }
+            }
+            await env.DB.prepare("UPDATE jobs SET config_json = ?, destination = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(curCfg), nextDest, ts, jobRow.id).run();
+            ctx.waitUntil(
+              logActivity(env, {
+                level: "ok",
+                category: "telegram",
+                action: "telegram.instant_copy",
+                message: `Instant-copied "${jobRow.title.slice(0, 80)}" (${targetFiles.length} file${targetFiles.length === 1 ? "" : "s"}) to ${copyRes.deliveredChatIds.length} user(s)`,
+                entityId: jobRow.id
+              }).catch(() => {
+              })
+            );
+            return withCookie(
+              json({
+                ok: true,
+                mode: "instant",
+                deliveredCount: copyRes.deliveredChatIds.length,
+                deliveredChatIds: copyRes.deliveredChatIds,
+                failedRecipients: copyRes.failedRecipients
+              }),
+              slidingCookie
+            );
+          }
+          if (!copyRes.sourceMissing) {
+            const firstErr = Object.values(copyRes.failedRecipients)[0] || "Instant Telegram copy failed";
+            return errorJson(`Telegram copy failed: ${firstErr}`, 400);
+          }
+        }
+      }
+      const httpFiles = targetFiles.filter((f) => /^https?:\/\//i.test(f.url || ""));
+      if (httpFiles.length === 0) {
+        return errorJson(
+          "This Telegram-only job has no Bunkr URL and no stored Telegram message IDs to copy from. Re-run with Retry or send a newer job.",
+          409
+        );
+      }
+      if (curCfg.telegramRelay && ["queued", "running"].includes(curCfg.telegramRelay.status)) {
+        const ageMs = Date.now() - Date.parse(curCfg.telegramRelay.updatedAt || curCfg.telegramRelay.startedAt || "");
+        if (!Number.isFinite(ageMs) || ageMs < 20 * 6e4) {
+          return errorJson("This job is already sending to Telegram \u2014 wait for it to finish or cancel it first.", 409);
+        }
+      }
+      const relayId = `rel_${jobRow.id}__${randomId("r").slice(2, 8)}`;
+      const relayState = {
+        relayId,
+        status: "queued",
+        stageLabel: `Queued for Telegram (${checked.valid.length} recipient${checked.valid.length === 1 ? "" : "s"})...`,
+        progressPct: 0,
+        speedText: null,
+        etaSec: null,
+        recipients: checked.valid,
+        fileIds: isWholeJob ? void 0 : targetFiles.map((f) => f.id),
+        ghRunId: null,
+        ghRunUrl: null,
+        error: null,
+        startedAt: ts,
+        updatedAt: ts,
+        completedAt: null
+      };
+      const relayFilesPayload = httpFiles.map((f) => ({
+        file_index: allFiles.findIndex((af) => af.id === f.id),
+        file_id: f.id,
+        file_name: f.file_name,
+        original_name: f.original_name || f.file_name,
+        url: f.url,
+        album_url: f.album_url || jobRow.album_url || null,
+        input_size_bytes: f.input_size_bytes ?? jobRow.input_size_bytes ?? null,
+        output_size_bytes: f.output_size_bytes ?? null,
+        duration_sec: f.duration_sec ?? jobRow.duration_sec ?? null,
+        part_index: f.part_index || 1,
+        part_total: f.part_total || 1,
+        destination: f.destination
+      }));
+      const hasPrevRow = await env.DB.prepare("SELECT 1 AS ok FROM job_previews WHERE job_id = ? LIMIT 1").bind(jobRow.id).first().catch(() => null);
+      const relayPayload = {
+        relay_mode: true,
+        parent_job_id: jobRow.id,
+        relay_id: relayId,
+        title: jobRow.title,
+        album_name: jobRow.album_name,
+        album_url: jobRow.album_url,
+        has_parent_preview: Boolean(hasPrevRow?.ok),
+        telegram_recipients: checked.valid,
+        files: relayFilesPayload
+      };
+      const encPayload = await encryptPayloadAesGcm(relayPayload, env.PAYLOAD_SECRET);
+      curCfg.telegramRelay = relayState;
+      await env.DB.batch([
+        env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(curCfg), ts, jobRow.id),
+        env.DB.prepare(
+          `INSERT OR REPLACE INTO job_payloads (id, kind, payload_enc, fetch_count, created_at)
+           VALUES (?, 'job', ?, 0, ?)`
+        ).bind(relayId, encPayload, ts)
+      ]);
+      try {
+        await dispatchCompressWorkflow(env, [relayId], 1);
+      } catch (err) {
+        curCfg.telegramRelay = {
+          ...relayState,
+          status: "failed",
+          stageLabel: "Failed to start runner",
+          error: err instanceof Error ? err.message : "GitHub Actions dispatch failed",
+          updatedAt: nowIso(),
+          completedAt: nowIso()
+        };
+        await env.DB.batch([
+          env.DB.prepare("UPDATE jobs SET config_json = ? WHERE id = ?").bind(JSON.stringify(curCfg), jobRow.id),
+          env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(relayId)
+        ]);
+        return errorJson(err instanceof Error ? err.message : "Failed to start Telegram relay runner", 502);
+      }
+      ctx.waitUntil(
+        logActivity(env, {
+          level: "info",
+          category: "telegram",
+          action: "telegram.relay_started",
+          message: `Started Bunkr \u2192 Telegram relay for "${jobRow.title.slice(0, 80)}" (${httpFiles.length} file${httpFiles.length === 1 ? "" : "s"}) \u2192 ${checked.valid.length} user(s)`,
+          entityId: jobRow.id
+        }).catch(() => {
+        })
+      );
+      return withCookie(
+        json({
+          ok: true,
+          mode: "relay",
+          relayId,
+          fileCount: httpFiles.length,
+          recipients: checked.valid
+        }),
+        slidingCookie
+      );
+    }
     const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
     if (mCancel && request.method === "POST") {
       const res = await cancelJobCleanly(env, mCancel[1], "web");
@@ -10260,6 +11270,82 @@ var onRequest = async (ctx) => {
       if (!body.id || !Number.isInteger(body.id)) return errorJson("Valid file ID is required");
       await bunkrDeleteFile(env, body.id);
       return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (path === "/api/bunkr/uploads/send-telegram" && request.method === "POST") {
+      const body = await readJsonBody(request);
+      const checked = await validateTelegramRecipients(env, body.recipients);
+      if (!checked.configured) return errorJson("Telegram bot is not configured yet.", 400);
+      if (!checked.valid.length) return errorJson("Select at least one Telegram recipient.", 400);
+      const fileUrl = String(body.url || "").trim();
+      const fileIdStr = body.fileId !== void 0 && body.fileId !== null ? String(body.fileId).trim() : "";
+      if (!/^https?:\/\//i.test(fileUrl) && !/^\d+$/.test(fileIdStr)) {
+        return errorJson("Valid Bunkr file URL or ID is required.");
+      }
+      const sourceUrl = /^https?:\/\//i.test(fileUrl) ? fileUrl : `https://dl.bunkr.cr/file/${fileIdStr}`;
+      const title = String(body.fileName || filenameFromUrl(sourceUrl) || "Bunkr File").trim().slice(0, 180);
+      const jobId = randomId("j");
+      const batchId = randomId("b");
+      const ts = nowIso();
+      const urlHash = await sha256Hex(sourceUrl);
+      const settings = await getAppSettings(env);
+      const cfg = {
+        ...BASE_ENCODER_CONFIG,
+        delivery: "telegram",
+        directRelay: true,
+        bunkrFileId: /^\d+$/.test(fileIdStr) ? fileIdStr : void 0,
+        telegramRecipients: checked.valid,
+        customName: title
+      };
+      const payload = {
+        job_id: jobId,
+        source_url: sourceUrl,
+        source_type: "bunkr",
+        title,
+        config: cfg,
+        delivery: "telegram",
+        telegram_recipients: checked.valid,
+        album_id: null,
+        album_name: body.albumName || null,
+        album_url: body.albumUrl || null,
+        bunkr_chunk_mb: settings.bunkrChunkMb || 50,
+        known_size_bytes: typeof body.sizeBytes === "number" && body.sizeBytes > 0 ? body.sizeBytes : null
+      };
+      const encPayload = await encryptPayloadAesGcm(payload, env.PAYLOAD_SECRET);
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
+           progress_pct, preset_id, preset_name, config_json, album_name, album_url, destination,
+           input_size_bytes, total_files_count, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'bunkr', 'queued', 'Queued for Telegram...', 0, 'direct-send', 'Direct Send',
+                   ?, ?, ?, 'telegram', ?, 1, ?, ?)`
+        ).bind(
+          jobId,
+          batchId,
+          title,
+          sourceUrl,
+          urlHash,
+          JSON.stringify(cfg),
+          body.albumName || null,
+          body.albumUrl || null,
+          typeof body.sizeBytes === "number" && body.sizeBytes > 0 ? body.sizeBytes : null,
+          ts,
+          ts
+        ),
+        env.DB.prepare(
+          `INSERT INTO job_payloads (id, kind, payload_enc, fetch_count, created_at)
+           VALUES (?, 'job', ?, 0, ?)`
+        ).bind(jobId, encPayload, ts)
+      ]);
+      try {
+        await dispatchCompressWorkflow(env, [jobId], 1);
+      } catch (err) {
+        await env.DB.batch([
+          env.DB.prepare("UPDATE jobs SET status = 'failed', stage_label = 'Failed', error_message = ?, updated_at = ? WHERE id = ?").bind(err instanceof Error ? err.message : "Dispatch failed", nowIso(), jobId),
+          env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId)
+        ]);
+        return errorJson(err instanceof Error ? err.message : "Failed to start Telegram send runner", 502);
+      }
+      return withCookie(json({ ok: true, jobId, recipients: checked.valid }), slidingCookie);
     }
     if (path === "/api/telegram/status" && request.method === "GET") {
       return withCookie(json({ ok: true, status: await getTelegramBotStatus(env, request.url) }), slidingCookie);

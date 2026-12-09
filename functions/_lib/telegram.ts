@@ -4146,6 +4146,127 @@ export async function sendTelegramTestPing(env: Env): Promise<{ ok: boolean; err
   return res.ok ? { ok: true } : { ok: false, error: res.description || 'Failed to send test message' };
 }
 
+export interface TelegramCopyGroup {
+  fromChatId: string;
+  messageIds: number[];
+  bunkrUrl?: string | null;
+  albumUrl?: string | null;
+}
+
+export async function copyTelegramMessagesToRecipients(
+  env: Env,
+  groups: TelegramCopyGroup[],
+  recipientIds: string[],
+): Promise<{
+  ok: boolean;
+  deliveredChatIds: string[];
+  failedRecipients: Record<string, string>;
+  sourceMissing: boolean;
+}> {
+  const { botToken } = await resolveTelegramCreds(env);
+  if (!botToken) {
+    return {
+      ok: false,
+      deliveredChatIds: [],
+      failedRecipients: Object.fromEntries(recipientIds.map((r) => [r, 'Bot token not configured'])),
+      sourceMissing: false,
+    };
+  }
+
+  const delivered: string[] = [];
+  const failed: Record<string, string> = {};
+  let sourceMissing = false;
+
+  const isSourceMissingErr = (desc: string) => {
+    const low = desc.toLowerCase();
+    return (
+      low.includes('message to copy not found') ||
+      low.includes('message_id_invalid') ||
+      low.includes('message_ids_empty') ||
+      low.includes('messages not found')
+    );
+  };
+
+  for (const rawRec of recipientIds) {
+    const recId = String(rawRec || '').trim();
+    if (!/^\d{5,16}$/.test(recId)) continue;
+    let recFailedReason = '';
+
+    for (const grp of groups) {
+      const mids = Array.from(new Set(grp.messageIds.map((m) => Number(m)).filter((m) => Number.isInteger(m) && m > 0))).sort(
+        (a, b) => a - b,
+      );
+      if (!mids.length || !grp.fromChatId) continue;
+
+      if (mids.length > 1) {
+        const res = await tgApi<Array<{ message_id: number }>>(botToken, 'copyMessages', {
+          chat_id: recId,
+          from_chat_id: grp.fromChatId,
+          message_ids: mids,
+        });
+        if (!res.ok) {
+          const desc = res.description || 'copyMessages failed';
+          if (isSourceMissingErr(desc)) {
+            sourceMissing = true;
+            recFailedReason = desc;
+            break;
+          }
+          // Non-permanent fallback: copy individual messages sequentially
+          let seqOk = true;
+          for (const mid of mids) {
+            const sr = await tgApi<{ message_id: number }>(botToken, 'copyMessage', {
+              chat_id: recId,
+              from_chat_id: grp.fromChatId,
+              message_id: mid,
+            });
+            if (!sr.ok) {
+              const sDesc = sr.description || desc;
+              if (isSourceMissingErr(sDesc)) sourceMissing = true;
+              recFailedReason = sDesc;
+              seqOk = false;
+              break;
+            }
+          }
+          if (!seqOk) break;
+        }
+      } else {
+        const buttons: Array<{ text: string; url: string }> = [];
+        if (grp.bunkrUrl && /^https?:\/\//i.test(grp.bunkrUrl)) buttons.push({ text: '🔗 Open on Bunkr', url: grp.bunkrUrl });
+        if (grp.albumUrl && /^https?:\/\//i.test(grp.albumUrl)) buttons.push({ text: '📂 Bunkr Album', url: grp.albumUrl });
+        const payload: Record<string, unknown> = {
+          chat_id: recId,
+          from_chat_id: grp.fromChatId,
+          message_id: mids[0],
+        };
+        if (buttons.length > 0) {
+          payload.reply_markup = { inline_keyboard: [buttons] };
+        }
+        const res = await tgApi<{ message_id: number }>(botToken, 'copyMessage', payload);
+        if (!res.ok) {
+          const desc = res.description || 'copyMessage failed';
+          if (isSourceMissingErr(desc)) sourceMissing = true;
+          recFailedReason = desc;
+          break;
+        }
+      }
+    }
+
+    if (recFailedReason) {
+      failed[recId] = recFailedReason;
+      if (sourceMissing) break;
+    } else {
+      delivered.push(recId);
+    }
+  }
+
+  return {
+    ok: delivered.length > 0 && !sourceMissing,
+    deliveredChatIds: delivered,
+    failedRecipients: failed,
+    sourceMissing,
+  };
+}
+
 export async function reassignSingleJobAlbum(
   env: Env,
   jobId: string,

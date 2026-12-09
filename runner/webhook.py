@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import random
 import time
@@ -113,13 +114,41 @@ class WebhookClient:
                         if data.get("status") == "cancelled":
                             self.cancelled = True
                             raise JobCancelledError("Cancelled by user")
+                        raw_recs = data.get("telegram_recipients")
+                        tg_recs = (
+                            [str(r).strip() for r in raw_recs if str(r).strip().isdigit()]
+                            if isinstance(raw_recs, list)
+                            else None
+                        )
+                        dlv = data.get("delivery")
                         return {
                             "album_id": str(data["album_id"]).strip() if data.get("album_id") not in (None, "") else None,
                             "album_name": str(data["album_name"]) if data.get("album_name") else None,
                             "album_url": str(data["album_url"]) if data.get("album_url") else None,
+                            "delivery": str(dlv) if dlv in ("bunkr", "telegram", "both") else None,
+                            "telegram_recipients": tg_recs,
                         }
             except JobCancelledError:
                 raise
+            except Exception:
+                time.sleep(1.5 * attempt)
+        return None
+
+    def fetch_job_preview(self, parent_job_id: str) -> tuple[bytes, str] | None:
+        """Fetch saved 12-frame collage preview from D1 for relay jobs (e.g. .zip packs)."""
+        path = f"/api/webhook/preview/{parent_job_id}"
+        url = f"{self.base_url}{path}"
+        for attempt in range(1, 3):
+            try:
+                headers = self._signed_headers("GET", path, b"")
+                resp = self._session.get(url, headers=headers, timeout=25)
+                if resp.status_code == 404:
+                    return None
+                if resp.status_code == 200:
+                    data = resp.json()
+                    b64 = data.get("full_b64")
+                    if b64:
+                        return base64.b64decode(b64), str(data.get("mime_type") or "image/webp")
             except Exception:
                 time.sleep(1.5 * attempt)
         return None

@@ -294,6 +294,63 @@ export const api = {
       },
     ),
 
+  sendJobToTelegram: (
+    id: string,
+    payload: { recipients: string[]; fileIds?: string[]; replaceRecipients?: boolean },
+  ) =>
+    req<{
+      ok: boolean;
+      mode: 'live_sync' | 'instant' | 'relay';
+      status?: string;
+      destination?: DeliveryMode;
+      recipients?: string[];
+      deliveredCount?: number;
+      deliveredChatIds?: string[];
+      failedRecipients?: Record<string, string>;
+      relayId?: string;
+      fileCount?: number;
+    }>(`/api/jobs/${encodeURIComponent(id)}/send-telegram`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  cancelJobTelegramRelay: (id: string) =>
+    req<{ ok: boolean; ghCancelled?: boolean; alreadyStopped?: boolean }>(
+      `/api/jobs/${encodeURIComponent(id)}/send-telegram/cancel`,
+      { method: 'POST' },
+    ),
+
+  dismissJobTelegramRelay: (id: string) =>
+    req<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}/send-telegram/dismiss`, {
+      method: 'POST',
+    }),
+
+  bulkSendJobsToTelegram: (jobIds: string[], recipients: string[]) =>
+    req<{
+      ok: boolean;
+      updatedIds: string[];
+      uploadingIds: string[];
+      skippedIds: string[];
+      recipients: string[];
+    }>('/api/jobs/bulk-send-telegram', {
+      method: 'POST',
+      body: JSON.stringify({ jobIds, recipients }),
+    }),
+
+  sendVaultFileToTelegram: (payload: {
+    fileId?: number | string;
+    url: string;
+    fileName?: string;
+    sizeBytes?: number;
+    albumName?: string | null;
+    albumUrl?: string | null;
+    recipients: string[];
+  }) =>
+    req<{ ok: boolean; jobId: string; recipients: string[] }>('/api/bunkr/uploads/send-telegram', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   jobPreviewUrl: (id: string, size: 'thumb' | 'full' = 'thumb') =>
     `/api/jobs/${encodeURIComponent(id)}/preview?size=${size}`,
 

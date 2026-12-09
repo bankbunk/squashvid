@@ -37,6 +37,7 @@ interface TelegramRecipientChecklistProps {
   selectedIds: string[];
   onChange: (next: string[]) => void;
   originSenderIds?: string[];
+  sentRecipientIds?: string[];
   disabled?: boolean;
   autoFocusFirst?: boolean;
   onOpenSettings?: () => void;
@@ -47,12 +48,14 @@ export function TelegramRecipientChecklist({
   selectedIds,
   onChange,
   originSenderIds,
+  sentRecipientIds,
   disabled = false,
   autoFocusFirst = false,
   onOpenSettings,
 }: TelegramRecipientChecklistProps) {
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const originSet = useMemo(() => new Set(originSenderIds || []), [originSenderIds]);
+  const sentSet = useMemo(() => new Set(sentRecipientIds || []), [sentRecipientIds]);
   const validIds = useMemo(() => new Set(recipients.map((r) => r.id)), [recipients]);
 
   const lastValid = useMemo(() => {
@@ -172,6 +175,9 @@ export function TelegramRecipientChecklist({
                   <span className="tg-rec-name">{display}</span>
                   {u.isOwner ? <span className="badge green">owner</span> : null}
                   {originSet.has(u.id) ? <span className="badge cyan">sender</span> : null}
+                  {sentSet.has(u.id) ? (
+                    <span className="badge" title="Already delivered to this account">sent</span>
+                  ) : null}
                 </div>
                 <div className="tg-rec-sub mono">{subParts.join(' · ')}</div>
               </div>
@@ -189,10 +195,14 @@ export function TelegramRecipientChecklist({
 interface TelegramRecipientModalProps {
   open: boolean;
   delivery: DeliveryMode;
+  titleOverride?: string;
+  noteText?: string;
   summaryText?: string;
   confirmVerb?: string;
   recipients: TelegramRecipientOption[];
   originSenderIds?: string[];
+  sentRecipientIds?: string[];
+  initialSelectedIds?: string[];
   submitting?: boolean;
   refreshing?: boolean;
   onRefreshRecipients?: () => void;
@@ -204,10 +214,14 @@ interface TelegramRecipientModalProps {
 export function TelegramRecipientModal({
   open,
   delivery,
+  titleOverride,
+  noteText,
   summaryText,
   confirmVerb = 'Start & Send',
   recipients,
   originSenderIds,
+  sentRecipientIds,
+  initialSelectedIds,
   submitting = false,
   refreshing = false,
   onRefreshRecipients,
@@ -217,10 +231,12 @@ export function TelegramRecipientModal({
 }: TelegramRecipientModalProps) {
   const [selected, setSelected] = useState<string[]>([]);
 
-  // Reset to empty whenever modal opens so every Telegram send is explicit and never defaults to owner
+  // Reset to empty (or explicit initialSelectedIds when editing an active job's recipients) on open
   useEffect(() => {
-    if (open) setSelected([]);
-  }, [open]);
+    if (open) {
+      setSelected(Array.isArray(initialSelectedIds) && initialSelectedIds.length > 0 ? [...initialSelectedIds] : []);
+    }
+  }, [open, initialSelectedIds]);
 
   const selectedNames = useMemo(
     () =>
@@ -247,7 +263,7 @@ export function TelegramRecipientModal({
       onClose={() => {
         if (!submitting) onClose();
       }}
-      title={`Send to Telegram (${destLabel})`}
+      title={titleOverride || `Send to Telegram (${destLabel})`}
       footer={
         <>
           {onRefreshRecipients ? (
@@ -292,7 +308,8 @@ export function TelegramRecipientModal({
         <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.45 }}>
           {summaryText ? <strong style={{ color: 'var(--text-1)' }}>{summaryText}</strong> : null}
           {summaryText ? ' · ' : null}
-          Pick one or more Telegram accounts to receive the output. Uploads once and copies instantly to everyone selected (no forwarded header).
+          {noteText ||
+            'Pick one or more Telegram accounts to receive the output. Uploads once and copies instantly to everyone selected (no forwarded header).'}
         </div>
 
         <TelegramRecipientChecklist
@@ -300,6 +317,7 @@ export function TelegramRecipientModal({
           selectedIds={selected}
           onChange={setSelected}
           originSenderIds={originSenderIds}
+          sentRecipientIds={sentRecipientIds}
           disabled={submitting}
           autoFocusFirst={open && recipients.length > 0}
           onOpenSettings={

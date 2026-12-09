@@ -7,24 +7,39 @@ import {
   FolderPlus,
   Loader2,
   RefreshCw,
+  Send,
   Trash2,
   ChevronLeft,
   ChevronRight,
   HardDrive,
 } from 'lucide-react';
-import type { BunkrAlbum, BunkrUploadFile } from '@shared/types.ts';
+import type { BunkrAlbum, BunkrUploadFile, TelegramRecipientOption } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 import { copyToClipboard, fmtBytes, fmtUnixTime } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
+import { TelegramRecipientModal } from './TelegramRecipientModal.tsx';
 
 interface VaultViewProps {
   albums: BunkrAlbum[];
   albumsLoading?: boolean;
   onRefreshAlbums: () => Promise<void>;
+  telegramRecipients?: TelegramRecipientOption[];
+  onRefreshTelegramRecipients?: () => Promise<void>;
+  onOpenSettings?: () => void;
+  onSentToTelegram?: () => void;
   notify: (msg: string, type?: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
-export function VaultView({ albums, albumsLoading = false, onRefreshAlbums, notify }: VaultViewProps) {
+export function VaultView({
+  albums,
+  albumsLoading = false,
+  onRefreshAlbums,
+  telegramRecipients = [],
+  onRefreshTelegramRecipients,
+  onOpenSettings,
+  onSentToTelegram,
+  notify,
+}: VaultViewProps) {
   const [files, setFiles] = useState<BunkrUploadFile[]>([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(0);
@@ -39,6 +54,9 @@ export function VaultView({ albums, albumsLoading = false, onRefreshAlbums, noti
 
   const [deleteTarget, setDeleteTarget] = useState<BunkrUploadFile | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [tgTarget, setTgTarget] = useState<BunkrUploadFile | null>(null);
+  const [sendingTg, setSendingTg] = useState(false);
+  const [refreshingTgRecs, setRefreshingTgRecs] = useState(false);
 
   const loadUploads = useCallback(async (p: number) => {
     setLoading(true);
@@ -95,6 +113,33 @@ export function VaultView({ albums, albumsLoading = false, onRefreshAlbums, noti
       notify(err instanceof Error ? err.message : 'Delete failed on Bunkr', 'err');
     } finally {
       setDeleting(false);
+    }
+  }
+
+  async function confirmSendVaultToTelegram(recipientIds: string[]) {
+    if (!tgTarget) return;
+    setSendingTg(true);
+    try {
+      const alb = tgTarget.albumid ? albumById.get(tgTarget.albumid) : undefined;
+      await api.sendVaultFileToTelegram({
+        fileId: tgTarget.id,
+        url: tgTarget.url,
+        fileName: tgTarget.original || tgTarget.name,
+        sizeBytes: tgTarget.size,
+        albumName: alb?.name || null,
+        albumUrl: alb?.url || null,
+        recipients: recipientIds,
+      });
+      notify(
+        `Queued "${(tgTarget.original || tgTarget.name).slice(0, 50)}" → Telegram (${recipientIds.length} user${recipientIds.length === 1 ? '' : 's'})`,
+        'ok',
+      );
+      setTgTarget(null);
+      onSentToTelegram?.();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to send file to Telegram', 'err');
+    } finally {
+      setSendingTg(false);
     }
   }
 
@@ -297,11 +342,31 @@ export function VaultView({ albums, albumsLoading = false, onRefreshAlbums, noti
                         </td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                           <div className="row" style={{ justifyContent: 'flex-end', gap: 5 }}>
-                            <button type="button" className="btn btn-xs" onClick={() => void handleCopy(key, f.url)}>
-                              {copiedId === key ? <Check size={11} /> : <Copy size={11} />}
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              aria-label={`Send to Telegram: ${f.original || f.name}`}
+                              title="Send this Bunkr file to Telegram (no re-encoding)"
+                              onClick={() => setTgTarget(f)}
+                            >
+                              <Send size={10} aria-hidden="true" />
                             </button>
-                            <a href={f.url} target="_blank" rel="noreferrer" className="btn btn-xs">
-                              <ExternalLink size={10} />
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              aria-label={`Copy link: ${f.original || f.name}`}
+                              onClick={() => void handleCopy(key, f.url)}
+                            >
+                              {copiedId === key ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+                            </button>
+                            <a
+                              href={f.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="btn btn-xs"
+                              aria-label={`Open ${f.original || f.name}`}
+                            >
+                              <ExternalLink size={10} aria-hidden="true" />
                             </a>
                             {f.id ? (
                               <button
@@ -397,6 +462,29 @@ export function VaultView({ albums, albumsLoading = false, onRefreshAlbums, noti
           <span>List publicly on bunkr-albums.io (leave off for unlisted accessible link)</span>
         </label>
       </Modal>
+
+      <TelegramRecipientModal
+        open={Boolean(tgTarget)}
+        delivery="telegram"
+        titleOverride="Send Bunkr File to Telegram"
+        noteText="Fetches directly from Bunkr with zero re-encoding, attaches a 12-frame contact sheet for videos, and sends to everyone selected."
+        summaryText={tgTarget ? `${tgTarget.original || tgTarget.name} (${fmtBytes(tgTarget.size)})` : undefined}
+        confirmVerb="Send"
+        recipients={telegramRecipients}
+        submitting={sendingTg}
+        refreshing={refreshingTgRecs}
+        onRefreshRecipients={
+          onRefreshTelegramRecipients
+            ? () => {
+                setRefreshingTgRecs(true);
+                void onRefreshTelegramRecipients().finally(() => setRefreshingTgRecs(false));
+              }
+            : undefined
+        }
+        onOpenSettings={onOpenSettings}
+        onClose={() => setTgTarget(null)}
+        onConfirm={(ids) => void confirmSendVaultToTelegram(ids)}
+      />
 
       {/* Delete File Confirmation Modal */}
       <Modal

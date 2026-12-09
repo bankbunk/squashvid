@@ -23,6 +23,7 @@ import {
   bunkrListUploads,
 } from '../_lib/bunkr.ts';
 import {
+  cancelWorkflowRun,
   deleteReleaseByTag,
   deleteWorkflowRun,
   dispatchCompressWorkflow,
@@ -50,6 +51,7 @@ import { classifySourceUrl, filenameFromUrl, runPreflightForUrl } from '../_lib/
 import {
   addTelegramAllowedUser,
   clearTelegramInbox,
+  copyTelegramMessagesToRecipients,
   deleteTelegramWebhook,
   dispatchTelegramInbox,
   getTelegramAuthConfig,
@@ -106,8 +108,65 @@ import type {
   JobFileRecord,
   PresetDefinition,
   SourceType,
+  TelegramDeliveredMessageRef,
+  TelegramRelayState,
   TorrentFileHistoryItem,
 } from '../../shared/types.ts';
+
+function parseRelayParentId(id: string): string | null {
+  const m = String(id || '').match(/^rel_([A-Za-z0-9_-]+)__[A-Za-z0-9_-]+$/);
+  return m ? m[1] : null;
+}
+
+function mergeUniqueRecipientIds(...lists: Array<string[] | undefined | null>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const id = String(raw || '').trim();
+      if (/^\d{5,16}$/.test(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeDeliveredMsgRefs(raw: unknown): TelegramDeliveredMessageRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TelegramDeliveredMessageRef[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const chatId = String(obj.chatId ?? obj.chat_id ?? '').trim();
+    const rawMids = obj.messageIds ?? obj.message_ids;
+    const mids = Array.isArray(rawMids)
+      ? Array.from(new Set(rawMids.map((m) => Number(m)).filter((m) => Number.isInteger(m) && m > 0))).sort((a, b) => a - b)
+      : [];
+    if (!/^\d{5,16}$/.test(chatId) || mids.length === 0) continue;
+    out.push({
+      fileIndex: Number(obj.fileIndex ?? obj.file_index ?? out.length),
+      fileName: String(obj.fileName ?? obj.file_name ?? `file_${out.length + 1}`),
+      chatId,
+      messageIds: mids,
+      fileUrl: obj.fileUrl ? String(obj.fileUrl) : obj.file_url ? String(obj.file_url) : null,
+    });
+  }
+  return out;
+}
+
+function mergeDeliveredMsgRefs(
+  existing: TelegramDeliveredMessageRef[] | undefined,
+  incoming: TelegramDeliveredMessageRef[],
+): TelegramDeliveredMessageRef[] {
+  const map = new Map<string, TelegramDeliveredMessageRef>();
+  const keyOf = (m: TelegramDeliveredMessageRef) => `${m.fileIndex}:${m.fileUrl || m.fileName}`;
+  for (const m of existing || []) map.set(keyOf(m), m);
+  for (const m of incoming) map.set(keyOf(m), m);
+  return Array.from(map.values()).sort((a, b) => a.fileIndex - b.fileIndex);
+}
 
 function expandSelectedIndexSet(expr?: string | null): Set<string> | null {
   if (!expr || expr === 'all') return null;
@@ -951,11 +1010,21 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
   const mPayload = path.match(/^\/api\/webhook\/payload\/(job|inspect)\/([A-Za-z0-9_-]+)$/);
   if (request.method === 'GET' && mPayload) {
     const [, kind, id] = mPayload;
+    const relayParent = kind === 'job' ? parseRelayParentId(id) : null;
+    if (relayParent) {
+      const pJob = await env.DB.prepare('SELECT config_json FROM jobs WHERE id = ?')
+        .bind(relayParent)
+        .first<{ config_json: string }>();
+      const pCfg = safeJsonParse<Partial<EncoderConfig>>(pJob?.config_json, {});
+      if (pCfg.telegramRelay?.relayId === id && pCfg.telegramRelay.status === 'cancelled') {
+        return json({ ok: true, cancelled: true });
+      }
+    }
     const row = await env.DB.prepare('SELECT payload_enc, fetch_count FROM job_payloads WHERE id = ? AND kind = ?')
       .bind(id, kind)
       .first<{ payload_enc: string; fetch_count: number }>();
     if (!row) {
-      if (kind === 'job') {
+      if (kind === 'job' && !relayParent) {
         const jRow = await env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(id).first<{ status: string }>();
         if (jRow?.status === 'cancelled') {
           return json({ ok: true, cancelled: true });
@@ -968,20 +1037,67 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     return json({ ok: true, payload: row.payload_enc });
   }
 
-  // GET /api/webhook/destination/:id (runner checks latest Bunkr album right before uploading)
+  // GET /api/webhook/destination/:id (runner syncs live Bunkr album & Telegram delivery/recipients right before & after upload)
   const mDest = path.match(/^\/api\/webhook\/destination\/([A-Za-z0-9_-]+)$/);
   if (request.method === 'GET' && mDest) {
-    const row = await env.DB.prepare('SELECT album_id, album_name, album_url, status FROM jobs WHERE id = ?')
-      .bind(mDest[1])
-      .first<{ album_id: string | null; album_name: string | null; album_url: string | null; status: string }>();
+    const destId = mDest[1];
+    const relayParent = parseRelayParentId(destId);
+    if (relayParent) {
+      const pJob = await env.DB.prepare('SELECT config_json FROM jobs WHERE id = ?')
+        .bind(relayParent)
+        .first<{ config_json: string }>();
+      if (!pJob) return errorJson('Job not found', 404);
+      const pCfg = safeJsonParse<Partial<EncoderConfig>>(pJob.config_json, {});
+      const isCancelled = pCfg.telegramRelay?.relayId === destId && pCfg.telegramRelay.status === 'cancelled';
+      return json({
+        ok: true,
+        album_id: null,
+        album_name: null,
+        album_url: null,
+        status: isCancelled ? 'cancelled' : 'uploading',
+      });
+    }
+    const row = await env.DB.prepare(
+      'SELECT album_id, album_name, album_url, status, destination, config_json FROM jobs WHERE id = ?',
+    )
+      .bind(destId)
+      .first<{
+        album_id: string | null;
+        album_name: string | null;
+        album_url: string | null;
+        status: string;
+        destination: string | null;
+        config_json: string | null;
+      }>();
     if (!row) return errorJson('Job not found', 404);
+    const cfg = safeJsonParse<Partial<EncoderConfig>>(row.config_json, {});
+    const effDelivery: DeliveryMode =
+      row.destination === 'telegram' || row.destination === 'both'
+        ? row.destination
+        : cfg.delivery === 'telegram' || cfg.delivery === 'both'
+          ? cfg.delivery
+          : 'bunkr';
+    const tgRecs = mergeUniqueRecipientIds(cfg.telegramRecipients);
     return json({
       ok: true,
       album_id: row.album_id ?? null,
       album_name: row.album_name ?? null,
       album_url: row.album_url ?? null,
       status: row.status,
+      delivery: effDelivery,
+      telegram_recipients: tgRecs,
     });
+  }
+
+  // GET /api/webhook/preview/:id (relay runner fetches parent job's saved 12-frame collage for .zip packs)
+  const mPrevHook = path.match(/^\/api\/webhook\/preview\/([A-Za-z0-9_-]+)$/);
+  if (request.method === 'GET' && mPrevHook) {
+    await ensurePreviewTable(env);
+    const pRow = await env.DB.prepare('SELECT mime_type, full_b64 FROM job_previews WHERE job_id = ?')
+      .bind(mPrevHook[1])
+      .first<{ mime_type: string; full_b64: string }>();
+    if (!pRow?.full_b64) return errorJson('Preview not found', 404);
+    return json({ ok: true, mime_type: pRow.mime_type || 'image/webp', full_b64: pRow.full_b64 });
   }
 
   // GET /api/webhook/torrent/:id
@@ -1036,6 +1152,38 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     const d = JSON.parse(td.decode(bodyBytes) || '{}') as Record<string, unknown>;
     const jobId = String(d.job_id || '');
     if (!jobId) return errorJson('Missing job_id');
+
+    const relayParent = parseRelayParentId(jobId);
+    if (relayParent) {
+      const pRow = await env.DB.prepare('SELECT config_json FROM jobs WHERE id = ?')
+        .bind(relayParent)
+        .first<{ config_json: string }>();
+      if (!pRow) return json({ ok: true, cancelled: true });
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(pRow.config_json, {}) };
+      const curRel = pCfg.telegramRelay;
+      if (!curRel || curRel.relayId !== jobId) {
+        return json({ ok: true, cancelled: false });
+      }
+      if (curRel.status === 'cancelled') {
+        return json({ ok: true, cancelled: true });
+      }
+      const ts = nowIso();
+      pCfg.telegramRelay = {
+        ...curRel,
+        status: 'running',
+        stageLabel: String(d.stage_label || curRel.stageLabel || 'Sending to Telegram...'),
+        progressPct: typeof d.progress_pct === 'number' ? d.progress_pct : curRel.progressPct,
+        speedText: d.speed_text === null ? null : d.speed_text !== undefined ? String(d.speed_text) : curRel.speedText,
+        etaSec: d.eta_sec === null ? null : typeof d.eta_sec === 'number' ? d.eta_sec : curRel.etaSec,
+        ghRunId: typeof d.gh_run_id === 'number' ? d.gh_run_id : curRel.ghRunId,
+        ghRunUrl: typeof d.gh_run_url === 'string' ? d.gh_run_url : curRel.ghRunUrl,
+        updatedAt: ts,
+      };
+      await env.DB.prepare('UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(pCfg), ts, relayParent)
+        .run();
+      return json({ ok: true, cancelled: false });
+    }
 
     const sets: string[] = ['updated_at = ?'];
     const vals: unknown[] = [nowIso()];
@@ -1095,6 +1243,70 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     const d = JSON.parse(td.decode(bodyBytes) || '{}') as Record<string, unknown>;
     const jobId = String(d.job_id || '');
     if (!jobId) return errorJson('Missing job_id');
+
+    const relayParent = parseRelayParentId(jobId);
+    if (relayParent) {
+      const status: 'completed' | 'failed' = d.status === 'completed' ? 'completed' : 'failed';
+      const ts = nowIso();
+      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId).run();
+      const pRow = await env.DB.prepare('SELECT id, title, destination, config_json FROM jobs WHERE id = ?')
+        .bind(relayParent)
+        .first<{ id: string; title: string; destination: string; config_json: string }>();
+      if (!pRow) return json({ ok: true });
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(pRow.config_json, {}) };
+      const curRel = pCfg.telegramRelay;
+      const incomingMsgs = normalizeDeliveredMsgRefs(d.telegram_delivered_msgs);
+      const deliveredRecs = mergeUniqueRecipientIds(
+        Array.isArray(d.delivered_recipients) ? (d.delivered_recipients as string[]) : null,
+        status === 'completed' ? curRel?.recipients : null,
+      );
+      if (incomingMsgs.length > 0) {
+        pCfg.telegramDeliveredMsgs = mergeDeliveredMsgRefs(pCfg.telegramDeliveredMsgs, incomingMsgs);
+      }
+      let nextDest = pRow.destination;
+      const isWholeJob = !curRel?.fileIds || curRel.fileIds.length === 0;
+      if (status === 'completed' && deliveredRecs.length > 0) {
+        pCfg.telegramRecipients = mergeUniqueRecipientIds(pCfg.telegramRecipients, deliveredRecs);
+        if (isWholeJob) {
+          pCfg.telegramSentRecipients = mergeUniqueRecipientIds(pCfg.telegramSentRecipients, deliveredRecs);
+          if (nextDest === 'bunkr') {
+            nextDest = 'both';
+            pCfg.delivery = 'both';
+          }
+        }
+      }
+      if (curRel && curRel.relayId === jobId) {
+        pCfg.telegramRelay = {
+          ...curRel,
+          status: curRel.status === 'cancelled' ? 'cancelled' : status,
+          stageLabel: String(d.stage_label || (status === 'completed' ? 'Sent to Telegram' : 'Telegram send failed')),
+          progressPct: status === 'completed' ? 100 : curRel.progressPct,
+          speedText: null,
+          etaSec: null,
+          ghRunId: typeof d.gh_run_id === 'number' ? d.gh_run_id : curRel.ghRunId,
+          ghRunUrl: typeof d.gh_run_url === 'string' ? d.gh_run_url : curRel.ghRunUrl,
+          error: d.error_message ? String(d.error_message).slice(0, 600) : null,
+          updatedAt: ts,
+          completedAt: ts,
+        };
+      }
+      await env.DB.prepare('UPDATE jobs SET config_json = ?, destination = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(pCfg), nextDest, ts, relayParent)
+        .run();
+      ctx.waitUntil(
+        logActivity(env, {
+          level: status === 'completed' ? 'ok' : 'err',
+          category: 'telegram',
+          action: status === 'completed' ? 'telegram.relay_completed' : 'telegram.relay_failed',
+          message:
+            status === 'completed'
+              ? `Sent "${pRow.title.slice(0, 80)}" to ${deliveredRecs.length} Telegram recipient(s)`
+              : `Failed sending "${pRow.title.slice(0, 80)}" to Telegram: ${String(d.error_message || 'error').slice(0, 160)}`,
+          entityId: relayParent,
+        }).catch(() => {}),
+      );
+      return json({ ok: true });
+    }
 
     const status = d.status === 'completed' ? 'completed' : 'failed';
     const ts = nowIso();
@@ -1209,6 +1421,26 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
         config_json: string | null;
       }>();
     const jobCfg = safeJsonParse<Partial<EncoderConfig>>(jobRow?.config_json, {});
+    // Persist delivered Telegram message IDs & confirmed recipients so future re-sends use instant zero-runner copyMessages
+    const deliveredMsgs = normalizeDeliveredMsgRefs(d.telegram_delivered_msgs);
+    const deliveredRecs = mergeUniqueRecipientIds(
+      Array.isArray(d.delivered_recipients) ? (d.delivered_recipients as string[]) : null,
+    );
+    if (status === 'completed' && (deliveredMsgs.length > 0 || deliveredRecs.length > 0)) {
+      const mergedCfg: Partial<EncoderConfig> = { ...jobCfg };
+      if (deliveredMsgs.length > 0) {
+        mergedCfg.telegramDeliveredMsgs = mergeDeliveredMsgRefs(jobCfg.telegramDeliveredMsgs, deliveredMsgs);
+      }
+      if (deliveredRecs.length > 0) {
+        mergedCfg.telegramRecipients = mergeUniqueRecipientIds(jobCfg.telegramRecipients, deliveredRecs);
+        if (d.telegram_delivered === true) {
+          mergedCfg.telegramSentRecipients = mergeUniqueRecipientIds(jobCfg.telegramSentRecipients, deliveredRecs);
+        }
+      }
+      await env.DB.prepare('UPDATE jobs SET config_json = ? WHERE id = ?')
+        .bind(JSON.stringify(mergedCfg), jobId)
+        .run();
+    }
     const targetChatId = jobCfg.tgMeta?.chatId ? String(jobCfg.tgMeta.chatId).trim() : null;
     const targetChatIds =
       Array.isArray(jobCfg.telegramRecipients) && jobCfg.telegramRecipients.length > 0
@@ -1308,11 +1540,22 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     const supportsPool = d.supports_pool === true;
     const hasLocalSession = d.has_local_session === true;
 
-    // On acquire, fast-exit if this job was cancelled in the UI/bot while waiting for a slot
+    // On acquire, fast-exit if this job (or in-place relay) was cancelled in the UI/bot while waiting for a slot
     if (action === 'acquire') {
-      const jrow = await env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(jid).first<{ status: string }>();
-      if (jrow?.status === 'cancelled') {
-        return json({ ok: true, acquired: false, cancelled: true, retryAfterSec: 0 });
+      const relayParent = parseRelayParentId(jid);
+      if (relayParent) {
+        const prow = await env.DB.prepare('SELECT config_json FROM jobs WHERE id = ?')
+          .bind(relayParent)
+          .first<{ config_json: string }>();
+        const pcfg = safeJsonParse<Partial<EncoderConfig>>(prow?.config_json, {});
+        if (pcfg.telegramRelay?.relayId === jid && pcfg.telegramRelay.status === 'cancelled') {
+          return json({ ok: true, acquired: false, cancelled: true, retryAfterSec: 0 });
+        }
+      } else {
+        const jrow = await env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(jid).first<{ status: string }>();
+        if (jrow?.status === 'cancelled') {
+          return json({ ok: true, acquired: false, cancelled: true, retryAfterSec: 0 });
+        }
       }
     }
 
@@ -3358,6 +3601,399 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       return withCookie(json({ ok: true, delivery: nextDest, status: row.status }), slidingCookie);
     }
 
+    // Bulk-add Telegram delivery/recipients to multiple active jobs (live-synced before/after Bunkr upload)
+    if (path === '/api/jobs/bulk-send-telegram' && request.method === 'POST') {
+      const body = await readJsonBody<{ jobIds?: string[]; recipients?: string[] }>(request);
+      const jobIds = Array.isArray(body.jobIds)
+        ? Array.from(new Set(body.jobIds.map((x) => String(x || '').trim()).filter((x) => /^[A-Za-z0-9_-]{4,64}$/.test(x))))
+        : [];
+      if (!jobIds.length) return errorJson('Select at least one active job.');
+      const checked = await validateTelegramRecipients(env, body.recipients);
+      if (!checked.configured) return errorJson('Telegram bot is not configured yet.', 400);
+      if (!checked.valid.length) return errorJson('Select at least one Telegram recipient.', 400);
+
+      const ts = nowIso();
+      const updatedIds: string[] = [];
+      const uploadingIds: string[] = [];
+      const skippedIds: string[] = [];
+
+      for (const jid of jobIds) {
+        const row = await env.DB.prepare('SELECT id, status, destination, config_json FROM jobs WHERE id = ?')
+          .bind(jid)
+          .first<{ id: string; status: string; destination: string; config_json: string }>();
+        if (!row || ['completed', 'failed', 'cancelled'].includes(row.status)) {
+          skippedIds.push(jid);
+          continue;
+        }
+        const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(row.config_json, {}) };
+        const nextDest: DeliveryMode = row.destination === 'telegram' ? 'telegram' : 'both';
+        const mergedRecs = mergeUniqueRecipientIds(curCfg.telegramRecipients, checked.valid);
+        curCfg.delivery = nextDest;
+        curCfg.telegramRecipients = mergedRecs;
+        await env.DB.prepare(
+          `UPDATE jobs SET config_json = ?, destination = ?, updated_at = ?
+           WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`,
+        )
+          .bind(JSON.stringify(curCfg), nextDest, ts, jid)
+          .run();
+        updatedIds.push(jid);
+        if (row.status === 'uploading') uploadingIds.push(jid);
+
+        const pRow = await env.DB.prepare('SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = ?')
+          .bind(jid, 'job')
+          .first<{ payload_enc: string }>();
+        if (pRow?.payload_enc) {
+          try {
+            const dec = await decryptPayloadAesGcm<Record<string, unknown>>(pRow.payload_enc, env.PAYLOAD_SECRET);
+            const pCfg = (dec.config && typeof dec.config === 'object' ? dec.config : {}) as Record<string, unknown>;
+            pCfg.delivery = nextDest;
+            pCfg.telegramRecipients = mergedRecs;
+            dec.delivery = nextDest;
+            dec.telegram_recipients = mergedRecs;
+            dec.config = pCfg;
+            const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+            await env.DB.prepare('UPDATE job_payloads SET payload_enc = ? WHERE id = ?').bind(reEnc, jid).run();
+          } catch {
+            // Runner will sync via GET /api/webhook/destination/:id
+          }
+        }
+      }
+
+      return withCookie(json({ ok: true, updatedIds, uploadingIds, skippedIds, recipients: checked.valid }), slidingCookie);
+    }
+
+    // Cancel an active in-place Bunkr -> Telegram relay for a completed job
+    const mSendTgCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram\/cancel$/);
+    if (mSendTgCancel && request.method === 'POST') {
+      const row = await env.DB.prepare('SELECT id, config_json FROM jobs WHERE id = ?')
+        .bind(mSendTgCancel[1])
+        .first<{ id: string; config_json: string }>();
+      if (!row) return errorJson('Job not found', 404);
+      const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(row.config_json, {}) };
+      const rel = curCfg.telegramRelay;
+      if (!rel || !['queued', 'running'].includes(rel.status)) {
+        return withCookie(json({ ok: true, alreadyStopped: true }), slidingCookie);
+      }
+      const ts = nowIso();
+      curCfg.telegramRelay = {
+        ...rel,
+        status: 'cancelled',
+        stageLabel: 'Cancelled',
+        speedText: null,
+        etaSec: null,
+        updatedAt: ts,
+        completedAt: ts,
+      };
+      await env.DB.prepare('UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(curCfg), ts, row.id)
+        .run();
+      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(rel.relayId).run();
+      let ghCancelled = false;
+      if (rel.ghRunId) {
+        ghCancelled = await cancelWorkflowRun(env, rel.ghRunId).catch(() => false);
+      }
+      return withCookie(json({ ok: true, ghCancelled }), slidingCookie);
+    }
+
+    // Dismiss a finished/failed/cancelled in-place Telegram relay banner
+    const mSendTgDismiss = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram\/dismiss$/);
+    if (mSendTgDismiss && request.method === 'POST') {
+      const row = await env.DB.prepare('SELECT id, config_json FROM jobs WHERE id = ?')
+        .bind(mSendTgDismiss[1])
+        .first<{ id: string; config_json: string }>();
+      if (!row) return errorJson('Job not found', 404);
+      const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(row.config_json, {}) };
+      if (curCfg.telegramRelay && !['queued', 'running'].includes(curCfg.telegramRelay.status)) {
+        curCfg.telegramRelay = null;
+        await env.DB.prepare('UPDATE jobs SET config_json = ? WHERE id = ?')
+          .bind(JSON.stringify(curCfg), row.id)
+          .run();
+      }
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
+    // Unified Send to Telegram for any active OR completed job (live sync, instant copyMessages, or in-place Bunkr relay)
+    const mSendTg = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram$/);
+    if (mSendTg && request.method === 'POST') {
+      const body = await readJsonBody<{ recipients?: string[]; fileIds?: string[]; replaceRecipients?: boolean }>(request);
+      const checked = await validateTelegramRecipients(env, body.recipients);
+      if (!checked.configured) return errorJson('Telegram bot is not configured yet.', 400);
+      if (!checked.valid.length) return errorJson('Select at least one Telegram recipient.', 400);
+
+      const jobRow = await env.DB.prepare(
+        'SELECT id, title, status, destination, album_name, album_url, input_size_bytes, duration_sec, config_json FROM jobs WHERE id = ?',
+      )
+        .bind(mSendTg[1])
+        .first<{
+          id: string;
+          title: string;
+          status: string;
+          destination: string;
+          album_name: string | null;
+          album_url: string | null;
+          input_size_bytes: number | null;
+          duration_sec: number | null;
+          config_json: string;
+        }>();
+      if (!jobRow) return errorJson('Job not found', 404);
+      if (jobRow.status === 'failed' || jobRow.status === 'cancelled') {
+        return errorJson(`Cannot send a ${jobRow.status} job to Telegram — use Retry instead.`, 409);
+      }
+
+      const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(jobRow.config_json, {}) };
+      const ts = nowIso();
+
+      // PATH A: Active / running job -> live sync (zero extra runner!)
+      if (jobRow.status !== 'completed') {
+        const nextDest: DeliveryMode = jobRow.destination === 'telegram' ? 'telegram' : 'both';
+        const nextRecs = body.replaceRecipients
+          ? checked.valid
+          : mergeUniqueRecipientIds(curCfg.telegramRecipients, checked.valid);
+        curCfg.delivery = nextDest;
+        curCfg.telegramRecipients = nextRecs;
+        await env.DB.prepare(
+          `UPDATE jobs SET config_json = ?, destination = ?, updated_at = ?
+           WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`,
+        )
+          .bind(JSON.stringify(curCfg), nextDest, ts, jobRow.id)
+          .run();
+
+        const pRow = await env.DB.prepare('SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = ?')
+          .bind(jobRow.id, 'job')
+          .first<{ payload_enc: string }>();
+        if (pRow?.payload_enc) {
+          try {
+            const dec = await decryptPayloadAesGcm<Record<string, unknown>>(pRow.payload_enc, env.PAYLOAD_SECRET);
+            const pCfg = (dec.config && typeof dec.config === 'object' ? dec.config : {}) as Record<string, unknown>;
+            pCfg.delivery = nextDest;
+            pCfg.telegramRecipients = nextRecs;
+            dec.delivery = nextDest;
+            dec.telegram_recipients = nextRecs;
+            dec.config = pCfg;
+            const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+            await env.DB.prepare('UPDATE job_payloads SET payload_enc = ? WHERE id = ?').bind(reEnc, jobRow.id).run();
+          } catch {
+            // Runner will sync via GET /api/webhook/destination/:id before & after Bunkr upload
+          }
+        }
+        return withCookie(
+          json({
+            ok: true,
+            mode: 'live_sync',
+            status: jobRow.status,
+            destination: nextDest,
+            recipients: nextRecs,
+          }),
+          slidingCookie,
+        );
+      }
+
+      // Completed job: load output files
+      const { results: allFileRows } = await env.DB.prepare(
+        `SELECT id, job_id, file_name, original_name, input_size_bytes, output_size_bytes, duration_sec,
+                url, album_url, destination, part_index, part_total, skipped_reencode, created_at
+         FROM job_files WHERE job_id = ? ORDER BY rowid ASC`,
+      )
+        .bind(jobRow.id)
+        .all<JobFileRecord>();
+      const allFiles = allFileRows || [];
+      if (allFiles.length === 0) {
+        return errorJson('This completed job has no recorded output files to send.', 400);
+      }
+
+      const reqFileIds = Array.isArray(body.fileIds)
+        ? body.fileIds.map((x) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const targetFiles = reqFileIds.length > 0 ? allFiles.filter((f) => reqFileIds.includes(f.id)) : allFiles;
+      if (targetFiles.length === 0) {
+        return errorJson('Requested file(s) not found on this job.', 404);
+      }
+      const isWholeJob = targetFiles.length === allFiles.length;
+
+      // PATH B: Instant zero-runner copyMessages if we already have bot-owned chatId + messageIds for all target files!
+      const storedMsgs = normalizeDeliveredMsgRefs(curCfg.telegramDeliveredMsgs);
+      if (storedMsgs.length > 0) {
+        const matchedGroups: Array<{ fromChatId: string; messageIds: number[]; bunkrUrl?: string | null; albumUrl?: string | null }> = [];
+        for (const tf of targetFiles) {
+          const tfIdx = allFiles.findIndex((f) => f.id === tf.id);
+          const match =
+            storedMsgs.find((m) => m.fileIndex === tfIdx) ||
+            storedMsgs.find((m) => tf.url && m.fileUrl === tf.url) ||
+            storedMsgs.find((m) => m.fileName === tf.file_name);
+          if (!match) {
+            matchedGroups.length = 0;
+            break;
+          }
+          matchedGroups.push({
+            fromChatId: match.chatId,
+            messageIds: match.messageIds,
+            bunkrUrl: /^https?:\/\//i.test(tf.url || '') ? tf.url : null,
+            albumUrl: tf.album_url || jobRow.album_url || null,
+          });
+        }
+
+        if (matchedGroups.length === targetFiles.length) {
+          const copyRes = await copyTelegramMessagesToRecipients(env, matchedGroups, checked.valid);
+          if (copyRes.ok) {
+            const nextRecs = mergeUniqueRecipientIds(curCfg.telegramRecipients, copyRes.deliveredChatIds);
+            curCfg.telegramRecipients = nextRecs;
+            let nextDest = jobRow.destination;
+            if (isWholeJob) {
+              curCfg.telegramSentRecipients = mergeUniqueRecipientIds(curCfg.telegramSentRecipients, copyRes.deliveredChatIds);
+              if (nextDest === 'bunkr') {
+                nextDest = 'both';
+                curCfg.delivery = 'both';
+              }
+            }
+            await env.DB.prepare('UPDATE jobs SET config_json = ?, destination = ?, updated_at = ? WHERE id = ?')
+              .bind(JSON.stringify(curCfg), nextDest, ts, jobRow.id)
+              .run();
+            ctx.waitUntil(
+              logActivity(env, {
+                level: 'ok',
+                category: 'telegram',
+                action: 'telegram.instant_copy',
+                message: `Instant-copied "${jobRow.title.slice(0, 80)}" (${targetFiles.length} file${targetFiles.length === 1 ? '' : 's'}) to ${copyRes.deliveredChatIds.length} user(s)`,
+                entityId: jobRow.id,
+              }).catch(() => {}),
+            );
+            return withCookie(
+              json({
+                ok: true,
+                mode: 'instant',
+                deliveredCount: copyRes.deliveredChatIds.length,
+                deliveredChatIds: copyRes.deliveredChatIds,
+                failedRecipients: copyRes.failedRecipients,
+              }),
+              slidingCookie,
+            );
+          }
+          // If original Telegram messages weren't missing (e.g. every recipient blocked the bot), surface error directly
+          if (!copyRes.sourceMissing) {
+            const firstErr = Object.values(copyRes.failedRecipients)[0] || 'Instant Telegram copy failed';
+            return errorJson(`Telegram copy failed: ${firstErr}`, 400);
+          }
+          // If original Telegram messages were deleted, fall through to Path C (Bunkr relay) if downloadable HTTP URLs exist!
+        }
+      }
+
+      // PATH C: In-place Bunkr / Release -> Telegram relay runner (zero re-encoding, no duplicate job card)
+      const httpFiles = targetFiles.filter((f) => /^https?:\/\//i.test(f.url || ''));
+      if (httpFiles.length === 0) {
+        return errorJson(
+          'This Telegram-only job has no Bunkr URL and no stored Telegram message IDs to copy from. Re-run with Retry or send a newer job.',
+          409,
+        );
+      }
+
+      if (curCfg.telegramRelay && ['queued', 'running'].includes(curCfg.telegramRelay.status)) {
+        const ageMs = Date.now() - Date.parse(curCfg.telegramRelay.updatedAt || curCfg.telegramRelay.startedAt || '');
+        if (!Number.isFinite(ageMs) || ageMs < 20 * 60_000) {
+          return errorJson('This job is already sending to Telegram — wait for it to finish or cancel it first.', 409);
+        }
+      }
+
+      const relayId = `rel_${jobRow.id}__${randomId('r').slice(2, 8)}`;
+      const relayState: TelegramRelayState = {
+        relayId,
+        status: 'queued',
+        stageLabel: `Queued for Telegram (${checked.valid.length} recipient${checked.valid.length === 1 ? '' : 's'})...`,
+        progressPct: 0,
+        speedText: null,
+        etaSec: null,
+        recipients: checked.valid,
+        fileIds: isWholeJob ? undefined : targetFiles.map((f) => f.id),
+        ghRunId: null,
+        ghRunUrl: null,
+        error: null,
+        startedAt: ts,
+        updatedAt: ts,
+        completedAt: null,
+      };
+
+      const relayFilesPayload = httpFiles.map((f) => ({
+        file_index: allFiles.findIndex((af) => af.id === f.id),
+        file_id: f.id,
+        file_name: f.file_name,
+        original_name: f.original_name || f.file_name,
+        url: f.url,
+        album_url: f.album_url || jobRow.album_url || null,
+        input_size_bytes: f.input_size_bytes ?? jobRow.input_size_bytes ?? null,
+        output_size_bytes: f.output_size_bytes ?? null,
+        duration_sec: f.duration_sec ?? jobRow.duration_sec ?? null,
+        part_index: f.part_index || 1,
+        part_total: f.part_total || 1,
+        destination: f.destination,
+      }));
+
+      const hasPrevRow = await env.DB.prepare('SELECT 1 AS ok FROM job_previews WHERE job_id = ? LIMIT 1')
+        .bind(jobRow.id)
+        .first<{ ok: number }>()
+        .catch(() => null);
+
+      const relayPayload = {
+        relay_mode: true,
+        parent_job_id: jobRow.id,
+        relay_id: relayId,
+        title: jobRow.title,
+        album_name: jobRow.album_name,
+        album_url: jobRow.album_url,
+        has_parent_preview: Boolean(hasPrevRow?.ok),
+        telegram_recipients: checked.valid,
+        files: relayFilesPayload,
+      };
+      const encPayload = await encryptPayloadAesGcm(relayPayload, env.PAYLOAD_SECRET);
+
+      curCfg.telegramRelay = relayState;
+      await env.DB.batch([
+        env.DB.prepare('UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?')
+          .bind(JSON.stringify(curCfg), ts, jobRow.id),
+        env.DB.prepare(
+          `INSERT OR REPLACE INTO job_payloads (id, kind, payload_enc, fetch_count, created_at)
+           VALUES (?, 'job', ?, 0, ?)`,
+        ).bind(relayId, encPayload, ts),
+      ]);
+
+      try {
+        await dispatchCompressWorkflow(env, [relayId], 1);
+      } catch (err) {
+        curCfg.telegramRelay = {
+          ...relayState,
+          status: 'failed',
+          stageLabel: 'Failed to start runner',
+          error: err instanceof Error ? err.message : 'GitHub Actions dispatch failed',
+          updatedAt: nowIso(),
+          completedAt: nowIso(),
+        };
+        await env.DB.batch([
+          env.DB.prepare('UPDATE jobs SET config_json = ? WHERE id = ?').bind(JSON.stringify(curCfg), jobRow.id),
+          env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(relayId),
+        ]);
+        return errorJson(err instanceof Error ? err.message : 'Failed to start Telegram relay runner', 502);
+      }
+
+      ctx.waitUntil(
+        logActivity(env, {
+          level: 'info',
+          category: 'telegram',
+          action: 'telegram.relay_started',
+          message: `Started Bunkr → Telegram relay for "${jobRow.title.slice(0, 80)}" (${httpFiles.length} file${httpFiles.length === 1 ? '' : 's'}) → ${checked.valid.length} user(s)`,
+          entityId: jobRow.id,
+        }).catch(() => {}),
+      );
+
+      return withCookie(
+        json({
+          ok: true,
+          mode: 'relay',
+          relayId,
+          fileCount: httpFiles.length,
+          recipients: checked.valid,
+        }),
+        slidingCookie,
+      );
+    }
+
     const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
     if (mCancel && request.method === 'POST') {
       const res = await cancelJobCleanly(env, mCancel[1], 'web');
@@ -3635,6 +4271,91 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       if (!body.id || !Number.isInteger(body.id)) return errorJson('Valid file ID is required');
       await bunkrDeleteFile(env, body.id);
       return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (path === '/api/bunkr/uploads/send-telegram' && request.method === 'POST') {
+      const body = await readJsonBody<{
+        fileId?: number | string;
+        url?: string;
+        fileName?: string;
+        sizeBytes?: number;
+        albumName?: string | null;
+        albumUrl?: string | null;
+        recipients?: string[];
+      }>(request);
+      const checked = await validateTelegramRecipients(env, body.recipients);
+      if (!checked.configured) return errorJson('Telegram bot is not configured yet.', 400);
+      if (!checked.valid.length) return errorJson('Select at least one Telegram recipient.', 400);
+      const fileUrl = String(body.url || '').trim();
+      const fileIdStr = body.fileId !== undefined && body.fileId !== null ? String(body.fileId).trim() : '';
+      if (!/^https?:\/\//i.test(fileUrl) && !/^\d+$/.test(fileIdStr)) {
+        return errorJson('Valid Bunkr file URL or ID is required.');
+      }
+      const sourceUrl = /^https?:\/\//i.test(fileUrl) ? fileUrl : `https://dl.bunkr.cr/file/${fileIdStr}`;
+      const title = String(body.fileName || filenameFromUrl(sourceUrl) || 'Bunkr File').trim().slice(0, 180);
+      const jobId = randomId('j');
+      const batchId = randomId('b');
+      const ts = nowIso();
+      const urlHash = await sha256Hex(sourceUrl);
+      const settings = await getAppSettings(env);
+      const cfg: EncoderConfig = {
+        ...BASE_ENCODER_CONFIG,
+        delivery: 'telegram',
+        directRelay: true,
+        bunkrFileId: /^\d+$/.test(fileIdStr) ? fileIdStr : undefined,
+        telegramRecipients: checked.valid,
+        customName: title,
+      };
+      const payload = {
+        job_id: jobId,
+        source_url: sourceUrl,
+        source_type: 'bunkr',
+        title,
+        config: cfg,
+        delivery: 'telegram',
+        telegram_recipients: checked.valid,
+        album_id: null,
+        album_name: body.albumName || null,
+        album_url: body.albumUrl || null,
+        bunkr_chunk_mb: settings.bunkrChunkMb || 50,
+        known_size_bytes: typeof body.sizeBytes === 'number' && body.sizeBytes > 0 ? body.sizeBytes : null,
+      };
+      const encPayload = await encryptPayloadAesGcm(payload, env.PAYLOAD_SECRET);
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
+           progress_pct, preset_id, preset_name, config_json, album_name, album_url, destination,
+           input_size_bytes, total_files_count, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'bunkr', 'queued', 'Queued for Telegram...', 0, 'direct-send', 'Direct Send',
+                   ?, ?, ?, 'telegram', ?, 1, ?, ?)`,
+        ).bind(
+          jobId,
+          batchId,
+          title,
+          sourceUrl,
+          urlHash,
+          JSON.stringify(cfg),
+          body.albumName || null,
+          body.albumUrl || null,
+          typeof body.sizeBytes === 'number' && body.sizeBytes > 0 ? body.sizeBytes : null,
+          ts,
+          ts,
+        ),
+        env.DB.prepare(
+          `INSERT INTO job_payloads (id, kind, payload_enc, fetch_count, created_at)
+           VALUES (?, 'job', ?, 0, ?)`,
+        ).bind(jobId, encPayload, ts),
+      ]);
+      try {
+        await dispatchCompressWorkflow(env, [jobId], 1);
+      } catch (err) {
+        await env.DB.batch([
+          env.DB.prepare("UPDATE jobs SET status = 'failed', stage_label = 'Failed', error_message = ?, updated_at = ? WHERE id = ?")
+            .bind(err instanceof Error ? err.message : 'Dispatch failed', nowIso(), jobId),
+          env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId),
+        ]);
+        return errorJson(err instanceof Error ? err.message : 'Failed to start Telegram send runner', 502);
+      }
+      return withCookie(json({ ok: true, jobId, recipients: checked.valid }), slidingCookie);
     }
 
     // 11b. Telegram Bot Management & Shared Inbox
