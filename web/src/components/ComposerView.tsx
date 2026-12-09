@@ -179,7 +179,7 @@ interface ComposerViewProps {
   runnerCores: number;
   prefillUrl?: string | null;
   onPrefillConsumed?: () => void;
-  onDispatched: (count: number) => void;
+  onDispatched: (jobIds: string[]) => void;
   notify: (msg: string, type?: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
@@ -353,7 +353,7 @@ export function ComposerView({
       }
       await refreshTgInbox(true);
       notify(`Started ${res.jobIds.length} Telegram inbox job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
-      onDispatched(res.jobIds.length);
+      onDispatched(res.jobIds);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to start Telegram inbox', 'err');
     } finally {
@@ -1510,7 +1510,7 @@ export function ComposerView({
       } else {
         notify(`Dispatched ${res.jobIds.length} compression job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
       }
-      onDispatched(res.jobIds.length);
+      onDispatched(res.jobIds);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to dispatch job', 'err');
     } finally {

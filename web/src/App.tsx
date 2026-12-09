@@ -135,6 +135,8 @@ export function App() {
   const [wakingSync, setWakingSync] = useState(false);
   const [jobsSyncError, setJobsSyncError] = useState<string | null>(null);
   const [lastJobsFetchedAt, setLastJobsFetchedAt] = useState<number | null>(null);
+  const [justAddedIds, setJustAddedIds] = useState<Set<string>>(() => new Set());
+  const [batchFlash, setBatchFlash] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [recheckingBunkr, setRecheckingBunkr] = useState(false);
   const [recheckingSeedbox, setRecheckingSeedbox] = useState(false);
@@ -155,6 +157,10 @@ export function App() {
   const lastJobsFetchedAtRef = useRef(0);
   const consecutivePollErrorsRef = useRef(0);
   const wakingDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const justAddedClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const justAddedFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const batchFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextTabWakeRef = useRef(false);
   const hiddenAtRef = useRef<number | null>(null);
   const pollTickRef = useRef(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -560,12 +566,69 @@ export function App() {
   // Trigger wake-up sync when switching into Jobs tab with stale data (e.g., returned on New Job then clicked Jobs)
   useEffect(() => {
     if (authState !== 'authed' || page !== 'jobs' || !jobsHydrated) return;
+    if (skipNextTabWakeRef.current) {
+      skipNextTabWakeRef.current = false;
+      return;
+    }
     void triggerWakeupSync();
   }, [authState, page, jobsHydrated, triggerWakeupSync]);
+
+  // Clear arrival highlight 2.1s AFTER the newly created job card(s) actually mount in the list
+  useEffect(() => {
+    if (justAddedIds.size === 0) return;
+    const anyMounted = jobs.some((j) => justAddedIds.has(j.id));
+    if (!anyMounted) return;
+    if (justAddedFallbackTimerRef.current) {
+      clearTimeout(justAddedFallbackTimerRef.current);
+      justAddedFallbackTimerRef.current = null;
+    }
+    if (justAddedClearTimerRef.current) clearTimeout(justAddedClearTimerRef.current);
+    justAddedClearTimerRef.current = setTimeout(() => {
+      setJustAddedIds(new Set());
+      justAddedClearTimerRef.current = null;
+    }, 2100);
+  }, [jobs, justAddedIds]);
+
+  const markJustAddedIds = useCallback((ids: string[]) => {
+    const clean = ids.filter(Boolean);
+    if (!clean.length) return;
+    if (justAddedClearTimerRef.current) {
+      clearTimeout(justAddedClearTimerRef.current);
+      justAddedClearTimerRef.current = null;
+    }
+    if (justAddedFallbackTimerRef.current) clearTimeout(justAddedFallbackTimerRef.current);
+    if (batchFlashTimerRef.current) clearTimeout(batchFlashTimerRef.current);
+    setJustAddedIds(new Set(clean));
+    setBatchFlash(true);
+    batchFlashTimerRef.current = setTimeout(() => {
+      setBatchFlash(false);
+      batchFlashTimerRef.current = null;
+    }, 1250);
+    // Safety cap if network fails before the new jobs load
+    justAddedFallbackTimerRef.current = setTimeout(() => {
+      setJustAddedIds(new Set());
+      justAddedFallbackTimerRef.current = null;
+    }, 12_000);
+  }, []);
+
+  const handleJobsDispatched = useCallback(
+    (jobIds: string[]) => {
+      markJustAddedIds(jobIds);
+      skipNextTabWakeRef.current = true;
+      setPage('jobs');
+      setStatusFilter('all');
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      void loadJobs({ silent: false, fast: true, supersede: true });
+    },
+    [markJustAddedIds, loadJobs],
+  );
 
   useEffect(() => {
     return () => {
       if (wakingDelayTimerRef.current) clearTimeout(wakingDelayTimerRef.current);
+      if (justAddedClearTimerRef.current) clearTimeout(justAddedClearTimerRef.current);
+      if (justAddedFallbackTimerRef.current) clearTimeout(justAddedFallbackTimerRef.current);
+      if (batchFlashTimerRef.current) clearTimeout(batchFlashTimerRef.current);
       if (jobsAbortRef.current) jobsAbortRef.current.abort();
     };
   }, []);
@@ -962,11 +1025,7 @@ export function App() {
             runnerCores={runnerCores}
             prefillUrl={prefillUrl}
             onPrefillConsumed={() => setPrefillUrl(null)}
-            onDispatched={() => {
-              setPage('jobs');
-              setStatusFilter('all');
-              void loadJobs({ silent: false, reconcile: false });
-            }}
+            onDispatched={handleJobsDispatched}
             notify={notify}
           />
         ) : page === 'jobs' ? (
@@ -984,6 +1043,9 @@ export function App() {
             wakingSync={wakingSync}
             syncError={!isOnline ? 'Browser is offline' : jobsSyncError}
             lastSyncedAt={lastJobsFetchedAt}
+            justAddedIds={justAddedIds}
+            batchFlash={batchFlash}
+            onMarkAddedIds={markJustAddedIds}
             initialLoading={!jobsHydrated}
             statsLoading={statsLoading}
             statusFilter={statusFilter}
@@ -1002,11 +1064,7 @@ export function App() {
             telegramRecipients={telegramRecipients}
             onRefreshTelegramRecipients={refreshTelegramRecipients}
             onOpenSettings={() => setPage('settings')}
-            onSentToTelegram={() => {
-              setPage('jobs');
-              setStatusFilter('all');
-              void loadJobs({ silent: false, reconcile: false });
-            }}
+            onSentToTelegram={handleJobsDispatched}
             notify={notify}
           />
         ) : (

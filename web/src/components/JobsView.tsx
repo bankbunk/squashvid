@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import {
   Activity,
   Check,
@@ -87,6 +87,13 @@ type SendTgTarget =
     }
   | { kind: 'bulk'; jobIds: string[] };
 
+const SUPPORTS_SIBLING_INDEX =
+  typeof CSS !== 'undefined' &&
+  typeof CSS.supports === 'function' &&
+  CSS.supports('animation-delay: calc(sibling-index() * 0.1s)');
+
+const MAX_STAGGER_NEW_CARDS = 8;
+
 interface JobsViewProps {
   jobs: JobRecord[];
   stats: DashboardStats;
@@ -101,6 +108,9 @@ interface JobsViewProps {
   wakingSync?: boolean;
   syncError?: string | null;
   lastSyncedAt?: number | null;
+  justAddedIds?: Set<string>;
+  batchFlash?: boolean;
+  onMarkAddedIds?: (ids: string[]) => void;
   initialLoading?: boolean;
   statsLoading?: boolean;
   statusFilter: string;
@@ -126,6 +136,9 @@ export function JobsView({
   wakingSync = false,
   syncError = null,
   lastSyncedAt = null,
+  justAddedIds,
+  batchFlash = false,
+  onMarkAddedIds,
   initialLoading = false,
   statsLoading = false,
   statusFilter,
@@ -383,6 +396,7 @@ export function JobsView({
           : 'Re-dispatched job to GitHub Actions',
         'ok',
       );
+      if (res.jobId) onMarkAddedIds?.([res.jobId]);
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Retry failed', 'err');
@@ -401,6 +415,10 @@ export function JobsView({
       );
       const skipNote = res.skipped > 0 ? ` (${res.skipped} already active/done skipped)` : '';
       notify(`Re-dispatched ${res.jobIds.length} failed job(s) in 1 batch${skipNote}`, 'ok');
+      if (res.jobIds.length > 0) {
+        onMarkAddedIds?.(res.jobIds);
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      }
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Batch retry failed', 'err');
@@ -607,7 +625,7 @@ export function JobsView({
               </div>
             </div>
 
-            <div className="kpi-card">
+            <div className={batchFlash ? 'kpi-card is-batch-flash' : 'kpi-card'}>
               <div className="kpi-label">
                 <span>Active Runners</span>
                 <Activity
@@ -840,7 +858,9 @@ export function JobsView({
         </div>
       ) : (
         <div className="stack-md">
-          {jobs.map((job) => {
+          {jobs.map((job, idx) => {
+            const isJustAdded = Boolean(justAddedIds && justAddedIds.has(job.id));
+            const isAnimatedEnter = isJustAdded && idx < MAX_STAGGER_NEW_CARDS;
             const active = isActiveStatus(job.status);
             const curStage = stageIndex(job.status);
             const isBusy = busyId === job.id;
@@ -944,6 +964,11 @@ export function JobsView({
             return (
               <article
                 key={job.id}
+                style={
+                  isAnimatedEnter && !SUPPORTS_SIBLING_INDEX
+                    ? ({ '--sibling-index': idx + 1 } as CSSProperties)
+                    : undefined
+                }
                 className={`job-card ${
                   active
                     ? 'is-active'
@@ -952,7 +977,9 @@ export function JobsView({
                       : job.status === 'failed'
                         ? 'is-failed'
                         : 'is-cancelled'
-                }${isSelected ? ' is-selected' : ''}`}
+                }${isSelected ? ' is-selected' : ''}${
+                  isAnimatedEnter ? ' is-new-enter' : isJustAdded ? ' is-new-highlight' : ''
+                }`}
               >
                 <div className={`job-card-shell ${showPreview ? 'has-preview' : ''}`}>
                   {showPreview ? (

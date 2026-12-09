@@ -26,7 +26,7 @@ interface VaultViewProps {
   telegramRecipients?: TelegramRecipientOption[];
   onRefreshTelegramRecipients?: () => Promise<void>;
   onOpenSettings?: () => void;
-  onSentToTelegram?: () => void;
+  onSentToTelegram?: (jobIds: string[]) => void;
   notify: (msg: string, type?: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
@@ -121,7 +121,7 @@ export function VaultView({
     setSendingTg(true);
     try {
       const alb = tgTarget.albumid ? albumById.get(tgTarget.albumid) : undefined;
-      await api.sendVaultFileToTelegram({
+      const res = await api.sendVaultFileToTelegram({
         fileId: tgTarget.id,
         url: tgTarget.url,
         fileName: tgTarget.original || tgTarget.name,
@@ -135,7 +135,7 @@ export function VaultView({
         'ok',
       );
       setTgTarget(null);
-      onSentToTelegram?.();
+      onSentToTelegram?.(res.jobId ? [res.jobId] : []);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to send file to Telegram', 'err');
     } finally {
