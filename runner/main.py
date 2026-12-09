@@ -1285,8 +1285,15 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
                         _last_seed_poll = [0.0]
                         _last_seed_tag = [""]
+                        _sample_est_bytes = int((current_probe_est or {}).get("estSizeBytes") or 0)
+                        _sample_est_time = int((current_probe_est or {}).get("estTimeSec") or 0)
 
-                        def _enc_progress(pct: float, spd: str, eta: int | None) -> None:
+                        def _enc_progress(
+                            pct: float,
+                            spd: str,
+                            eta: int | None,
+                            live: dict[str, Any] | None = None,
+                        ) -> None:
                             overall = item_start_pct + (pct / 100.0) * (item_span * 0.78)
                             eff_spd = spd or ""
                             seed_s = runtime_ctx.get("torrent_seeding_session")
@@ -1307,6 +1314,42 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                         pass
                                 if _last_seed_tag[0]:
                                     eff_spd = f"{eff_spd} · {_last_seed_tag[0]}" if eff_spd else _last_seed_tag[0]
+
+                            live_extra: dict[str, Any] | None = None
+                            if live and not live.get("isPass1"):
+                                frac = float(live.get("frac") or 0.0)
+                                written_b = int(live.get("writtenBytes") or 0)
+                                elapsed_enc = int(live.get("elapsedSec") or 0)
+                                live_kbps = int(live.get("liveBitrateKbps") or 0)
+                                if frac >= 0.05 and written_b >= 1_000_000:
+                                    raw_proj_b = int(written_b / frac)
+                                    blend_w = min(1.0, max(0.0, (frac - 0.05) / 0.20))
+                                    proj_b = (
+                                        int(_sample_est_bytes * (1.0 - blend_w) + raw_proj_b * blend_w)
+                                        if _sample_est_bytes > 0
+                                        else raw_proj_b
+                                    )
+                                    proj_t = (
+                                        int(elapsed_enc + eta)
+                                        if (eta is not None and elapsed_enc >= 15)
+                                        else _sample_est_time
+                                    )
+                                    base_pe = dict(current_probe_est or {})
+                                    base_pe.update(
+                                        {
+                                            "estSizeBytes": proj_b,
+                                            "estTimeSec": proj_t,
+                                            "writtenBytes": written_b,
+                                            "liveBitrateKbps": live_kbps if live_kbps > 0 else None,
+                                            "isLive": True,
+                                            "fileIndex": idx,
+                                            "fileName": item_base,
+                                            "inputBytes": in_size,
+                                            "durationSec": round(item_dur, 2) if item_dur > 0 else None,
+                                        }
+                                    )
+                                    live_extra = {"probe_est": base_pe}
+
                             client.progress(
                                 "encoding",
                                 f"Encoding {idx}/{total_items} ({pct:.0f}%)",
@@ -1315,6 +1358,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                 eta_sec=eta,
                                 current_file_index=idx,
                                 total_files_count=total_items,
+                                extra=live_extra,
                             )
 
                         client.progress(

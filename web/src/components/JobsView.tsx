@@ -1414,12 +1414,21 @@ export function JobsView({
 ) : null}
                       </span>
                     </div>
-                    {job.probe_est && job.probe_est.estTimeSec > 0 ? (
+                    {job.probe_est && (job.probe_est.estTimeSec > 0 || job.probe_est.estSizeBytes > 0) ? (
                       <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
                         {fileCount > 1
-                          ? `File ${job.probe_est.fileIndex || job.current_file_index || 1}/${fileCount} est. ~${fmtBytes(job.probe_est.estSizeBytes)}`
-                          : `Est. output ~${fmtBytes(job.probe_est.estSizeBytes)}`}
-                        {estPct !== null && estPct > 0 ? ` (−${estPct}%)` : ''} · encode ~{fmtDuration(job.probe_est.estTimeSec)}
+                          ? `File ${job.probe_est.fileIndex || job.current_file_index || 1}/${fileCount} ${job.probe_est.isLive ? 'live est.' : 'est.'} ~${fmtBytes(job.probe_est.estSizeBytes)}`
+                          : `${job.probe_est.isLive ? 'Live est.' : 'Est. output'} ~${fmtBytes(job.probe_est.estSizeBytes)}`}
+                        {estPct !== null && estPct > 0 ? ` (−${estPct}%)` : ''}
+                        {job.probe_est.isLive && job.probe_est.writtenBytes && job.probe_est.writtenBytes > 0
+                          ? ` · ${fmtBytes(job.probe_est.writtenBytes)} written`
+                          : ''}
+                        {job.probe_est.isLive && job.probe_est.liveBitrateKbps && job.probe_est.liveBitrateKbps > 0
+                          ? ` · ~${job.probe_est.liveBitrateKbps}k`
+                          : ''}
+                        {job.probe_est.estTimeSec > 0
+                          ? ` · ${job.probe_est.isLive ? 'total' : 'encode'} ~${fmtDuration(job.probe_est.estTimeSec)}`
+                          : ''}
                         {job.probe_est.adjustedPreset ? ` · auto-preset → ${job.probe_est.adjustedPreset}` : ''}
                       </div>
                     ) : null}

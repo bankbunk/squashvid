@@ -387,6 +387,9 @@ export interface ProbeEstimate {
   fileName?: string;
   inputBytes?: number;
   durationSec?: number;
+  writtenBytes?: number;
+  liveBitrateKbps?: number | null;
+  isLive?: boolean;
 }
 
 export interface JobPreviewItem {

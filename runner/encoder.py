@@ -24,7 +24,7 @@ TEXT_SUB_CODECS = {
     "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "ttml", "jacosub", "microdvd",
 }
 
-EncodeProgressFn = Callable[[float, str, int | None], None]
+EncodeProgressFn = Callable[..., None]
 
 
 def _parse_fps(rate_str: str | None) -> float:
@@ -628,6 +628,9 @@ def _run_ffmpeg_with_progress(
     cur_fps = ""
     cur_speed = ""
     cur_out_us = 0
+    cur_total_size = 0
+    enc_started = time.monotonic()
+    is_pass1 = label_prefix.startswith("Pass 1")
     assert proc.stdout is not None
     try:
         for raw in proc.stdout:
@@ -639,6 +642,8 @@ def _run_ffmpeg_with_progress(
                 cur_fps = v.strip()
             elif k == "speed":
                 cur_speed = v.strip()
+            elif k == "total_size" and v.strip().isdigit():
+                cur_total_size = int(v.strip())
             elif k in ("out_time_us", "out_time_ms") and v.lstrip("-").isdigit():
                 val = int(v)
                 if val >= 0:
@@ -647,11 +652,19 @@ def _run_ffmpeg_with_progress(
                 done_sec = cur_out_us / 1_000_000.0
                 frac = max(0.0, min(1.0, done_sec / total_dur_sec))
                 pct = pct_offset + frac * pct_span
+                elapsed_s = max(0.1, time.monotonic() - enc_started)
                 spd_num = 0.0
                 m_spd = re.search(r"([0-9.]+)x", cur_speed)
                 if m_spd:
                     spd_num = float(m_spd.group(1))
-                eta_s = int((total_dur_sec - done_sec) / spd_num) if spd_num > 0.005 else None
+                # Blend cumulative average speed with instantaneous FFmpeg speed once >=20s elapsed
+                # so scene transitions don't cause wild ETA jumps while staying responsive.
+                avg_spd = done_sec / elapsed_s if (elapsed_s >= 20.0 and done_sec > 2.0) else 0.0
+                if avg_spd > 0.005 and spd_num > 0.005:
+                    eff_spd = 0.65 * avg_spd + 0.35 * spd_num
+                else:
+                    eff_spd = spd_num or avg_spd
+                eta_s = int(max(0.0, total_dur_sec - done_sec) / eff_spd) if eff_spd > 0.005 else None
                 parts = []
                 if label_prefix:
                     parts.append(label_prefix)
@@ -659,7 +672,23 @@ def _run_ffmpeg_with_progress(
                     parts.append(cur_speed)
                 if cur_fps and cur_fps not in ("0", "0.0", "0.00", "N/A"):
                     parts.append(f"{cur_fps} fps")
-                progress_cb(pct, " · ".join(parts), eta_s)
+                live_stats: dict[str, Any] = {
+                    "writtenBytes": 0 if is_pass1 else cur_total_size,
+                    "doneSec": done_sec,
+                    "totalDurSec": total_dur_sec,
+                    "frac": frac,
+                    "elapsedSec": int(elapsed_s),
+                    "liveBitrateKbps": (
+                        int((cur_total_size * 8) / (done_sec * 1000))
+                        if (not is_pass1 and done_sec >= 15.0 and cur_total_size > 0)
+                        else 0
+                    ),
+                    "isPass1": is_pass1,
+                }
+                try:
+                    progress_cb(pct, " · ".join(parts), eta_s, live_stats)
+                except TypeError:
+                    progress_cb(pct, " · ".join(parts), eta_s)
     except BaseException:
         try:
             proc.terminate()
