@@ -3420,6 +3420,11 @@ async function cancelJobCleanly(env, jobId, source = "web") {
 
 // functions/_lib/embed.ts
 var BROWSER_UA2 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+var PAGE_HEADERS = {
+  "User-Agent": BROWSER_UA2,
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9"
+};
 var EMBED_PAGE_HOST_RE = /(^|\.)(?:pornkino|speedporn)\.[a-z]{2,}$/i;
 var MIXDROP_HOST_RE = /(^|\.)(?:mixdrop|mxdrop|mdy48tn97|mdfx9dc8n|md3b0j6hj)\.[a-z]{2,}$/i;
 var VOE_HOST_RE = /(^|\.)voe\.[a-z]{2,}$/i;
@@ -3574,12 +3579,17 @@ async function resolveEmbedPreflight(rawUrl, prefetchedHtml) {
   let html = prefetchedHtml || "";
   if (!html) {
     try {
-      const r = await fetchTimed3(trimmed, { headers: { "User-Agent": BROWSER_UA2 } }, 6500);
+      const r = await fetchTimed3(trimmed, { headers: PAGE_HEADERS }, 6500);
       if (r.status === 404 || r.status === 410) {
         return { ok: false, notFound: true, httpStatus: r.status, mirrors: [], error: `Page not found (HTTP ${r.status})` };
       }
       if (!r.ok) {
-        return { ok: false, httpStatus: r.status, mirrors: [], error: `Page probe returned HTTP ${r.status}` };
+        return {
+          ok: false,
+          httpStatus: r.status,
+          mirrors: [],
+          error: `Edge probe got HTTP ${r.status} \u2014 ready to dispatch (runner will try extracting best mirror directly).`
+        };
       }
       html = await r.text();
     } catch {

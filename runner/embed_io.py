@@ -76,7 +76,11 @@ def clean_embed_title(raw: str | None) -> str:
 
 
 def _http_get(url: str, referer: str | None = None, timeout: int = 20) -> tuple[int, str, str]:
-    hdrs = {"User-Agent": DEFAULT_UA}
+    hdrs = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
     if referer:
         hdrs["Referer"] = referer
     try:
@@ -435,6 +439,11 @@ def resolve_best_embed_candidates(
             st, body, _ = _http_get(clean_url, timeout=22)
             if st in (404, 410):
                 raise RuntimeError(f"Video page not found (HTTP {st})")
+            if st == 403:
+                raise RuntimeError(
+                    "Video page returned HTTP 403 to the runner IP (anti-bot/region block). "
+                    "You can paste a direct MixDrop, VOE, or LuluStream link from the page instead."
+                )
             if st != 200 or not body:
                 raise RuntimeError(f"Failed to load video page (HTTP {st})")
         title, targets = parse_embed_page_html(body, clean_url)
