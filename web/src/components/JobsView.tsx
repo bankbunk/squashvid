@@ -12,6 +12,7 @@ import {
   HardDrive,
   Loader2,
   PackageX,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Search,
@@ -152,6 +153,9 @@ export function JobsView({
   const [retryRecipientJob, setRetryRecipientJob] = useState<JobRecord | null>(null);
   const [sendTgTarget, setSendTgTarget] = useState<SendTgTarget | null>(null);
   const [sendingTg, setSendingTg] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<JobRecord | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [savingRename, setSavingRename] = useState(false);
   const [refreshingTgRecs, setRefreshingTgRecs] = useState(false);
 
   const recipientNameMap = useMemo(() => {
@@ -504,6 +508,36 @@ export function JobsView({
       await onRefresh();
     } catch {
       /* ignore */
+    }
+  }
+
+  function openRenameModal(job: JobRecord) {
+    setRenameTarget(job);
+    setRenameValue(job.config?.customName?.trim() || job.title || '');
+  }
+
+  async function confirmRename() {
+    if (!renameTarget) return;
+    const clean = renameValue.trim();
+    if (!clean) {
+      notify('Enter a filename first.', 'err');
+      return;
+    }
+    setSavingRename(true);
+    try {
+      const res = await api.renameJob(renameTarget.id, clean);
+      notify(
+        res.status === 'uploading'
+          ? `Renamed to "${res.title}" (already uploading — applies to remaining files/Telegram)`
+          : `Renamed to "${res.title}" — runner will use this filename before upload`,
+        'ok',
+      );
+      setRenameTarget(null);
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Rename failed', 'err');
+    } finally {
+      setSavingRename(false);
     }
   }
 
@@ -1044,6 +1078,20 @@ export function JobsView({
                         <span>{job.title}</span>
                         <ExternalLink size={12} className="job-title-ext" aria-hidden="true" />
                       </a>
+                    ) : active ? (
+                      <div className="job-title-row">
+                        <div className="job-title">{job.title}</div>
+                        <button
+                          type="button"
+                          className="job-title-rename"
+                          disabled={isBusy}
+                          aria-label={`Rename ${job.title}`}
+                          title="Rename output filename before upload"
+                          onClick={() => openRenameModal(job)}
+                        >
+                          <Pencil size={12} aria-hidden="true" />
+                        </button>
+                      </div>
                     ) : (
                       <div className="job-title">{job.title}</div>
                     )}
@@ -1854,6 +1902,56 @@ Est. output ~{fmtBytes(job.probe_est.estSizeBytes)}
         onClose={() => setSendTgTarget(null)}
         onConfirm={(ids) => void handleConfirmSendTg(ids)}
       />
+
+      {/* Active Job Mid-Task Rename Modal */}
+      <Modal
+        open={Boolean(renameTarget)}
+        onClose={() => {
+          if (!savingRename) setRenameTarget(null);
+        }}
+        title="Rename Output File"
+        footer={
+          <>
+            <button type="button" className="btn" disabled={savingRename} onClick={() => setRenameTarget(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={savingRename || !renameValue.trim()}
+              onClick={() => void confirmRename()}
+            >
+              {savingRename ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}
+              {savingRename ? 'Saving…' : 'Save Name'}
+            </button>
+          </>
+        }
+      >
+        <div className="stack-md">
+          <div className="field">
+            <label htmlFor="job-rename-input" className="field-label">New Filename</label>
+            <input
+              id="job-rename-input"
+              type="text"
+              className="input"
+              value={renameValue}
+              maxLength={180}
+              autoFocus
+              aria-describedby="job-rename-hint"
+              onChange={(e) => setRenameValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && renameValue.trim() && !savingRename) {
+                  e.preventDefault();
+                  void confirmRename();
+                }
+              }}
+            />
+          </div>
+          <p id="job-rename-hint" style={{ fontSize: 11.5, color: 'var(--text-3)', margin: 0, lineHeight: 1.45 }}>
+            Synced live right before uploading to Bunkr and Telegram. Container extensions (<code>.mp4</code>, <code>.mkv</code>, <code>.zip</code>) and split-part numbers are preserved automatically.
+          </p>
+        </div>
+      </Modal>
 
       {/* Full HD Video Collage Lightbox Viewer */}
       <PreviewLightbox

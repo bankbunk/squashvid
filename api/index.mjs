@@ -8672,12 +8672,13 @@ async function handleWebhook(ctx, path) {
       });
     }
     const row = await env.DB.prepare(
-      "SELECT album_id, album_name, album_url, status, destination, config_json FROM jobs WHERE id = ?"
+      "SELECT title, album_id, album_name, album_url, status, destination, config_json FROM jobs WHERE id = ?"
     ).bind(destId).first();
     if (!row) return errorJson("Job not found", 404);
     const cfg = safeJsonParse(row.config_json, {});
     const effDelivery = row.destination === "telegram" || row.destination === "both" ? row.destination : cfg.delivery === "telegram" || cfg.delivery === "both" ? cfg.delivery : "bunkr";
     const tgRecs = mergeUniqueRecipientIds(cfg.telegramRecipients);
+    const customName = typeof cfg.customName === "string" && cfg.customName.trim() ? cfg.customName.trim() : null;
     return json({
       ok: true,
       album_id: row.album_id ?? null,
@@ -8685,7 +8686,9 @@ async function handleWebhook(ctx, path) {
       album_url: row.album_url ?? null,
       status: row.status,
       delivery: effDelivery,
-      telegram_recipients: tgRecs
+      telegram_recipients: tgRecs,
+      custom_name: customName,
+      title: row.title ?? null
     });
   }
   const mPrevHook = path.match(/^\/api\/webhook\/preview\/([A-Za-z0-9_-]+)$/);
@@ -10655,6 +10658,38 @@ var onRequest = async (ctx) => {
         }),
         slidingCookie
       );
+    }
+    const mRename = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/rename$/);
+    if (mRename && request.method === "PATCH") {
+      const body = await readJsonBody(request);
+      const cleanTitle = String(body.title || "").replace(/[\r\n\t\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
+      if (!cleanTitle) return errorJson("Enter a non-empty filename.", 400);
+      const row = await env.DB.prepare("SELECT id, status, config_json FROM jobs WHERE id = ?").bind(mRename[1]).first();
+      if (!row) return errorJson("Job not found", 404);
+      if (["completed", "failed", "cancelled"].includes(row.status)) {
+        return errorJson(`Cannot rename a ${row.status} job \u2014 only active jobs can be renamed before upload.`, 409);
+      }
+      const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+      curCfg.customName = cleanTitle;
+      const ts = nowIso();
+      await env.DB.prepare(
+        `UPDATE jobs SET title = ?, config_json = ?, updated_at = ?
+         WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`
+      ).bind(cleanTitle, JSON.stringify(curCfg), ts, row.id).run();
+      const pRow = await env.DB.prepare("SELECT payload_enc FROM job_payloads WHERE id = ? AND kind = ?").bind(row.id, "job").first();
+      if (pRow?.payload_enc) {
+        try {
+          const dec = await decryptPayloadAesGcm(pRow.payload_enc, env.PAYLOAD_SECRET);
+          const pCfg = dec.config && typeof dec.config === "object" ? dec.config : {};
+          pCfg.customName = cleanTitle;
+          dec.title = cleanTitle;
+          dec.config = pCfg;
+          const reEnc = await encryptPayloadAesGcm(dec, env.PAYLOAD_SECRET);
+          await env.DB.prepare("UPDATE job_payloads SET payload_enc = ? WHERE id = ?").bind(reEnc, row.id).run();
+        } catch {
+        }
+      }
+      return withCookie(json({ ok: true, id: row.id, title: cleanTitle, status: row.status }), slidingCookie);
     }
     const mSkipEnc = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/skip-encode$/);
     if (mSkipEnc && request.method === "POST") {

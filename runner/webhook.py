@@ -127,6 +127,8 @@ class WebhookClient:
                             "album_url": str(data["album_url"]) if data.get("album_url") else None,
                             "delivery": str(dlv) if dlv in ("bunkr", "telegram", "both") else None,
                             "telegram_recipients": tg_recs,
+                            "custom_name": str(data["custom_name"]).strip() if data.get("custom_name") else None,
+                            "title": str(data["title"]).strip() if data.get("title") else None,
                         }
             except JobCancelledError:
                 raise

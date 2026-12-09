@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,7 +36,41 @@ from preview import generate_video_collage
 from telegram_io import check_telegram_upload_ready, get_telegram_env, upload_telegram_output
 from webhook import JobCancelledError, SkipEncodeRequestedError, WebhookClient
 
-MAX_JOB_BUDGET_SEC = 280 * 60  # Leave ~65m cushion inside 345m timeout for upload & variance
+MAX_JOB_BUDGET_SEC = 300 * 60  # Leave ~45m cushion inside 345m timeout (60m inside GitHub 6h hard limit)
+
+
+def _apply_live_custom_name(
+    current_up_name: str,
+    live_name: str,
+    idx: int,
+    total_items: int,
+    p_idx: int,
+    part_total: int,
+) -> str:
+    """Apply a mid-run user rename while preserving the real container/archive extension and part numbering."""
+    clean = live_name.strip()
+    if not clean:
+        return current_up_name
+    cur_ext = os.path.splitext(current_up_name)[1]  # e.g. '.mp4', '.mkv', '.zip', '.z01'
+    cur_ext_low = cur_ext.lower()
+    stem = clean
+    # Strip trailing extension from user input when it matches the output ext or is a known media/archive ext
+    user_stem, user_ext = os.path.splitext(stem)
+    user_ext_low = user_ext.lower()
+    known_strip_exts = {
+        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob",
+        ".zip", ".7z", ".rar", ".m4a", ".opus", ".flac", ".mp3",
+    }
+    if user_stem and cur_ext and (user_ext_low == cur_ext_low or user_ext_low in known_strip_exts):
+        stem = user_stem.rstrip(" .")
+    if total_items > 1:
+        stem = f"{stem}_{idx:02d}"
+    is_split_zip_ext = bool(re.fullmatch(r"\.(z\d{2,}|\d{3})", cur_ext_low)) or (
+        cur_ext_low == ".zip" and part_total > 1
+    )
+    if part_total > 1 and not is_split_zip_ext:
+        stem = f"{stem}_part{p_idx:02d}"
+    return sanitize_filename(f"{stem}{cur_ext}" if cur_ext else stem)
 
 
 def _lookup_custom_file_name(file_names: dict[str, str], orig_name: str) -> str | None:
@@ -722,6 +757,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         telegram_delivered_count = 0
         release_tag: str | None = None
         custom_name = (config.get("customName") or "").strip()
+        initial_custom_name = custom_name
+        live_renamed_name: str | None = None
         global_item_counter = 0
         preview_uploaded = False
         latest_sheet_path: str | None = None
@@ -934,6 +971,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             nonlocal first_input_info, first_output_info, first_probe_est
             nonlocal used_destination, telegram_delivered_count, release_tag, album_id, album_name, album_url
             nonlocal delivery, wants_bunkr, wants_telegram, telegram_recipients
+            nonlocal custom_name, job_title, live_renamed_name
             nonlocal global_item_counter
 
             batch_len = max(1, len(work_queue))
@@ -949,6 +987,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             def _sync_live_destination(force: bool = False) -> None:
                 nonlocal last_dest_sync_at, album_id, album_name, album_url
                 nonlocal delivery, used_destination, wants_bunkr, wants_telegram, telegram_recipients
+                nonlocal custom_name, job_title, live_renamed_name
                 if not force and last_dest_sync_at != 0.0 and (time.monotonic() - last_dest_sync_at) < 20.0:
                     return
                 last_dest_sync_at = time.monotonic()
@@ -964,6 +1003,15 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         mask_value(album_name)
                         mask_value(album_url)
                         log_info(f"[bunkr] destination updated before upload (album_set={bool(album_id)})")
+                new_cn = (latest_dest.get("custom_name") or "").strip()
+                if new_cn and new_cn != custom_name and new_cn != initial_custom_name:
+                    custom_name = new_cn
+                    live_renamed_name = new_cn
+                    if latest_dest.get("title"):
+                        job_title = str(latest_dest["title"]).strip()
+                        mask_value(job_title)
+                    mask_value(custom_name)
+                    log_info("[job] output filename updated live before upload")
                 new_dlv = latest_dest.get("delivery")
                 new_recs = latest_dest.get("telegram_recipients")
                 if new_dlv in ("telegram", "both") and isinstance(new_recs, list) and len(new_recs) > 0:
@@ -1373,6 +1421,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     )
 
                     _sync_live_destination(force=True)
+                    if live_renamed_name:
+                        up_name = _apply_live_custom_name(up_name, live_renamed_name, idx, total_items, p_idx, part_total)
+                        mask_value(up_name)
 
                     up_result: dict[str, Any] | None = None
                     dest_used = delivery if wants_bunkr else "telegram"
@@ -1404,8 +1455,11 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                             release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
                             up_result = rel_items[0]
 
-                        # Re-sync right after Bunkr upload so mid-upload "Send to Telegram" runs immediately off local disk!
+                        # Re-sync right after Bunkr upload so mid-upload "Send to Telegram" or live rename runs immediately off local disk!
                         _sync_live_destination(force=True)
+                        if live_renamed_name:
+                            up_name = _apply_live_custom_name(up_name, live_renamed_name, idx, total_items, p_idx, part_total)
+                            mask_value(up_name)
                         if wants_telegram:
                             dest_used = "both" if dest_used == "bunkr" else dest_used
 

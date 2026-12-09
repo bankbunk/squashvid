@@ -282,6 +282,12 @@ export const api = {
       { method: 'POST' },
     ),
 
+  renameJob: (id: string, title: string) =>
+    req<{ ok: boolean; id: string; title: string; status: string }>(
+      `/api/jobs/${encodeURIComponent(id)}/rename`,
+      { method: 'PATCH', body: JSON.stringify({ title }) },
+    ),
+
   skipEncodeJob: (id: string, delivery?: DeliveryMode, recipients?: string[]) =>
     req<{ ok: boolean; delivery: DeliveryMode; status: string }>(
       `/api/jobs/${encodeURIComponent(id)}/skip-encode`,

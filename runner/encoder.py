@@ -308,7 +308,7 @@ def _step_preset_faster(codec: str, current_preset: str, steps: int = 1) -> str:
             cur = int(current_preset)
         except ValueError:
             cur = 6
-        return str(min(10, cur + steps * 2))
+        return str(min(10, cur + max(1, steps)))
     if codec in ("libx265", "libx264"):
         cur_name = current_preset if current_preset in X26X_PRESETS else "medium"
         idx = X26X_PRESETS.index(cur_name)
@@ -541,13 +541,19 @@ def estimate_via_sample(
         if est_time_sec > remaining_budget_sec:
             ratio = est_time_sec / max(60.0, remaining_budget_sec)
             orig_est_min = int(est_time_sec / 60)
-            fast_scale = True
-            steps = 1 if ratio < 1.32 else (2 if ratio < 2.25 else 3)
+            max_res_cfg = str(config.get("maxResolution") or "source")
+            will_downscale = max_res_cfg.isdigit() and int(info.get("height") or 0) > int(max_res_cfg)
+            fast_scale = will_downscale
+            if codec == "libsvtav1":
+                steps = 1 if ratio < 1.45 else (2 if ratio < 2.25 else 3)
+            else:
+                steps = 1 if ratio < 1.32 else (2 if ratio < 2.25 else 3)
             cur_p = _step_preset_faster(codec, preset, steps=steps)
 
-            # Up to 2 quick 5s confirmation samples to verify the stepped preset actually fits
-            for _ in range(2):
-                conf = _run_sample(cur_p, 5.0, True)
+            # Up to 3 quick 5s confirmation samples stepping +1 each time so SVT-AV1 tries 6 -> 7 before jumping to 8
+            max_confirm = 3 if codec == "libsvtav1" else 2
+            for _ in range(max_confirm):
+                conf = _run_sample(cur_p, 5.0, fast_scale)
                 if conf is None:
                     break
                 c_elapsed, c_bytes = conf
@@ -556,7 +562,7 @@ def estimate_via_sample(
                 est_time_sec = int((dur / max(0.01, speed)) * pass_mult)
                 est_size_bytes = int(((c_bytes / 5.0) * dur + est_audio_bytes) * 1.03)
                 log_info(
-                    f"[probe] confirm preset={cur_p} scale=bicubic sample=5s in {c_elapsed:.1f}s "
+                    f"[probe] confirm preset={cur_p} scale={'bicubic' if fast_scale else 'native'} sample=5s in {c_elapsed:.1f}s "
                     f"({speed:.2f}x) -> est_time={est_time_sec/60:.1f}m, est_size={est_size_bytes/1_000_000:.0f}MB",
                     flush=True,
                 )
@@ -569,11 +575,12 @@ def estimate_via_sample(
 
             if cur_p != preset:
                 adjusted_preset = cur_p
+                scale_note = " + bicubic scale" if fast_scale else ""
                 reasons.append(
-                    f"Auto-stepped preset {preset} → {cur_p} + bicubic scale to fit 6h limit "
+                    f"Auto-stepped preset {preset} → {cur_p}{scale_note} to fit 6h limit "
                     f"(was ~{orig_est_min}m, now ~{int(est_time_sec/60)}m)"
                 )
-            else:
+            elif fast_scale:
                 reasons.append(f"Switched scale lanczos → bicubic for speed (est ~{int(est_time_sec/60)}m)")
 
     if (

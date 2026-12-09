@@ -352,6 +352,11 @@ progress.sb-meter::-webkit-progress-value{background:var(--sb-fill);border-radiu
 progress.sb-meter::-moz-progress-bar{background:var(--sb-fill);border-radius:2px;transition:inline-size 220ms linear}
 .btn-cyan{border-color:rgba(34,211,238,.36);color:var(--cyan);background:rgba(34,211,238,.07)}
 .btn-cyan:hover:not(:disabled){border-color:rgba(34,211,238,.6);background:rgba(34,211,238,.14);color:#67e8f9}
+.job-title-row{display:flex;align-items:flex-start;gap:6px;min-width:0}
+.job-title-row .job-title{min-width:0}
+.job-title-rename{display:inline-flex;align-items:center;justify-content:center;min-inline-size:24px;min-block-size:24px;flex-shrink:0;border:1px solid transparent;border-radius:var(--radius-sm);background:transparent;color:var(--text-3);cursor:pointer;padding:0;transition:color 140ms,background 140ms,border-color 140ms}
+.job-title-rename:hover:not(:disabled){color:var(--text-1);background:var(--bg-elev);border-color:var(--border-hi)}
+.job-title-rename:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .relay-banner{display:flex;flex-direction:column;gap:6px;padding:7px 10px;border-radius:var(--radius-sm);border:1px solid rgba(34,211,238,.28);background:rgba(34,211,238,.06)}
 .relay-banner.is-done{border-color:rgba(52,211,153,.3);background:rgba(16,185,129,.07)}
 .relay-banner.is-failed{border-color:rgba(248,113,113,.35);background:rgba(239,68,68,.08)}
