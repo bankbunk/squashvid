@@ -1,0 +1,265 @@
+/**
+ * General Squash Edge Worker (Cloudflare Workers)
+ *
+ * HMAC-authenticated helper used by Squash for:
+ *  - Multi-mirror streaming page probes (Pornkino, SpeedPorn, generic data-servers pages)
+ *    where AWS/Vercel IPs get HTTP 403 but Cloudflare edge gets HTTP 200.
+ *  - General HTTP HEAD/Range metadata probes & extensible future edge helpers.
+ *
+ * Secret binding required:
+ *  - WEBHOOK_SECRET (same HMAC-SHA256 secret used between Squash API & runners)
+ */
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+const MIXDROP_HOST_RE = /(^|\.)(?:mixdrop|mxdrop|mdy48tn97|mdfx9dc8n|md3b0j6hj)\.[a-z]{2,}$/i;
+const VOE_HOST_RE = /(^|\.)voe\.[a-z]{2,}$/i;
+const LULU_HOST_RE = /(^|\.)(?:lulustream|luluvdo|luluvid|lplaygo|lulu)\.[a-z]{2,}$/i;
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+  });
+}
+
+function isPublicHttpUrl(raw) {
+  let u;
+  try {
+    u = new URL(String(raw || '').trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const h = u.hostname.toLowerCase();
+  if (
+    h === 'localhost' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+    h.includes(':')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function verifyHmac(request, secret, bodyBytes) {
+  const ts = request.headers.get('X-Squash-Timestamp') || '';
+  const sig = (request.headers.get('X-Squash-Signature') || '').trim().toLowerCase();
+  if (!secret || !ts || !sig || !/^\d+$/.test(ts)) return false;
+  const age = Math.abs(Math.floor(Date.now() / 1000) - Number(ts));
+  if (age > 300) return false;
+
+  const url = new URL(request.url);
+  const prefix = new TextEncoder().encode(`${ts}.${request.method.toUpperCase()}.${url.pathname}.`);
+  const input = new Uint8Array(prefix.length + bodyBytes.length);
+  input.set(prefix, 0);
+  input.set(bodyBytes, prefix.length);
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret.trim()),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, input));
+  const expected = Array.from(mac)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  if (expected.length !== sig.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
+  return diff === 0;
+}
+
+function decodeHtml(s) {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+function cleanEmbedTitle(raw) {
+  if (!raw) return '';
+  let s = decodeHtml(String(raw).replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+  s = s.replace(/^(?:Screening|Watch)\s*[:\-]?\s+/i, '');
+  s = s.replace(/\s+(?:Porn\s+Movie|Full\s+Movie|Movie|Video)?\s*Online\s+Free\s*$/i, '');
+  s = s.replace(/\s*[-|–]\s*(?:PornKino|SpeedPorn)\s*$/i, '');
+  return s.trim().slice(0, 160);
+}
+
+function classifyMirror(url, hint = '') {
+  const lowHint = String(hint || '').toLowerCase();
+  if (lowHint.includes('dood') || lowHint.includes('playmogo')) return null;
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (MIXDROP_HOST_RE.test(host) || lowHint.includes('mixdrop')) return 'mixdrop';
+  if (VOE_HOST_RE.test(host) || lowHint === 'voe') return 'voe';
+  if (LULU_HOST_RE.test(host) || lowHint.includes('lulu')) return 'lulustream';
+  return null;
+}
+
+function extractEmbedMirrors(pageHtml) {
+  const h1 = pageHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const ttl = pageHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = cleanEmbedTitle(h1 ? h1[1] : ttl ? ttl[1] : '');
+
+  const mirrors = [];
+  const seen = new Set();
+  const add = (url, label = '', hint = '') => {
+    const clean = String(url || '').trim();
+    if (!/^https?:\/\//i.test(clean) || seen.has(clean)) return;
+    const kind = classifyMirror(clean, hint || label);
+    if (!kind) return;
+    seen.add(clean);
+    mirrors.push({ kind, label: label || kind, url: clean });
+  };
+
+  const dsRe = /data-servers="([^"]+)"/gi;
+  let m;
+  while ((m = dsRe.exec(pageHtml)) !== null) {
+    try {
+      const arr = JSON.parse(decodeHtml(m[1]));
+      if (Array.isArray(arr)) {
+        for (const it of arr) {
+          if (it && typeof it === 'object' && typeof it.u === 'string') {
+            add(it.u, String(it.l || ''), String(it.x || ''));
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const ifRe = /<iframe[^>]+src=["'](https?:\/\/[^"']+)["']/gi;
+  while ((m = ifRe.exec(pageHtml)) !== null) {
+    add(m[1]);
+  }
+
+  return { title, mirrors };
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === 'GET' && url.pathname === '/health') {
+      return json({ ok: true, service: 'squash-edge' });
+    }
+
+    if (request.method !== 'POST' || url.pathname !== '/probe') {
+      return json({ ok: false, error: 'Not found' }, 404);
+    }
+
+    const bodyBytes = new Uint8Array(await request.arrayBuffer());
+    const valid = await verifyHmac(request, env.WEBHOOK_SECRET, bodyBytes);
+    if (!valid) {
+      return json({ ok: false, error: 'Unauthorized' }, 401);
+    }
+
+    let body = {};
+    try {
+      body = JSON.parse(new TextDecoder().decode(bodyBytes) || '{}');
+    } catch {
+      return json({ ok: false, error: 'Invalid JSON' }, 400);
+    }
+
+    const targetUrl = String(body.url || '').trim();
+    const mode = String(body.mode || 'embed').toLowerCase();
+    if (!isPublicHttpUrl(targetUrl)) {
+      return json({ ok: false, error: 'Invalid or disallowed target URL' }, 400);
+    }
+
+    const extraHeaders = body.headers && typeof body.headers === 'object' ? body.headers : {};
+    const reqHeaders = {
+      'User-Agent': BROWSER_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      ...extraHeaders,
+    };
+
+    try {
+      if (mode === 'head') {
+        let resp = await fetch(targetUrl, { method: 'HEAD', headers: reqHeaders, redirect: 'follow' });
+        let sizeBytes = null;
+        let acceptRanges = (resp.headers.get('Accept-Ranges') || '').toLowerCase().includes('bytes');
+        if (resp.status === 405 || resp.status === 403 || !resp.headers.get('Content-Length')) {
+          const rGet = await fetch(targetUrl, {
+            method: 'GET',
+            headers: { ...reqHeaders, Range: 'bytes=0-0' },
+            redirect: 'follow',
+          });
+          if (rGet.status === 206 || rGet.status === 200) {
+            resp = rGet;
+            const cr = rGet.headers.get('Content-Range') || '';
+            const mt = cr.match(/\/(\d+)$/);
+            if (mt) {
+              sizeBytes = Number(mt[1]);
+              acceptRanges = true;
+            }
+          }
+          try {
+            await rGet.body?.cancel();
+          } catch {
+            /* ignore */
+          }
+        }
+        if (sizeBytes === null) {
+          const cl = resp.headers.get('Content-Length');
+          if (cl && /^\d+$/.test(cl)) sizeBytes = Number(cl);
+        }
+        return json({
+          ok: resp.ok || resp.status === 206,
+          status: resp.status,
+          finalUrl: resp.url || targetUrl,
+          contentType: (resp.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase(),
+          contentDisposition: resp.headers.get('Content-Disposition') || null,
+          sizeBytes,
+          acceptRanges,
+        });
+      }
+
+      const resp = await fetch(targetUrl, { method: 'GET', headers: reqHeaders, redirect: 'follow' });
+      const contentType = (resp.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+      if (!resp.ok) {
+        return json({ ok: false, status: resp.status, finalUrl: resp.url || targetUrl, contentType });
+      }
+      const html = await resp.text();
+      if (mode === 'html') {
+        return json({
+          ok: true,
+          status: resp.status,
+          finalUrl: resp.url || targetUrl,
+          contentType,
+          html: html.slice(0, 260_000),
+        });
+      }
+
+      const { title, mirrors } = extractEmbedMirrors(html);
+      return json({
+        ok: true,
+        status: resp.status,
+        finalUrl: resp.url || targetUrl,
+        contentType,
+        title: title || null,
+        mirrors,
+      });
+    } catch (err) {
+      return json({ ok: false, status: 502, error: err instanceof Error ? err.message : String(err) }, 502);
+    }
+  },
+};

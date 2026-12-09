@@ -3,6 +3,9 @@
  * generic data-servers pages) and standalone MixDrop / VOE / LuluStream links.
  */
 
+import type { Env } from './env.ts';
+import { hmacSha256Hex } from './crypto.ts';
+
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 const PAGE_HEADERS: Record<string, string> = {
@@ -186,7 +189,58 @@ export function extractEmbedMirrorsFromHtml(
   return { title, mirrors };
 }
 
-export async function resolveEmbedPreflight(rawUrl: string, prefetchedHtml?: string): Promise<EmbedPreflightMeta> {
+export interface EdgeWorkerProbeResult {
+  ok: boolean;
+  status?: number;
+  finalUrl?: string;
+  contentType?: string;
+  contentDisposition?: string | null;
+  sizeBytes?: number | null;
+  acceptRanges?: boolean;
+  title?: string | null;
+  mirrors?: Array<{ kind: 'mixdrop' | 'voe' | 'lulustream'; label: string; url: string }>;
+  error?: string;
+}
+
+export async function callEdgeWorkerProbe(
+  env: Env | undefined,
+  url: string,
+  mode: 'embed' | 'head' | 'html' = 'embed',
+  headers?: Record<string, string>,
+): Promise<EdgeWorkerProbeResult | null> {
+  const base = (env?.EDGE_WORKER_URL || '').trim().replace(/\/$/, '');
+  const secret = (env?.WEBHOOK_SECRET || '').trim();
+  if (!base || !secret) return null;
+  try {
+    const path = '/probe';
+    const bodyStr = JSON.stringify({ url, mode, ...(headers ? { headers } : {}) });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await hmacSha256Hex(secret, `${ts}.POST.${path}.${bodyStr}`);
+    const r = await fetchTimed(
+      `${base}${path}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Squash-Timestamp': ts,
+          'X-Squash-Signature': sig,
+        },
+        body: bodyStr,
+      },
+      7500,
+    );
+    if (!r.ok) return null;
+    return (await r.json()) as EdgeWorkerProbeResult;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveEmbedPreflight(
+  rawUrl: string,
+  env?: Env,
+  prefetchedHtml?: string,
+): Promise<EmbedPreflightMeta> {
   const trimmed = rawUrl.trim();
   const standalone = classifyEmbedHost(trimmed);
   if (standalone) {
@@ -194,40 +248,70 @@ export async function resolveEmbedPreflight(rawUrl: string, prefetchedHtml?: str
     return {
       ok: true,
       httpStatus: 200,
-      mirrors: [{ kind: standalone, label: standalone === 'mixdrop' ? 'MixDrop' : standalone === 'voe' ? 'VOE' : 'LuluStream', url: trimmed }],
+      mirrors: [
+        {
+          kind: standalone,
+          label: standalone === 'mixdrop' ? 'MixDrop' : standalone === 'voe' ? 'VOE' : 'LuluStream',
+          url: trimmed,
+        },
+      ],
       sizeBytes,
     };
   }
 
-  let html = prefetchedHtml || '';
-  if (!html) {
+  let title = '';
+  let mirrors: Array<{ kind: 'mixdrop' | 'voe' | 'lulustream'; label: string; url: string }> = [];
+  let lastStatus: number | undefined;
+  let notFound = false;
+
+  if (prefetchedHtml) {
+    const extracted = extractEmbedMirrorsFromHtml(prefetchedHtml);
+    title = extracted.title;
+    mirrors = extracted.mirrors;
+  } else {
+    // 1. Try direct edge fetch first; on 403/block/error fall back automatically to Cloudflare Edge Worker!
+    let directOk = false;
     try {
-      const r = await fetchTimed(trimmed, { headers: PAGE_HEADERS }, 6500);
+      const r = await fetchTimed(trimmed, { headers: PAGE_HEADERS }, 5500);
+      lastStatus = r.status;
       if (r.status === 404 || r.status === 410) {
-        return { ok: false, notFound: true, httpStatus: r.status, mirrors: [], error: `Page not found (HTTP ${r.status})` };
+        notFound = true;
+      } else if (r.ok) {
+        const extracted = extractEmbedMirrorsFromHtml(await r.text());
+        title = extracted.title;
+        mirrors = extracted.mirrors;
+        directOk = true;
       }
-      if (!r.ok) {
-        return {
-          ok: false,
-          httpStatus: r.status,
-          mirrors: [],
-          error: `Edge probe got HTTP ${r.status} — ready to dispatch (runner will try extracting best mirror directly).`,
-        };
-      }
-      html = await r.text();
     } catch {
-      return { ok: false, mirrors: [], error: 'Edge probe timed out; runner will retry directly.' };
+      /* fall through to Cloudflare Edge Worker */
+    }
+
+    if (!directOk && !notFound && env?.EDGE_WORKER_URL) {
+      const cfRes = await callEdgeWorkerProbe(env, trimmed, 'embed');
+      if (cfRes) {
+        lastStatus = cfRes.status ?? lastStatus;
+        if (cfRes.status === 404 || cfRes.status === 410) {
+          notFound = true;
+        } else if (cfRes.ok && Array.isArray(cfRes.mirrors)) {
+          title = (cfRes.title || '').trim();
+          mirrors = cfRes.mirrors;
+        }
+      }
     }
   }
 
-  const { title, mirrors } = extractEmbedMirrorsFromHtml(html);
+  if (notFound) {
+    return { ok: false, notFound: true, httpStatus: lastStatus || 404, mirrors: [], error: `Page not found (HTTP ${lastStatus || 404})` };
+  }
   if (mirrors.length === 0) {
     return {
       ok: false,
-      httpStatus: 200,
+      httpStatus: lastStatus,
       title: title || undefined,
       mirrors: [],
-      error: 'No supported captcha-free mirrors (MixDrop / VOE / LuluStream) found on page.',
+      error: lastStatus && lastStatus !== 200
+        ? `Edge probe got HTTP ${lastStatus} — ready to dispatch (runner will try extracting best mirror directly).`
+        : 'No supported captcha-free mirrors (MixDrop / VOE / LuluStream) found on page.',
     };
   }
 

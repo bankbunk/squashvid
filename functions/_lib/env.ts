@@ -12,6 +12,7 @@ export interface Env {
   TG_OWNER_ID?: string;
   TG_WEBHOOK_SECRET?: string;
   APP_BASE_URL?: string;
+  EDGE_WORKER_URL?: string;
   PAYLOAD_SECRET: string;
   WEBHOOK_SECRET: string;
   SESSION_SECRET: string;

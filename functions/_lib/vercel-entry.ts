@@ -51,6 +51,7 @@ function getEnv(): Env {
     TG_OWNER_ID: (e.TG_OWNER_ID || '').trim() || undefined,
     TG_WEBHOOK_SECRET: (e.TG_WEBHOOK_SECRET || '').trim() || undefined,
     APP_BASE_URL: (e.APP_BASE_URL || '').trim() || undefined,
+    EDGE_WORKER_URL: (e.EDGE_WORKER_URL || '').trim() || undefined,
     PAYLOAD_SECRET: (e.PAYLOAD_SECRET || '').trim(),
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || '').trim(),
     SESSION_SECRET: (e.SESSION_SECRET || '').trim(),

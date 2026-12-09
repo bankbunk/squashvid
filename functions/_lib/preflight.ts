@@ -5,7 +5,7 @@ import { classifyTorrentTrackers, computeTorrentInfoHash, extractMagnetTrackers,
 import { isAllowedHttpUrl, nowIso, randomId } from './env.ts';
 import { sha256Hex, toBase64 } from './crypto.ts';
 import { BUNKR_HOST_RE, resolveBunkrAlbumMeta, resolveBunkrFileMeta } from './bunkr.ts';
-import { extractEmbedMirrorsFromHtml, isEmbedSourceHost, resolveEmbedPreflight } from './embed.ts';
+import { callEdgeWorkerProbe, extractEmbedMirrorsFromHtml, isEmbedSourceHost, resolveEmbedPreflight } from './embed.ts';
 
 const GIB = 1024 ** 3;
 const DEFAULT_FREE_BYTES = 14 * GIB;
@@ -613,7 +613,7 @@ export async function runPreflightForUrl(
     }
 
     if (sourceType === 'embed') {
-      const em = await resolveEmbedPreflight(trimmed);
+      const em = await resolveEmbedPreflight(trimmed, env);
       if (em.ok && em.mirrors.length > 0) {
         const uniqueLabels = Array.from(new Set(em.mirrors.map((m) => m.label.replace(/\s+\d+$/, ''))));
         const baseName = em.title || filenameFromUrl(trimmed);
@@ -711,6 +711,54 @@ export async function runPreflightForUrl(
       };
     }
     if (resp.status === 401 || resp.status === 403) {
+      // Fallback via general Cloudflare Edge Worker (handles sister stream sites & hosts that block AWS IPs)
+      if (resp.status === 403 && env.EDGE_WORKER_URL) {
+        const cfHead = await callEdgeWorkerProbe(env, trimmed, 'head');
+        if (cfHead?.ok && cfHead.contentType && !cfHead.contentType.includes('text/html')) {
+          const cfName = parseContentDisposition(cfHead.contentDisposition || null) || filenameFromUrl(cfHead.finalUrl || trimmed);
+          const cfArc = sourceType === 'archive' || ARCHIVE_EXTENSIONS.has(getExt(cfName));
+          const cfType: SourceType = cfArc ? 'archive' : sourceType;
+          const df = diskFlags(cfHead.sizeBytes, cfArc);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: cfType,
+            status: df.exceedsRunnerDisk ? 'error' : 'ready',
+            httpStatus: cfHead.status || 200,
+            filename: cfName,
+            contentType: cfHead.contentType,
+            sizeBytes: cfHead.sizeBytes ?? null,
+            acceptRanges: Boolean(cfHead.acceptRanges),
+            ...df,
+            message: df.exceedsRunnerDisk
+              ? 'File exceeds ~58 GB runner disk cap'
+              : cfHead.sizeBytes
+                ? `Verified via CF Edge · ${cfHead.acceptRanges ? '16x resume supported' : 'single-stream'}`
+                : 'Verified via CF Edge',
+            duplicateJob,
+          };
+        }
+        const cfEm = await resolveEmbedPreflight(trimmed, env);
+        if (cfEm.ok && cfEm.mirrors.length > 0) {
+          const uniqueLabels = Array.from(new Set(cfEm.mirrors.map((m) => m.label.replace(/\s+\d+$/, ''))));
+          const baseName = cfEm.title || fname;
+          const outName = /\.(mp4|mkv|webm|mov)$/i.test(baseName) ? baseName : `${baseName}.mp4`;
+          const df = diskFlags(cfEm.sizeBytes, false);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: 'embed',
+            status: df.exceedsRunnerDisk ? 'error' : 'ready',
+            httpStatus: 200,
+            filename: outName,
+            sizeBytes: cfEm.sizeBytes ?? null,
+            acceptRanges: cfEm.mirrors.some((m) => m.kind === 'mixdrop'),
+            ...df,
+            message: `Verified · ${uniqueLabels.join(', ')} (runner auto-picks best quality)`,
+            duplicateJob,
+          };
+        }
+      }
       return {
         url: rawUrl, normalizedUrl: trimmed, sourceType: finalType,
         status: 'unverified', httpStatus: resp.status, filename: fname,
@@ -727,7 +775,7 @@ export async function runPreflightForUrl(
           if (htmlBody.includes('data-servers=') || /mixdrop|voe\.sx|lulustream/i.test(htmlBody)) {
             const parsedEm = extractEmbedMirrorsFromHtml(htmlBody);
             if (parsedEm.mirrors.length > 0) {
-              const em = await resolveEmbedPreflight(trimmed, htmlBody);
+              const em = await resolveEmbedPreflight(trimmed, env, htmlBody);
               if (em.ok && em.mirrors.length > 0) {
                 const uniqueLabels = Array.from(new Set(em.mirrors.map((m) => m.label.replace(/\s+\d+$/, ''))));
                 const baseName = em.title || fname;

@@ -3564,7 +3564,35 @@ function extractEmbedMirrorsFromHtml(pageHtml) {
   }
   return { title, mirrors };
 }
-async function resolveEmbedPreflight(rawUrl, prefetchedHtml) {
+async function callEdgeWorkerProbe(env, url, mode = "embed", headers) {
+  const base = (env?.EDGE_WORKER_URL || "").trim().replace(/\/$/, "");
+  const secret = (env?.WEBHOOK_SECRET || "").trim();
+  if (!base || !secret) return null;
+  try {
+    const path = "/probe";
+    const bodyStr = JSON.stringify({ url, mode, ...headers ? { headers } : {} });
+    const ts = String(Math.floor(Date.now() / 1e3));
+    const sig = await hmacSha256Hex(secret, `${ts}.POST.${path}.${bodyStr}`);
+    const r = await fetchTimed3(
+      `${base}${path}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Squash-Timestamp": ts,
+          "X-Squash-Signature": sig
+        },
+        body: bodyStr
+      },
+      7500
+    );
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+async function resolveEmbedPreflight(rawUrl, env, prefetchedHtml) {
   const trimmed = rawUrl.trim();
   const standalone = classifyEmbedHost(trimmed);
   if (standalone) {
@@ -3572,38 +3600,62 @@ async function resolveEmbedPreflight(rawUrl, prefetchedHtml) {
     return {
       ok: true,
       httpStatus: 200,
-      mirrors: [{ kind: standalone, label: standalone === "mixdrop" ? "MixDrop" : standalone === "voe" ? "VOE" : "LuluStream", url: trimmed }],
+      mirrors: [
+        {
+          kind: standalone,
+          label: standalone === "mixdrop" ? "MixDrop" : standalone === "voe" ? "VOE" : "LuluStream",
+          url: trimmed
+        }
+      ],
       sizeBytes: sizeBytes2
     };
   }
-  let html = prefetchedHtml || "";
-  if (!html) {
+  let title = "";
+  let mirrors = [];
+  let lastStatus;
+  let notFound = false;
+  if (prefetchedHtml) {
+    const extracted = extractEmbedMirrorsFromHtml(prefetchedHtml);
+    title = extracted.title;
+    mirrors = extracted.mirrors;
+  } else {
+    let directOk = false;
     try {
-      const r = await fetchTimed3(trimmed, { headers: PAGE_HEADERS }, 6500);
+      const r = await fetchTimed3(trimmed, { headers: PAGE_HEADERS }, 5500);
+      lastStatus = r.status;
       if (r.status === 404 || r.status === 410) {
-        return { ok: false, notFound: true, httpStatus: r.status, mirrors: [], error: `Page not found (HTTP ${r.status})` };
+        notFound = true;
+      } else if (r.ok) {
+        const extracted = extractEmbedMirrorsFromHtml(await r.text());
+        title = extracted.title;
+        mirrors = extracted.mirrors;
+        directOk = true;
       }
-      if (!r.ok) {
-        return {
-          ok: false,
-          httpStatus: r.status,
-          mirrors: [],
-          error: `Edge probe got HTTP ${r.status} \u2014 ready to dispatch (runner will try extracting best mirror directly).`
-        };
-      }
-      html = await r.text();
     } catch {
-      return { ok: false, mirrors: [], error: "Edge probe timed out; runner will retry directly." };
+    }
+    if (!directOk && !notFound && env?.EDGE_WORKER_URL) {
+      const cfRes = await callEdgeWorkerProbe(env, trimmed, "embed");
+      if (cfRes) {
+        lastStatus = cfRes.status ?? lastStatus;
+        if (cfRes.status === 404 || cfRes.status === 410) {
+          notFound = true;
+        } else if (cfRes.ok && Array.isArray(cfRes.mirrors)) {
+          title = (cfRes.title || "").trim();
+          mirrors = cfRes.mirrors;
+        }
+      }
     }
   }
-  const { title, mirrors } = extractEmbedMirrorsFromHtml(html);
+  if (notFound) {
+    return { ok: false, notFound: true, httpStatus: lastStatus || 404, mirrors: [], error: `Page not found (HTTP ${lastStatus || 404})` };
+  }
   if (mirrors.length === 0) {
     return {
       ok: false,
-      httpStatus: 200,
+      httpStatus: lastStatus,
       title: title || void 0,
       mirrors: [],
-      error: "No supported captcha-free mirrors (MixDrop / VOE / LuluStream) found on page."
+      error: lastStatus && lastStatus !== 200 ? `Edge probe got HTTP ${lastStatus} \u2014 ready to dispatch (runner will try extracting best mirror directly).` : "No supported captcha-free mirrors (MixDrop / VOE / LuluStream) found on page."
     };
   }
   const firstMixDrop = mirrors.find((x) => x.kind === "mixdrop");
@@ -4207,7 +4259,7 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
       };
     }
     if (sourceType === "embed") {
-      const em = await resolveEmbedPreflight(trimmed);
+      const em = await resolveEmbedPreflight(trimmed, env);
       if (em.ok && em.mirrors.length > 0) {
         const uniqueLabels = Array.from(new Set(em.mirrors.map((m) => m.label.replace(/\s+\d+$/, ""))));
         const baseName = em.title || filenameFromUrl(trimmed);
@@ -4305,6 +4357,49 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
       };
     }
     if (resp.status === 401 || resp.status === 403) {
+      if (resp.status === 403 && env.EDGE_WORKER_URL) {
+        const cfHead = await callEdgeWorkerProbe(env, trimmed, "head");
+        if (cfHead?.ok && cfHead.contentType && !cfHead.contentType.includes("text/html")) {
+          const cfName = parseContentDisposition(cfHead.contentDisposition || null) || filenameFromUrl(cfHead.finalUrl || trimmed);
+          const cfArc = sourceType === "archive" || ARCHIVE_EXTENSIONS.has(getExt3(cfName));
+          const cfType = cfArc ? "archive" : sourceType;
+          const df2 = diskFlags(cfHead.sizeBytes, cfArc);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: cfType,
+            status: df2.exceedsRunnerDisk ? "error" : "ready",
+            httpStatus: cfHead.status || 200,
+            filename: cfName,
+            contentType: cfHead.contentType,
+            sizeBytes: cfHead.sizeBytes ?? null,
+            acceptRanges: Boolean(cfHead.acceptRanges),
+            ...df2,
+            message: df2.exceedsRunnerDisk ? "File exceeds ~58 GB runner disk cap" : cfHead.sizeBytes ? `Verified via CF Edge \xB7 ${cfHead.acceptRanges ? "16x resume supported" : "single-stream"}` : "Verified via CF Edge",
+            duplicateJob
+          };
+        }
+        const cfEm = await resolveEmbedPreflight(trimmed, env);
+        if (cfEm.ok && cfEm.mirrors.length > 0) {
+          const uniqueLabels = Array.from(new Set(cfEm.mirrors.map((m) => m.label.replace(/\s+\d+$/, ""))));
+          const baseName = cfEm.title || fname;
+          const outName = /\.(mp4|mkv|webm|mov)$/i.test(baseName) ? baseName : `${baseName}.mp4`;
+          const df2 = diskFlags(cfEm.sizeBytes, false);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: "embed",
+            status: df2.exceedsRunnerDisk ? "error" : "ready",
+            httpStatus: 200,
+            filename: outName,
+            sizeBytes: cfEm.sizeBytes ?? null,
+            acceptRanges: cfEm.mirrors.some((m) => m.kind === "mixdrop"),
+            ...df2,
+            message: `Verified \xB7 ${uniqueLabels.join(", ")} (runner auto-picks best quality)`,
+            duplicateJob
+          };
+        }
+      }
       return {
         url: rawUrl,
         normalizedUrl: trimmed,
@@ -4324,7 +4419,7 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
           if (htmlBody.includes("data-servers=") || /mixdrop|voe\.sx|lulustream/i.test(htmlBody)) {
             const parsedEm = extractEmbedMirrorsFromHtml(htmlBody);
             if (parsedEm.mirrors.length > 0) {
-              const em = await resolveEmbedPreflight(trimmed, htmlBody);
+              const em = await resolveEmbedPreflight(trimmed, env, htmlBody);
               if (em.ok && em.mirrors.length > 0) {
                 const uniqueLabels = Array.from(new Set(em.mirrors.map((m) => m.label.replace(/\s+\d+$/, ""))));
                 const baseName = em.title || fname;
@@ -12067,6 +12162,7 @@ function getEnv() {
     TG_OWNER_ID: (e.TG_OWNER_ID || "").trim() || void 0,
     TG_WEBHOOK_SECRET: (e.TG_WEBHOOK_SECRET || "").trim() || void 0,
     APP_BASE_URL: (e.APP_BASE_URL || "").trim() || void 0,
+    EDGE_WORKER_URL: (e.EDGE_WORKER_URL || "").trim() || void 0,
     PAYLOAD_SECRET: (e.PAYLOAD_SECRET || "").trim(),
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || "").trim(),
     SESSION_SECRET: (e.SESSION_SECRET || "").trim(),
