@@ -70,7 +70,37 @@ function getNoiseFields(): { noiseA: Float32Array; noiseB: Float32Array } {
   return { noiseA, noiseB };
 }
 
-function paintStippleBackdrop(canvas: HTMLCanvasElement, w: number, h: number): void {
+export type BackdropTone = 'emerald' | 'amber' | 'rose';
+
+interface TonePalette {
+  under: [number, number, number];
+  c0: [number, number, number];
+  c1: [number, number, number];
+  c2: [number, number, number];
+}
+
+const TONE_PALETTES: Record<BackdropTone, TonePalette> = {
+  emerald: {
+    under: [0, 17.5, 12.2],
+    c0: [8, 115, 84],
+    c1: [16, 185, 129],
+    c2: [52, 211, 153],
+  },
+  amber: {
+    under: [21.0, 12.0, 1.5],
+    c0: [128, 76, 8],
+    c1: [245, 158, 11],
+    c2: [252, 211, 77],
+  },
+  rose: {
+    under: [22.0, 4.5, 8.5],
+    c0: [136, 22, 46],
+    c1: [244, 63, 94],
+    c2: [251, 113, 133],
+  },
+};
+
+function paintStippleBackdrop(canvas: HTMLCanvasElement, w: number, h: number, tone: BackdropTone): void {
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) return;
   if (canvas.width !== w || canvas.height !== h) {
@@ -78,6 +108,7 @@ function paintStippleBackdrop(canvas: HTMLCanvasElement, w: number, h: number): 
     canvas.height = h;
   }
 
+  const pal = TONE_PALETTES[tone] || TONE_PALETTES.emerald;
   const { noiseA, noiseB } = getNoiseFields();
   const cx = w * 0.5;
   const actualUiW = Math.min(UI_MAX_WIDTH, w - 32);
@@ -151,8 +182,9 @@ function paintStippleBackdrop(canvas: HTMLCanvasElement, w: number, h: number): 
         const nPore = noiseB[rowNB + ((((ax * 0.75 + sideOff) | 0)) & 255)];
 
         const under = underK[x] * (0.35 + 0.75 * nCloud);
-        g += under * 17.5;
-        b += under * 12.2;
+        r += under * pal.under[0];
+        g += under * pal.under[1];
+        b += under * pal.under[2];
 
         const sx = ax * 0.85;
         const bn = ign(sx, sy) * 0.54 + ign(sx * 0.5 + 17.3, sy * 0.5 + 31.7) * 0.24 + hash2(x, y, 733) * 0.22;
@@ -169,17 +201,11 @@ function paintStippleBackdrop(canvas: HTMLCanvasElement, w: number, h: number): 
           const strength = clamp((emDens - bn2) / Math.max(0.18, emDens), 0, 1);
           const sparkle = hash2(x, y, 919);
           const alpha = clamp((0.10 + 0.52 * strength * (0.45 + 0.75 * sparkle)) * em * grainScale, 0, 0.82);
-          let cr = 8;
-          let cg = 115;
-          let cb = 84;
+          let [cr, cg, cb] = pal.c0;
           if (sparkle > 0.88 && u > 0.28) {
-            cr = 52;
-            cg = 211;
-            cb = 153;
+            [cr, cg, cb] = pal.c2;
           } else if (sparkle > 0.48) {
-            cr = 16;
-            cg = 185;
-            cb = 129;
+            [cr, cg, cb] = pal.c1;
           }
           r += (cr - r) * alpha;
           g += (cg - g) * alpha;
@@ -202,14 +228,19 @@ function paintStippleBackdrop(canvas: HTMLCanvasElement, w: number, h: number): 
   ctx.putImageData(img, 0, 0);
 }
 
-export function CylindricalBackdrop() {
+export function CylindricalBackdrop({
+  tone = 'emerald',
+  pulse = false,
+}: {
+  tone?: BackdropTone;
+  pulse?: boolean;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastBakedRef = useRef<{ w: number; h: number; tone: BackdropTone } | null>(null);
 
   useEffect(() => {
     const el = canvasRef.current;
     if (!el) return;
-    let lastW = 0;
-    let lastH = 0;
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     let idleHandle: number | null = null;
     let initTimer: ReturnType<typeof setTimeout> | null = null;
@@ -217,14 +248,16 @@ export function CylindricalBackdrop() {
     const bake = () => {
       const w = Math.max(1, Math.round(document.documentElement.clientWidth || window.innerWidth));
       const h = Math.max(1, Math.round(window.innerHeight));
-      if (w === lastW && h === lastH) return;
-      lastW = w;
-      lastH = h;
-      paintStippleBackdrop(el, w, h);
+      const prev = lastBakedRef.current;
+      if (prev && prev.w === w && prev.h === h && prev.tone === tone) return;
+      lastBakedRef.current = { w, h, tone };
+      paintStippleBackdrop(el, w, h, tone);
     };
 
-    // Defer initial bake slightly so the first frames of the void splash never hitch
-    if (typeof window.requestIdleCallback === 'function') {
+    if (lastBakedRef.current) {
+      initTimer = setTimeout(bake, 0);
+    } else if (typeof window.requestIdleCallback === 'function') {
+      // Defer initial bake slightly so the first frames of the void splash never hitch
       idleHandle = window.requestIdleCallback(bake, { timeout: 600 });
     } else {
       initTimer = setTimeout(bake, 120);
@@ -244,7 +277,14 @@ export function CylindricalBackdrop() {
         window.cancelIdleCallback(idleHandle);
       }
     };
-  }, []);
+  }, [tone]);
 
-  return <canvas ref={canvasRef} className="backdrop-canvas" aria-hidden="true" />;
+  return (
+    <canvas
+      ref={canvasRef}
+      className={`backdrop-canvas${pulse ? ' is-pulse' : ''}`}
+      data-tone={tone}
+      aria-hidden="true"
+    />
+  );
 }

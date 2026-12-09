@@ -35,7 +35,7 @@ import { JobsView } from './components/JobsView.tsx';
 import { VaultView } from './components/VaultView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { SquashLoader } from './components/SquashLoader.tsx';
-import { CylindricalBackdrop } from './components/CylindricalBackdrop.tsx';
+import { CylindricalBackdrop, type BackdropTone } from './components/CylindricalBackdrop.tsx';
 
 type NavPage = 'new' | 'jobs' | 'vault' | 'settings';
 
@@ -132,6 +132,12 @@ export function App() {
 
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsLoading, setJobsLoading] = useState(false);
+  const [wakingSync, setWakingSync] = useState(false);
+  const [jobsSyncError, setJobsSyncError] = useState<string | null>(null);
+  const [lastJobsFetchedAt, setLastJobsFetchedAt] = useState<number | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [recheckingBunkr, setRecheckingBunkr] = useState(false);
+  const [recheckingSeedbox, setRecheckingSeedbox] = useState(false);
   const [jobsHydrated, setJobsHydrated] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -144,8 +150,13 @@ export function App() {
   const startupRanRef = useRef(false);
   const filterInitRef = useRef(false);
   const jobsInFlightRef = useRef(false);
+  const jobsReqSeqRef = useRef(0);
+  const jobsAbortRef = useRef<AbortController | null>(null);
+  const lastJobsFetchedAtRef = useRef(0);
+  const consecutivePollErrorsRef = useRef(0);
+  const wakingDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hiddenAtRef = useRef<number | null>(null);
   const pollTickRef = useRef(0);
-  const lastVisFetchRef = useRef(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const toastSeq = useRef(1);
@@ -286,16 +297,47 @@ export function App() {
   }, []);
 
   const loadJobs = useCallback(
-    async (opts?: { silent?: boolean; reconcile?: boolean | 'force' }) => {
-      if (opts?.silent && jobsInFlightRef.current) return;
+    async (opts?: {
+      silent?: boolean;
+      reconcile?: boolean | 'force';
+      fast?: boolean;
+      wakeup?: boolean;
+      supersede?: boolean;
+    }): Promise<boolean> => {
+      if (opts?.silent && !opts?.supersede && jobsInFlightRef.current) return false;
+      if (opts?.supersede && jobsAbortRef.current) {
+        jobsAbortRef.current.abort();
+      }
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      jobsAbortRef.current = ctrl;
+      const reqSeq = ++jobsReqSeqRef.current;
       jobsInFlightRef.current = true;
+
       if (!opts?.silent) setJobsLoading(true);
+      if (opts?.wakeup) {
+        if (wakingDelayTimerRef.current) clearTimeout(wakingDelayTimerRef.current);
+        // Delay 250ms before showing heartbeat / dimming so fast loads never flicker
+        wakingDelayTimerRef.current = setTimeout(() => {
+          if (jobsReqSeqRef.current === reqSeq) setWakingSync(true);
+        }, 250);
+      }
+
       try {
         const res = await api.listJobs({
           status: statusFilter,
           q: searchQuery,
-          reconcile: opts?.reconcile ?? true,
+          reconcile: opts?.fast ? false : (opts?.reconcile ?? true),
+          fast: opts?.fast,
+          signal: ctrl?.signal,
+          timeoutMs: opts?.fast ? 12_000 : 18_000,
         });
+        if (jobsReqSeqRef.current !== reqSeq) return false;
+
+        const nowMs = Date.now();
+        lastJobsFetchedAtRef.current = nowMs;
+        setLastJobsFetchedAt(nowMs);
+        consecutivePollErrorsRef.current = 0;
+        setJobsSyncError(null);
         setJobs(res.jobs);
         setStats(res.stats);
 
@@ -318,18 +360,40 @@ export function App() {
             .filter((j) => j.status !== 'completed' && j.status !== 'failed' && j.status !== 'cancelled')
             .map((j) => j.id),
         );
+        return true;
       } catch (err) {
+        if (jobsReqSeqRef.current !== reqSeq) return false;
+        if (err instanceof DOMException && err.name === 'AbortError' && ctrl?.signal.aborted) {
+          return false;
+        }
         if (err instanceof ApiError && err.isChallenge) {
           setVerifyNeeded(true);
         } else if (err instanceof ApiError && err.status === 401) {
           setAuthState('anon');
-        } else if (!opts?.silent) {
-          notify(err instanceof Error ? err.message : 'Failed to load jobs', 'err');
+        } else {
+          const msg = err instanceof Error ? err.message : 'Unable to reach Squash API';
+          consecutivePollErrorsRef.current += 1;
+          // Show red connection-lost state immediately on wake-up/manual failure, or after 2 consecutive poll blips
+          if (!opts?.silent || opts?.wakeup || consecutivePollErrorsRef.current >= 2) {
+            setJobsSyncError(msg);
+          }
+          if (!opts?.silent) {
+            notify(msg, 'err');
+          }
         }
+        return false;
       } finally {
-        jobsInFlightRef.current = false;
-        setJobsHydrated(true);
-        if (!opts?.silent) setJobsLoading(false);
+        if (jobsReqSeqRef.current === reqSeq) {
+          jobsInFlightRef.current = false;
+          if (jobsAbortRef.current === ctrl) jobsAbortRef.current = null;
+          if (wakingDelayTimerRef.current) {
+            clearTimeout(wakingDelayTimerRef.current);
+            wakingDelayTimerRef.current = null;
+          }
+          setWakingSync(false);
+          setJobsHydrated(true);
+          if (!opts?.silent) setJobsLoading(false);
+        }
       }
     },
     [statusFilter, searchQuery, appSettings.browserNotifications, notify],
@@ -418,7 +482,7 @@ export function App() {
       return;
     }
     const t = setTimeout(() => {
-      void loadJobs({ silent: false, reconcile: false });
+      void loadJobs({ silent: false, reconcile: false, fast: true, supersede: true });
     }, 350);
     return () => clearTimeout(t);
   }, [authState, statusFilter, searchQuery, loadJobs]);
@@ -428,30 +492,136 @@ export function App() {
       j.config?.telegramRelay &&
       (j.config.telegramRelay.status === 'queued' || j.config.telegramRelay.status === 'running'),
   );
+  const hasLiveWork = stats.activeJobs > 0 || hasActiveRelay;
 
-  // Gentle 15-second polling while jobs or in-place Telegram relays are active (matches 12s runner heartbeat,
-  // pauses when tab is hidden or verification is needed, and reconciles GitHub only ~1/min)
+  // Two-phase wake-up sync: fast D1 snapshot first (~200ms) so progress bars update immediately,
+  // followed quietly by GitHub/Seedbox reconciliation when active jobs or relays exist.
+  const triggerWakeupSync = useCallback(
+    async (opts?: { force?: boolean }) => {
+      if (authState !== 'authed' || verifyNeeded) return;
+      const staleMs = Date.now() - lastJobsFetchedAtRef.current;
+      if (hasLiveWork) {
+        if (!opts?.force && staleMs < 12_000) return;
+        const ok = await loadJobs({ silent: true, fast: true, wakeup: true, supersede: true });
+        if (ok && !document.hidden) {
+          void loadJobs({ silent: true, reconcile: true });
+        }
+      } else if (opts?.force || staleMs >= 30_000) {
+        // Silent check (no heartbeat/dimming) so Telegram-started jobs appear automatically
+        void loadJobs({ silent: true, fast: true });
+      }
+    },
+    [authState, verifyNeeded, hasLiveWork, loadJobs],
+  );
+
+  // Gentle 15-second live polling while jobs or in-place Telegram relays are active
   useEffect(() => {
-    if (authState !== 'authed' || (stats.activeJobs === 0 && !hasActiveRelay) || verifyNeeded) return;
+    if (authState !== 'authed' || !hasLiveWork || verifyNeeded || !isOnline) return;
     const t = setInterval(() => {
       if (document.hidden) return;
       pollTickRef.current += 1;
       const shouldReconcile = pollTickRef.current % 4 === 0;
       void loadJobs({ silent: true, reconcile: shouldReconcile });
     }, 15_000);
+    return () => clearInterval(t);
+  }, [authState, hasLiveWork, verifyNeeded, isOnline, loadJobs]);
+
+  // Always-on tab visibility & browser online/offline listeners while authenticated
+  useEffect(() => {
+    if (authState !== 'authed') return;
     const onVisibility = () => {
-      if (document.hidden) return;
-      const now = Date.now();
-      if (now - lastVisFetchRef.current < 8_000) return;
-      lastVisFetchRef.current = now;
-      void loadJobs({ silent: true, reconcile: true });
+      if (document.hidden) {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      const hiddenDur = hiddenAtRef.current ? Date.now() - hiddenAtRef.current : 0;
+      hiddenAtRef.current = null;
+      if (page === 'jobs') {
+        void triggerWakeupSync({ force: hiddenDur >= 10_000 && hasLiveWork });
+      }
+    };
+    const onOnline = () => {
+      setIsOnline(true);
+      void triggerWakeupSync({ force: true });
+    };
+    const onOffline = () => {
+      setIsOnline(false);
     };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
     return () => {
-      clearInterval(t);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
     };
-  }, [authState, stats.activeJobs, hasActiveRelay, verifyNeeded, loadJobs]);
+  }, [authState, page, hasLiveWork, triggerWakeupSync]);
+
+  // Trigger wake-up sync when switching into Jobs tab with stale data (e.g., returned on New Job then clicked Jobs)
+  useEffect(() => {
+    if (authState !== 'authed' || page !== 'jobs' || !jobsHydrated) return;
+    void triggerWakeupSync();
+  }, [authState, page, jobsHydrated, triggerWakeupSync]);
+
+  useEffect(() => {
+    return () => {
+      if (wakingDelayTimerRef.current) clearTimeout(wakingDelayTimerRef.current);
+      if (jobsAbortRef.current) jobsAbortRef.current.abort();
+    };
+  }, []);
+
+  const handleRecheckSeedboxTopbar = useCallback(async () => {
+    if (recheckingSeedbox) return;
+    setRecheckingSeedbox(true);
+    try {
+      const res = await api.seedboxStatus();
+      if (res.health) {
+        setSeedboxHealth(res.health);
+        notify(
+          res.health.ok
+            ? `${res.health.label || 'Seedbox'} is online`
+            : `${res.health.label || 'Seedbox'} unreachable (${res.health.error || 'offline'})`,
+          res.health.ok ? 'ok' : 'warn',
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Seedbox check failed', 'err');
+    } finally {
+      setRecheckingSeedbox(false);
+    }
+  }, [recheckingSeedbox, notify]);
+
+  const handleRecheckBunkr = useCallback(async () => {
+    if (recheckingBunkr) return;
+    setRecheckingBunkr(true);
+    try {
+      const res = await api.bunkrHealth();
+      if (res.health) {
+        setBunkrHealth(res.health);
+        notify(
+          res.health.ok ? 'Bunkr is online' : `Bunkr unavailable (${res.health.error || 'offline'})`,
+          res.health.ok ? 'ok' : 'warn',
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Bunkr check failed', 'err');
+    } finally {
+      setRecheckingBunkr(false);
+    }
+  }, [recheckingBunkr, notify]);
+
+  const handleRetrySync = useCallback(async () => {
+    if (syncStatus === 'error') {
+      setSyncStatus('saving');
+      try {
+        await api.saveComposerState(composerState);
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('error');
+      }
+    }
+    await loadJobs({ silent: false, reconcile: 'force', supersede: true });
+  }, [syncStatus, composerState, loadJobs]);
 
   // Auto-save GUI composer state to Cloudflare D1 (debounced 900ms to prevent slider bursts)
   const handleComposerStateChange = useCallback((next: ComposerSavedState) => {
@@ -557,6 +727,30 @@ export function App() {
   );
 
   const runnerCores = repoInfo && !repoInfo.isPrivate ? 4 : 2;
+  const hasActiveSeedboxJob = jobs.some(
+    (j) =>
+      j.status !== 'completed' &&
+      j.status !== 'failed' &&
+      j.status !== 'cancelled' &&
+      j.config?.torrentEngine === 'seedbox',
+  );
+  const apiDisconnected = !isOnline || Boolean(jobsSyncError) || syncStatus === 'error';
+  const bunkrCritical = Boolean(bunkrHealth && !bunkrHealth.ok && !composerState.config.fallbackToRelease);
+  const bunkrDegraded = Boolean(bunkrHealth && !bunkrHealth.ok && composerState.config.fallbackToRelease);
+  const seedboxDegraded = Boolean(
+    seedboxHealth?.configured && !seedboxHealth.ok && appSettings.seedboxEnabled !== false && hasActiveSeedboxJob,
+  );
+
+  const backdropTone: BackdropTone =
+    apiDisconnected || bunkrCritical
+      ? 'rose'
+      : verifyNeeded || bunkrDegraded || seedboxDegraded
+        ? 'amber'
+        : 'emerald';
+
+  const backdropPulse =
+    backdropTone === 'emerald' && page === 'jobs' && hasLiveWork && (wakingSync || jobsLoading);
+
   const statsLoading = !bootstrapHydrated && !jobsHydrated;
 
   return (
@@ -573,7 +767,7 @@ export function App() {
         />
       ) : authState === 'authed' ? (
         <>
-          <CylindricalBackdrop />
+          <CylindricalBackdrop tone={backdropTone} pulse={backdropPulse} />
           <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
@@ -601,10 +795,7 @@ export function App() {
               type="button"
               className="nav-btn"
               aria-current={page === 'jobs' ? 'page' : undefined}
-              onClick={() => {
-                setPage('jobs');
-                void loadJobs({ silent: true, reconcile: true });
-              }}
+              onClick={() => setPage('jobs')}
             >
               <Activity size={14} />
               <span>Jobs</span>
@@ -635,17 +826,39 @@ export function App() {
           </nav>
 
           <div className="topbar-meta">
-            <span
-              className="status-pill hide-sm"
-              title="All GUI settings & presets auto-save to Cloudflare D1"
+            <button
+              type="button"
+              className="status-pill status-pill-btn hide-sm"
+              onClick={() => void handleRetrySync()}
+              title={
+                !isOnline
+                  ? 'Browser is offline — click to retry once connected'
+                  : jobsSyncError
+                    ? `API sync error: ${jobsSyncError} — click to retry`
+                    : syncStatus === 'error'
+                      ? 'Settings failed to save — click to retry'
+                      : 'All GUI settings & presets auto-save to Cloudflare D1 (click to force sync)'
+              }
             >
-              {syncStatus === 'saving' ? (
+              {!isOnline ? (
+                <>
+                  <span className="dot err" /> offline
+                </>
+              ) : jobsSyncError ? (
+                <>
+                  <span className="dot err" /> api err
+                </>
+              ) : syncStatus === 'saving' ? (
                 <>
                   <Loader2 size={11} className="spin" /> saving
                 </>
               ) : syncStatus === 'error' ? (
                 <>
                   <span className="dot err" /> sync err
+                </>
+              ) : wakingSync ? (
+                <>
+                  <Loader2 size={11} className="spin" style={{ color: 'var(--cyan)' }} /> syncing
                 </>
               ) : (
                 <>
@@ -654,24 +867,48 @@ export function App() {
                   synced
                 </>
               )}
-            </span>
+            </button>
 
-            <span
-              className="status-pill hide-md"
-              title={bunkrHealth?.nodeUrl ? `Bunkr node: ${bunkrHealth.nodeUrl}` : bunkrHealth?.error || 'Checking Bunkr'}
+            <button
+              type="button"
+              className="status-pill status-pill-btn hide-md"
+              disabled={recheckingBunkr}
+              onClick={() => void handleRecheckBunkr()}
+              title={
+                bunkrHealth?.nodeUrl
+                  ? `Bunkr node: ${bunkrHealth.nodeUrl} (click to re-check)`
+                  : `${bunkrHealth?.error || 'Checking Bunkr'} (click to re-check)`
+              }
             >
-              <span className={`dot ${bunkrHealth?.ok ? 'ok' : bunkrHealth ? 'err' : 'warn'}`} />
+              {recheckingBunkr ? (
+                <Loader2 size={10} className="spin" />
+              ) : (
+                <span className={`dot ${bunkrHealth?.ok ? 'ok' : bunkrHealth ? 'err' : 'warn'}`} />
+              )}
               bunkr
-            </span>
+            </button>
 
-            {seedboxHealth?.ok ? (
-              <span
-                className="status-pill hide-md"
-                title={`${seedboxHealth.label || 'Seedbox'} · ${fmtBytes(seedboxHealth.freeDiskBytes ?? 0, 1)} free · ${(seedboxHealth.transport || 'ftps').toUpperCase()}`}
+            {seedboxHealth?.ok || seedboxDegraded ? (
+              <button
+                type="button"
+                className="status-pill status-pill-btn hide-md"
+                disabled={recheckingSeedbox}
+                onClick={() => void handleRecheckSeedboxTopbar()}
+                title={
+                  seedboxHealth?.ok
+                    ? `${seedboxHealth.label || 'Seedbox'} · ${fmtBytes(seedboxHealth.freeDiskBytes ?? 0, 1)} free · ${(seedboxHealth.transport || 'ftps').toUpperCase()} (click to re-check)`
+                    : `${seedboxHealth?.label || 'Seedbox'} offline: ${seedboxHealth?.error || 'unreachable'} (click to re-check)`
+                }
               >
-                <span className="dot ok" />
-                seedbox · {Math.round((seedboxHealth.freeDiskBytes ?? 0) / (1024 ** 3))}G
-              </span>
+                {recheckingSeedbox ? (
+                  <Loader2 size={10} className="spin" />
+                ) : (
+                  <span className={`dot ${seedboxHealth?.ok ? 'ok' : 'warn'}`} />
+                )}
+                {seedboxHealth?.ok
+                  ? `seedbox · ${Math.round((seedboxHealth.freeDiskBytes ?? 0) / (1024 ** 3))}G`
+                  : 'seedbox · offline'}
+              </button>
             ) : null}
           </div>
         </div>
@@ -744,13 +981,16 @@ export function App() {
             onRefreshTelegramRecipients={refreshTelegramRecipients}
             onOpenSettings={() => setPage('settings')}
             loading={jobsLoading}
+            wakingSync={wakingSync}
+            syncError={!isOnline ? 'Browser is offline' : jobsSyncError}
+            lastSyncedAt={lastJobsFetchedAt}
             initialLoading={!jobsHydrated}
             statsLoading={statsLoading}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}
             searchQuery={searchQuery}
             onSearchQueryChange={setSearchQuery}
-            onRefresh={() => loadJobs({ silent: false, reconcile: 'force' })}
+            onRefresh={() => loadJobs({ silent: false, reconcile: 'force', supersede: true }).then(() => {})}
             onLoadIntoComposer={handleLoadIntoComposer}
             notify={notify}
           />

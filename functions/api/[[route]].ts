@@ -2868,13 +2868,16 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
     // 10. Jobs (List + Reconcile, Create Single/Batch, Cancel, Retry, Delete, Release cleanup)
     if (path === '/api/jobs' && request.method === 'GET') {
+      const isFast = url.searchParams.get('fast') === '1';
       const recParam = url.searchParams.get('reconcile');
-      if (recParam !== '0') {
-        await reconcileActiveJobs(env, { force: recParam === 'force' }).catch(() => {});
-        await maybeAutoPurgeOldRuns(env).catch(() => {});
+      if (!isFast) {
+        if (recParam !== '0') {
+          await reconcileActiveJobs(env, { force: recParam === 'force' }).catch(() => {});
+          await maybeAutoPurgeOldRuns(env).catch(() => {});
+        }
+        // Sync live Seedbox progress & auto-dispatch any deferred Seedbox jobs that just hit 100%
+        await checkDeferredSeedboxJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
       }
-      // Sync live Seedbox progress & auto-dispatch any deferred Seedbox jobs that just hit 100%
-      await checkDeferredSeedboxJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
       const statusFilter = (url.searchParams.get('status') || 'all').toLowerCase();
       const q = (url.searchParams.get('q') || '').trim().toLowerCase();
       const defaultLimit = statusFilter === 'active' ? 200 : 120;
@@ -2940,7 +2943,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       });
       const appSettings = await getAppSettings(env);
       // Enrich queued Seedbox jobs with live Giga-Rapid download progress so UI never sits stuck at 0% while Seedbox downloads
-      if (appSettings.seedboxEnabled !== false) {
+      if (!isFast && appSettings.seedboxEnabled !== false) {
         const queuedSbHashes = Array.from(
           new Set(
             jobs

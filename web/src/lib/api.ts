@@ -35,16 +35,43 @@ export class ApiError extends Error {
 export const VERIFY_NEEDED_EVENT = 'squash:verify-needed';
 export const VERIFY_OK_EVENT = 'squash:verify-ok';
 
-async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: 'same-origin',
-    cache: 'no-store',
-    ...init,
-    headers: {
-      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers || {}),
-    },
-  });
+async function req<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let ctrl: AbortController | null = null;
+  let signal = init?.signal;
+  if (timeoutMs && timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    ctrl = new AbortController();
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        ctrl.abort();
+      } else {
+        init.signal.addEventListener('abort', () => ctrl?.abort(), { once: true });
+      }
+    }
+    signal = ctrl.signal;
+    timer = setTimeout(() => ctrl?.abort(), timeoutMs);
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      ...init,
+      ...(signal ? { signal } : {}),
+      headers: {
+        ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    if (err instanceof DOMException && err.name === 'AbortError' && !init?.signal?.aborted) {
+      throw new ApiError('Request timed out — check your internet connection.', 408);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const ctype = (res.headers.get('content-type') || '').toLowerCase();
   const mitigated = (res.headers.get('x-vercel-mitigated') || '').toLowerCase();
   const rawText = await res.text();
@@ -204,14 +231,26 @@ export const api = {
   getInspection: (id: string) =>
     req<{ ok: boolean; inspection: InspectionResponse }>(`/api/inspect/${encodeURIComponent(id)}`),
 
-  listJobs: (params?: { status?: string; q?: string; reconcile?: boolean | 'force' }) => {
+  listJobs: (params?: {
+    status?: string;
+    q?: string;
+    reconcile?: boolean | 'force';
+    fast?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     if (params?.q?.trim()) qs.set('q', params.q.trim());
-    if (params?.reconcile === false) qs.set('reconcile', '0');
+    if (params?.fast) qs.set('fast', '1');
+    else if (params?.reconcile === false) qs.set('reconcile', '0');
     else if (params?.reconcile === 'force') qs.set('reconcile', 'force');
     const s = qs.toString();
-    return req<{ ok: boolean; jobs: JobRecord[]; stats: DashboardStats }>(`/api/jobs${s ? '?' + s : ''}`);
+    return req<{ ok: boolean; jobs: JobRecord[]; stats: DashboardStats }>(
+      `/api/jobs${s ? '?' + s : ''}`,
+      params?.signal ? { signal: params.signal } : undefined,
+      params?.timeoutMs ?? 15_000,
+    );
   },
 
   createJobs: (payload: {
@@ -383,6 +422,7 @@ export const api = {
   deleteJobRelease: (id: string) =>
     req<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}/release`, { method: 'DELETE' }),
 
+  bunkrHealth: () => req<{ ok: boolean; health: BunkrHealth }>('/api/bunkr/health', undefined, 10_000),
   listAlbums: () => req<{ ok: boolean; albums: BunkrAlbum[] }>('/api/bunkr/albums'),
   createAlbum: (payload: { name: string; description?: string; public?: boolean }) =>
     req<{ ok: boolean; album: BunkrAlbum }>('/api/bunkr/albums', { method: 'POST', body: JSON.stringify(payload) }),

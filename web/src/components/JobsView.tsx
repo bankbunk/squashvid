@@ -98,6 +98,9 @@ interface JobsViewProps {
   onRefreshTelegramRecipients?: () => Promise<void>;
   onOpenSettings?: () => void;
   loading: boolean;
+  wakingSync?: boolean;
+  syncError?: string | null;
+  lastSyncedAt?: number | null;
   initialLoading?: boolean;
   statsLoading?: boolean;
   statusFilter: string;
@@ -120,6 +123,9 @@ export function JobsView({
   onRefreshTelegramRecipients,
   onOpenSettings,
   loading,
+  wakingSync = false,
+  syncError = null,
+  lastSyncedAt = null,
   initialLoading = false,
   statsLoading = false,
   statusFilter,
@@ -604,13 +610,28 @@ export function JobsView({
             <div className="kpi-card">
               <div className="kpi-label">
                 <span>Active Runners</span>
-                <Activity size={13} style={{ color: stats.activeJobs > 0 ? 'var(--cyan)' : 'var(--text-3)' }} />
+                <Activity
+                  size={13}
+                  style={{
+                    color: syncError ? 'var(--rose)' : stats.activeJobs > 0 ? 'var(--cyan)' : 'var(--text-3)',
+                  }}
+                />
               </div>
               <div className="kpi-val" style={{ color: stats.activeJobs > 0 ? 'var(--cyan)' : 'var(--text-1)' }}>
                 {stats.activeJobs}
               </div>
-              <div className="kpi-sub">
-                {stats.activeJobs > 0 ? 'Live polling every 15s' : 'Idle · 0 min/s'}
+              <div className="kpi-sub" aria-live="polite">
+                {syncError ? (
+                  <span style={{ color: 'var(--rose)' }} title={syncError}>
+                    Connection lost{lastSyncedAt ? ` · ${fmtRelativeTime(new Date(lastSyncedAt).toISOString())}` : ''}
+                  </span>
+                ) : wakingSync ? (
+                  <span style={{ color: 'var(--cyan)' }}>Updating progress…</span>
+                ) : stats.activeJobs > 0 ? (
+                  'Live polling every 15s'
+                ) : (
+                  'Idle · 0 min/s'
+                )}
               </div>
             </div>
 
@@ -695,8 +716,9 @@ export function JobsView({
             disabled={loading}
             onClick={() => void onRefresh()}
             aria-label="Refresh jobs"
+            title={wakingSync ? 'Syncing latest progress…' : 'Refresh jobs'}
           >
-            <RefreshCw size={13} className={loading ? 'spin' : ''} />
+            <RefreshCw size={13} className={loading || wakingSync ? 'spin' : ''} />
           </button>
           {retryableFailedJobs.length > 0 ? (
             <button
@@ -1322,13 +1344,18 @@ export function JobsView({
                         </div>
                       ))}
                     </div>
-                    <div className="bar-track">
+                    <div className={wakingSync ? 'bar-track job-live-syncing' : 'bar-track'}>
                       <div className="bar-fill cyan" style={{ width: `${Math.max(2, job.progress_pct)}%` }} />
                     </div>
-                    <div className="row-between mono" style={{ fontSize: 11.5, color: 'var(--text-2)', flexWrap: 'wrap', gap: 8 }}>
+                    <div
+                      className={wakingSync ? 'row-between mono job-live-syncing' : 'row-between mono'}
+                      style={{ fontSize: 11.5, color: 'var(--text-2)', flexWrap: 'wrap', gap: 8 }}
+                    >
                       <span>
                         <strong style={{ color: 'var(--cyan)' }}>{job.progress_pct.toFixed(1)}%</strong> · {stageText}
-                        {staleMin >= 3 ? (
+                        {wakingSync ? (
+                          <span style={{ color: 'var(--cyan)', marginLeft: 8 }}>· syncing…</span>
+                        ) : staleMin >= 3 ? (
                           <span style={{ color: '#fbbf24', marginLeft: 8 }} title="No heartbeat received recently — click Refresh to sync with GitHub Actions">
                             · updated {staleMin}m ago
                           </span>

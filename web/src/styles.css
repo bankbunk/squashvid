@@ -21,7 +21,9 @@ input:is(:autofill,:-webkit-autofill):focus-visible{outline:2px solid var(--acce
   input[type='range']{appearance:none;background:var(--border);height:4px;border-radius:2px}
   input[type='range']::-webkit-slider-thumb{appearance:none;width:14px;height:14px;border-radius:2px;background:var(--accent);cursor:pointer}
 }
-.backdrop-canvas{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;display:block}
+.backdrop-canvas{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;display:block;transition:opacity 240ms ease}
+@keyframes backdrop-heartbeat{0%,100%{opacity:1}50%{opacity:0.44}}
+@media (prefers-reduced-motion: no-preference){.backdrop-canvas.is-pulse{animation:backdrop-heartbeat 1.5s ease-in-out infinite}}
 .app-shell{position:relative;z-index:1;min-height:100vh;display:flex;flex-direction:column}
 .topbar{position:sticky;top:0;z-index:40;background:rgba(9,10,13,0.86);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
 .topbar-inner{max-width:1240px;margin:0 auto;padding:0 20px;height:52px;display:flex;align-items:center;justify-content:space-between;gap:16px}
@@ -38,6 +40,10 @@ input:is(:autofill,:-webkit-autofill):focus-visible{outline:2px solid var(--acce
 .nav-count.live{background:var(--cyan-dim);border-color:rgba(56,189,248,0.4);color:var(--cyan)}
 .topbar-meta{display:flex;align-items:center;gap:10px;flex-shrink:0}
 .status-pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-panel);color:var(--text-2);font-size:11.5px;font-family:var(--font-mono);white-space:nowrap}
+.status-pill-btn{cursor:pointer;transition:border-color var(--t-fast),color var(--t-fast),background-color var(--t-fast)}
+.status-pill-btn:hover:not(:disabled){border-color:var(--border-strong);color:var(--text-1);background:var(--bg-raised)}
+.status-pill-btn:disabled{opacity:0.65;cursor:wait}
+.job-live-syncing{opacity:0.58;transition:opacity var(--t-med)}
 .dot{width:6px;height:6px;border-radius:50%;background:var(--text-3);flex-shrink:0}
 .dot.ok{background:var(--accent)}
 .dot.warn{background:var(--amber)}

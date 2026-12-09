@@ -10539,15 +10539,18 @@ var onRequest = async (ctx) => {
       );
     }
     if (path === "/api/jobs" && request.method === "GET") {
+      const isFast = url.searchParams.get("fast") === "1";
       const recParam = url.searchParams.get("reconcile");
-      if (recParam !== "0") {
-        await reconcileActiveJobs(env, { force: recParam === "force" }).catch(() => {
-        });
-        await maybeAutoPurgeOldRuns(env).catch(() => {
+      if (!isFast) {
+        if (recParam !== "0") {
+          await reconcileActiveJobs(env, { force: recParam === "force" }).catch(() => {
+          });
+          await maybeAutoPurgeOldRuns(env).catch(() => {
+          });
+        }
+        await checkDeferredSeedboxJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
         });
       }
-      await checkDeferredSeedboxJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
-      });
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
       const defaultLimit = statusFilter === "active" ? 200 : 120;
@@ -10609,7 +10612,7 @@ var onRequest = async (ctx) => {
         return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid));
       });
       const appSettings = await getAppSettings(env);
-      if (appSettings.seedboxEnabled !== false) {
+      if (!isFast && appSettings.seedboxEnabled !== false) {
         const queuedSbHashes = Array.from(
           new Set(
             jobs.filter((j) => j.status === "queued" && j.config?.torrentEngine === "seedbox" && j.config?.seedboxHash).map((j) => String(j.config.seedboxHash || "").trim().toLowerCase()).filter(Boolean)
