@@ -210,6 +210,7 @@ export function ComposerView({
   const [cookies, setCookies] = useState('');
   const [dragging, setDragging] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [preflightProgress, setPreflightProgress] = useState<{ done: number; total: number } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [preflights, setPreflights] = useState<Array<PreflightItemResult & { inspectionId?: string }>>([]);
   const [overrideErrors, setOverrideErrors] = useState<Record<string, boolean>>({});
@@ -261,6 +262,7 @@ export function ComposerView({
   const [tgEditDraft, setTgEditDraft] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const autoInspectedMagnetsRef = useRef<Set<string>>(new Set());
+  const preflightRunIdRef = useRef(0);
 
   async function refreshTgInbox(silent = true) {
     if (!silent) setTgLoading(true);
@@ -393,7 +395,7 @@ export function ComposerView({
     }
   }
 
-  const parsedUrls = useMemo(() => {
+  const { parsedUrls, droppedUrlCount } = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
     for (const raw of urlsText.split(/\r?\n/)) {
@@ -402,7 +404,11 @@ export function ComposerView({
       seen.add(t);
       list.push(t);
     }
-    return list.slice(0, 25);
+    const maxBatch = 200;
+    return {
+      parsedUrls: list.slice(0, maxBatch),
+      droppedUrlCount: Math.max(0, list.length - maxBatch),
+    };
   }, [urlsText]);
 
   useEffect(() => {
@@ -435,9 +441,12 @@ export function ComposerView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefillUrl, onPrefillConsumed]);
 
-  // Smart auto-preflight 750ms after URL list changes (free Cloudflare Worker check!)
+  // Smart auto-preflight after URL list changes (free Cloudflare Worker check!)
   useEffect(() => {
     if (!parsedUrls.length) {
+      preflightRunIdRef.current += 1;
+      setChecking(false);
+      setPreflightProgress(null);
       setPreflights([]);
       setLastCheckedKey('');
       autoInspectedMagnetsRef.current.clear();
@@ -671,35 +680,70 @@ export function ComposerView({
 
   async function runPreflight(urls = parsedUrls, silent = false) {
     if (!urls.length) return;
+    const runId = ++preflightRunIdRef.current;
+    const CHUNK_SIZE = 10;
+    const isLarge = urls.length > CHUNK_SIZE;
     setChecking(true);
+    setPreflightProgress(isLarge ? { done: 0, total: urls.length } : null);
     setLastCheckedKey(urls.join('\n') + '|' + state.config.sourceOverride);
+    if (isLarge) {
+      // Keep any already-checked items that are still in the URL list while new chunks stream in
+      const urlSet = new Set(urls);
+      setPreflights((prev) => prev.filter((p) => urlSet.has(p.url) || urlSet.has(p.normalizedUrl)));
+    }
+
+    const accumulated: Array<PreflightItemResult & { inspectionId?: string }> = [];
+    let failedChunks = 0;
+
     try {
-      const res = await api.preflight({
-        urls,
-        referer: state.config.referer || undefined,
-        userAgent: state.config.userAgent || undefined,
-        cookie: cookies && !cookies.includes('\t') ? cookies : undefined,
-        sourceOverride: state.config.sourceOverride,
-      });
-      setPreflights(res.items);
-      // Pre-select video files automatically for any parsed torrent/Gofile/Pixeldrain album
-      setSelectedByUrl((prev) => {
-        const next = { ...prev };
-        for (const it of res.items) {
-          if (it.files?.length && !next[it.normalizedUrl]) {
-            next[it.normalizedUrl] = chooseInitialTorrentSelection(it.files);
-          }
+      for (let offset = 0; offset < urls.length; offset += CHUNK_SIZE) {
+        if (preflightRunIdRef.current !== runId) return;
+        const slice = urls.slice(offset, offset + CHUNK_SIZE);
+        try {
+          const res = await api.preflight({
+            urls: slice,
+            referer: state.config.referer || undefined,
+            userAgent: state.config.userAgent || undefined,
+            cookie: cookies && !cookies.includes('\t') ? cookies : undefined,
+            sourceOverride: state.config.sourceOverride,
+            skipHealthCheck: offset > 0,
+          });
+          if (preflightRunIdRef.current !== runId) return;
+          accumulated.push(...res.items);
+          setPreflights([...accumulated]);
+          // Pre-select video files automatically for any parsed torrent/Gofile/Pixeldrain/Bunkr album
+          setSelectedByUrl((prev) => {
+            const next = { ...prev };
+            for (const it of res.items) {
+              if (it.files?.length && !next[it.normalizedUrl]) {
+                next[it.normalizedUrl] = chooseInitialTorrentSelection(it.files);
+              }
+            }
+            return next;
+          });
+        } catch (chunkErr) {
+          failedChunks += 1;
+          if (!isLarge) throw chunkErr;
         }
-        return next;
-      });
+        if (isLarge && preflightRunIdRef.current === runId) {
+          setPreflightProgress({ done: Math.min(urls.length, offset + slice.length), total: urls.length });
+        }
+      }
+      if (preflightRunIdRef.current !== runId) return;
       if (!silent) {
-        const okCount = res.items.filter((i) => i.status === 'ready').length;
-        notify(`Checked ${res.items.length} link(s): ${okCount} verified ready`, 'info');
+        const okCount = accumulated.filter((i) => i.status === 'ready').length;
+        const warnNote = failedChunks > 0 ? ` (${failedChunks} batch error${failedChunks === 1 ? '' : 's'})` : '';
+        notify(`Checked ${accumulated.length} link(s): ${okCount} verified ready${warnNote}`, failedChunks > 0 ? 'warn' : 'info');
       }
     } catch (err) {
-      if (!silent) notify(err instanceof Error ? err.message : 'Pre-flight check failed', 'err');
+      if (preflightRunIdRef.current === runId && !silent) {
+        notify(err instanceof Error ? err.message : 'Pre-flight check failed', 'err');
+      }
     } finally {
-      setChecking(false);
+      if (preflightRunIdRef.current === runId) {
+        setChecking(false);
+        setPreflightProgress(null);
+      }
     }
   }
 
@@ -1755,7 +1799,11 @@ export function ComposerView({
               title="Run free Cloudflare edge pre-flight check"
             >
               {checking ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
-              {checking ? 'Checking…' : 'Check Links'}
+              {checking
+                ? preflightProgress
+                  ? `Checking ${preflightProgress.done}/${preflightProgress.total}…`
+                  : 'Checking…'
+                : 'Check Links'}
             </button>
           </div>
         </div>
@@ -1784,9 +1832,61 @@ export function ComposerView({
             {dragging ? <div className="dropzone-overlay">Drop .torrent file to parse instantly (0 Actions min)</div> : null}
           </div>
 
+          {droppedUrlCount > 0 ? (
+            <div className="alert warn" style={{ padding: '7px 10px', fontSize: 12 }}>
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              <span>
+                Maximum 200 unique links per batch — {droppedUrlCount} extra line{droppedUrlCount === 1 ? '' : 's'} will wait for your next batch.
+              </span>
+            </div>
+          ) : null}
+
+          {/* Batch preflight progress / summary for large lists */}
+          {preflightProgress || preflights.length > 10 ? (() => {
+            const readyCnt = preflights.filter((p) => p.status === 'ready').length;
+            const errCnt = preflights.filter((p) => p.status === 'error').length;
+            const totalSize = preflights.reduce((a, p) => a + (p.sizeBytes || 0), 0);
+            return (
+              <div
+                className="stack-xs"
+                aria-live="polite"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-2)',
+                }}
+              >
+                <div className="row-between" style={{ gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+                  <span className="mono" style={{ color: 'var(--text-1)' }}>
+                    {preflightProgress
+                      ? `Checking links ${preflightProgress.done} / ${preflightProgress.total}…`
+                      : `Checked ${preflights.length} links`}
+                  </span>
+                  <span className="row-wrap mono" style={{ gap: 8, fontSize: 11.5 }}>
+                    <span style={{ color: 'var(--accent)' }}>{readyCnt} ready</span>
+                    {errCnt > 0 ? <span style={{ color: 'var(--rose)' }}>{errCnt} failed</span> : null}
+                    {totalSize > 0 ? <span style={{ color: 'var(--text-2)' }}>{fmtBytes(totalSize)} total</span> : null}
+                  </span>
+                </div>
+                {preflightProgress ? (
+                  <progress
+                    className="relay-progress"
+                    value={preflightProgress.done}
+                    max={Math.max(1, preflightProgress.total)}
+                    aria-label="Checking links progress"
+                  />
+                ) : null}
+              </div>
+            );
+          })() : null}
+
           {/* Pre-flight status cards */}
           {preflights.length > 0 ? (
-            <div className="stack-sm">
+            <div
+              className="stack-sm"
+              style={preflights.length > 12 ? { maxHeight: 460, overflowY: 'auto', paddingRight: 4 } : undefined}
+            >
               {preflights.map((pf) => {
                 const rem = remoteInspections[pf.normalizedUrl];
                 const pickerFiles = rem?.status === 'ready' ? rem.files : pf.files;

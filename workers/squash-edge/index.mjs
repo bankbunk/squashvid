@@ -5,9 +5,14 @@
  *  - Multi-mirror streaming page probes (Pornkino, SpeedPorn, generic data-servers pages)
  *    where AWS/Vercel IPs get HTTP 403 but Cloudflare edge gets HTTP 200.
  *  - General HTTP HEAD/Range metadata probes & extensible future edge helpers.
+ *  - 1-minute Cron Trigger (`scheduled`) calling signed POST /api/webhook/maintenance for:
+ *      1) 24/7 Seedbox 100% auto-handoff to GitHub Actions runners
+ *      2) Background GitHub job & Telegram relay reconciliation when browser tab is closed
+ *      3) Periodic housekeeping (expired previews, old workflow logs, stale inspections/payloads)
  *
- * Secret binding required:
- *  - WEBHOOK_SECRET (same HMAC-SHA256 secret used between Squash API & runners)
+ * Bindings required:
+ *  - WEBHOOK_SECRET (secret): HMAC-SHA256 secret shared with Squash API
+ *  - WEBHOOK_BASE_URL (plain_text, optional): defaults to https://squashvid.vercel.app
  */
 
 const BROWSER_UA =
@@ -46,6 +51,21 @@ function isPublicHttpUrl(raw) {
   return true;
 }
 
+async function signHmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(secret || '').trim()),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const data = typeof message === 'string' ? new TextEncoder().encode(message) : message;
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, data));
+  return Array.from(mac)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 async function verifyHmac(request, secret, bodyBytes) {
   const ts = request.headers.get('X-Squash-Timestamp') || '';
   const sig = (request.headers.get('X-Squash-Signature') || '').trim().toLowerCase();
@@ -59,17 +79,7 @@ async function verifyHmac(request, secret, bodyBytes) {
   input.set(prefix, 0);
   input.set(bodyBytes, prefix.length);
 
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret.trim()),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, input));
-  const expected = Array.from(mac)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  const expected = await signHmacHex(secret, input);
   if (expected.length !== sig.length) return false;
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
@@ -158,7 +168,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/health') {
-      return json({ ok: true, service: 'squash-edge' });
+      return json({ ok: true, service: 'squash-edge', cron: true });
     }
 
     if (request.method !== 'POST' || url.pathname !== '/probe') {
@@ -261,5 +271,36 @@ export default {
     } catch (err) {
       return json({ ok: false, status: 502, error: err instanceof Error ? err.message : String(err) }, 502);
     }
+  },
+
+  async scheduled(controller, env, ctx) {
+    const run = async () => {
+      const secret = String(env.WEBHOOK_SECRET || '').trim();
+      if (!secret) return;
+      const base = String(env.WEBHOOK_BASE_URL || 'https://squashvid.vercel.app')
+        .trim()
+        .replace(/\/+$/, '');
+      const path = '/api/webhook/maintenance';
+      const bodyStr = JSON.stringify({
+        source: 'cron',
+        scheduledTime: controller?.scheduledTime || Date.now(),
+      });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = await signHmacHex(secret, `${ts}.POST.${path}.${bodyStr}`);
+      const resp = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Squash-Timestamp': ts,
+          'X-Squash-Signature': sig,
+        },
+        body: bodyStr,
+      });
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '');
+        console.error(`[squash-edge cron] maintenance HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      }
+    };
+    ctx.waitUntil(run().catch((err) => console.error('[squash-edge cron] error:', err)));
   },
 };

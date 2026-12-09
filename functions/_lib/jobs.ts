@@ -10,13 +10,17 @@ export async function saveDispatchedRunInfo(
   dispatched: DispatchRunResult | null | undefined,
 ): Promise<void> {
   if (!dispatched?.runId || !jobIds.length) return;
-  const ph = jobIds.map(() => '?').join(',');
-  await env.DB.prepare(
-    `UPDATE jobs SET gh_run_id = COALESCE(gh_run_id, ?), gh_run_url = COALESCE(gh_run_url, ?) WHERE id IN (${ph})`,
-  )
-    .bind(dispatched.runId, dispatched.htmlUrl ?? null, ...jobIds)
-    .run()
-    .catch(() => {});
+  // Chunk IN() queries safely under Cloudflare D1's 100-parameter SQLite limit
+  for (let i = 0; i < jobIds.length; i += 40) {
+    const slice = jobIds.slice(i, i + 40);
+    const ph = slice.map(() => '?').join(',');
+    await env.DB.prepare(
+      `UPDATE jobs SET gh_run_id = COALESCE(gh_run_id, ?), gh_run_url = COALESCE(gh_run_url, ?) WHERE id IN (${ph})`,
+    )
+      .bind(dispatched.runId, dispatched.htmlUrl ?? null, ...slice)
+      .run()
+      .catch(() => {});
+  }
 }
 
 export interface CancelJobResult {

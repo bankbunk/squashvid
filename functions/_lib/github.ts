@@ -108,7 +108,7 @@ export interface WorkflowRunJob {
 
 export async function listWorkflowRunJobs(env: Env, runId: number): Promise<WorkflowRunJob[]> {
   const all: WorkflowRunJob[] = [];
-  for (let page = 1; page <= 2; page++) {
+  for (let page = 1; page <= 3; page++) {
     const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/jobs?per_page=100&page=${page}`, {
       headers: ghHeaders(env),
     });

@@ -170,8 +170,9 @@ export const api = {
     userAgent?: string;
     cookie?: string;
     sourceOverride?: SourceType;
+    skipHealthCheck?: boolean;
   }) =>
-    req<{ ok: boolean; bunkrHealth: BunkrHealth; items: Array<PreflightItemResult & { inspectionId?: string }> }>(
+    req<{ ok: boolean; bunkrHealth: BunkrHealth | null; items: Array<PreflightItemResult & { inspectionId?: string }> }>(
       '/api/preflight',
       { method: 'POST', body: JSON.stringify(payload) },
     ),

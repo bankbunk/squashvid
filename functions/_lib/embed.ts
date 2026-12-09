@@ -269,32 +269,59 @@ export async function resolveEmbedPreflight(
     title = extracted.title;
     mirrors = extracted.mirrors;
   } else {
-    // 1. Try direct edge fetch first; on 403/block/error fall back automatically to Cloudflare Edge Worker!
-    let directOk = false;
+    let host = '';
     try {
-      const r = await fetchTimed(trimmed, { headers: PAGE_HEADERS }, 5500);
-      lastStatus = r.status;
-      if (r.status === 404 || r.status === 410) {
-        notFound = true;
-      } else if (r.ok) {
-        const extracted = extractEmbedMirrorsFromHtml(await r.text());
-        title = extracted.title;
-        mirrors = extracted.mirrors;
-        directOk = true;
-      }
+      host = new URL(trimmed).hostname.toLowerCase();
     } catch {
-      /* fall through to Cloudflare Edge Worker */
+      /* ignore */
     }
+    const preferEdgeWorker = Boolean(env?.EDGE_WORKER_URL && EMBED_PAGE_HOST_RE.test(host));
+    let resolvedViaEdge = false;
 
-    if (!directOk && !notFound && env?.EDGE_WORKER_URL) {
+    // For known Cloudflare-protected embed hosts (pornkino/speedporn), go straight through
+    // the Cloudflare Edge Worker to skip Vercel's guaranteed HTTP 403 round-trip.
+    if (preferEdgeWorker) {
       const cfRes = await callEdgeWorkerProbe(env, trimmed, 'embed');
       if (cfRes) {
         lastStatus = cfRes.status ?? lastStatus;
         if (cfRes.status === 404 || cfRes.status === 410) {
           notFound = true;
+          resolvedViaEdge = true;
         } else if (cfRes.ok && Array.isArray(cfRes.mirrors)) {
           title = (cfRes.title || '').trim();
           mirrors = cfRes.mirrors;
+          resolvedViaEdge = true;
+        }
+      }
+    }
+
+    if (!resolvedViaEdge && !notFound) {
+      let directOk = false;
+      try {
+        const r = await fetchTimed(trimmed, { headers: PAGE_HEADERS }, 5500);
+        lastStatus = r.status;
+        if (r.status === 404 || r.status === 410) {
+          notFound = true;
+        } else if (r.ok) {
+          const extracted = extractEmbedMirrorsFromHtml(await r.text());
+          title = extracted.title;
+          mirrors = extracted.mirrors;
+          directOk = true;
+        }
+      } catch {
+        /* fall through to Cloudflare Edge Worker */
+      }
+
+      if (!directOk && !notFound && !preferEdgeWorker && env?.EDGE_WORKER_URL) {
+        const cfRes = await callEdgeWorkerProbe(env, trimmed, 'embed');
+        if (cfRes) {
+          lastStatus = cfRes.status ?? lastStatus;
+          if (cfRes.status === 404 || cfRes.status === 410) {
+            notFound = true;
+          } else if (cfRes.ok && Array.isArray(cfRes.mirrors)) {
+            title = (cfRes.title || '').trim();
+            mirrors = cfRes.mirrors;
+          }
         }
       }
     }

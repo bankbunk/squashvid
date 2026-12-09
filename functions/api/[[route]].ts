@@ -337,6 +337,25 @@ async function listCustomPresets(env: Env): Promise<PresetDefinition[]> {
   }));
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 let lastReconcileMemMs = 0;
 const RECONCILE_MEM_COOLDOWN_MS = 12_000;
 
@@ -354,7 +373,7 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
      WHERE status NOT IN ('completed','failed','cancelled')
        AND updated_at < ?
        AND NOT (gh_run_id IS NULL AND INSTR(config_json, '"seedboxDeferred":true') > 0)
-     ORDER BY created_at DESC LIMIT 100`,
+     ORDER BY created_at DESC LIMIT 250`,
   )
     .bind(staleCutoff)
     .all<{
@@ -565,6 +584,69 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
       }
     }
   }
+
+  // Also reconcile stale Bunkr->Telegram relay jobs whose parent job is already 'completed'
+  await reconcileStaleRelays(env, nowMs).catch(() => {});
+}
+
+async function reconcileStaleRelays(env: Env, nowMs = Date.now()): Promise<number> {
+  const { results: relayRows } = await env.DB.prepare(
+    `SELECT id, title, config_json
+     FROM jobs
+     WHERE status = 'completed'
+       AND INSTR(config_json, '"telegramRelay"') > 0
+       AND (INSTR(config_json, '"status":"queued"') > 0 OR INSTR(config_json, '"status":"running"') > 0)
+     ORDER BY updated_at DESC LIMIT 30`,
+  ).all<{ id: string; title: string; config_json: string }>();
+
+  if (!relayRows?.length) return 0;
+  let settled = 0;
+
+  for (const row of relayRows) {
+    const cfg = safeJsonParse<Partial<EncoderConfig>>(row.config_json, {});
+    const rel = cfg.telegramRelay;
+    if (!rel || (rel.status !== 'queued' && rel.status !== 'running')) continue;
+    const updMs = Date.parse(rel.updatedAt || rel.startedAt || '');
+    if (Number.isFinite(updMs) && nowMs - updMs < 60_000) continue;
+
+    let deadMsg: string | null = null;
+    if (rel.ghRunId) {
+      const run = await getWorkflowRun(env, rel.ghRunId).catch(() => null);
+      if (run && run.status === 'completed') {
+        const compMs = Date.parse(run.updated_at || '');
+        if (!Number.isFinite(compMs) || nowMs - compMs >= 30_000) {
+          deadMsg =
+            run.conclusion === 'cancelled'
+              ? 'Telegram send cancelled on GitHub Actions.'
+              : `Telegram send runner ended (${run.conclusion || 'failure'}) without reporting completion.`;
+        }
+      }
+    } else if (Number.isFinite(updMs) && nowMs - updMs > 20 * 60_000) {
+      deadMsg = 'Telegram send runner did not check in within 20 minutes.';
+    }
+
+    if (deadMsg) {
+      const ts = nowIso();
+      cfg.telegramRelay = {
+        ...rel,
+        status: deadMsg.includes('cancelled') ? 'cancelled' : 'failed',
+        stageLabel: deadMsg.includes('cancelled') ? 'Cancelled' : 'Telegram send failed',
+        speedText: null,
+        etaSec: null,
+        error: deadMsg,
+        updatedAt: ts,
+        completedAt: ts,
+      };
+      await env.DB.prepare('UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(cfg), ts, row.id)
+        .run();
+      if (rel.relayId) {
+        await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(rel.relayId).run().catch(() => {});
+      }
+      settled++;
+    }
+  }
+  return settled;
 }
 
 async function retryJobsBatch(
@@ -1957,6 +2039,59 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     return json({ ok: true, ...summary });
   }
 
+  // POST /api/webhook/maintenance — unified 1-minute background cron tick from squash-edge:
+  // 1. Seedbox 100% auto-handoff (exits in 1 SQL query when 0 deferred jobs)
+  // 2. Active GitHub job & Telegram relay reconciliation (works even with browser tab closed)
+  // 3. Throttled housekeeping (expired previews, old workflow logs if autoPurgeLogs=on, stale inspections, orphaned job_payloads)
+  if (request.method === 'POST' && path === '/api/webhook/maintenance') {
+    const seedbox = await checkDeferredSeedboxJobs(env, { force: true, source: 'cron' });
+    await reconcileActiveJobs(env, { force: true }).catch(() => {});
+    await maybeAutoPurgeOldRuns(env).catch(() => {});
+    await maybePurgeOldPreviews(env).catch(() => {});
+
+    let cleanedPayloads = 0;
+    let cleanedInspections = 0;
+    try {
+      const lastHkRow = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'last_maintenance_hk_at'")
+        .first<{ value_json: string }>();
+      const lastHkMs = lastHkRow ? Date.parse(safeJsonParse<string>(lastHkRow.value_json, '')) : 0;
+      const nowMs = Date.now();
+      if (!Number.isFinite(lastHkMs) || nowMs - lastHkMs >= 3_600_000) {
+        const payloadCutoff = new Date(nowMs - 24 * 3_600_000).toISOString();
+        const delPay = await env.DB.prepare(
+          `DELETE FROM job_payloads
+           WHERE created_at < ?
+             AND id NOT IN (SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled'))`,
+        )
+          .bind(payloadCutoff)
+          .run();
+        cleanedPayloads = Number(delPay.meta?.changes || 0);
+
+        const inspCutoff = new Date(nowMs - 30 * 60_000).toISOString();
+        const updInsp = await env.DB.prepare(
+          `UPDATE inspections
+           SET status = 'failed', error_message = COALESCE(error_message, 'Inspection timed out after 30 minutes.'), updated_at = ?
+           WHERE status IN ('queued','running') AND updated_at < ?`,
+        )
+          .bind(nowIso(), inspCutoff)
+          .run();
+        cleanedInspections = Number(updInsp.meta?.changes || 0);
+
+        await saveSettingKey(env, 'last_maintenance_hk_at', nowIso()).catch(() => {});
+      }
+    } catch {
+      /* non-fatal housekeeping */
+    }
+
+    return json({
+      ok: true,
+      seedbox,
+      reconciled: true,
+      cleanedPayloads,
+      cleanedInspections,
+    });
+  }
+
   return errorJson('Unknown webhook route', 404);
 }
 
@@ -2413,6 +2548,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         userAgent?: string;
         cookie?: string;
         sourceOverride?: SourceType;
+        skipHealthCheck?: boolean;
       }>(request);
       const urls = (body.urls || []).map((u) => String(u).trim()).filter(Boolean).slice(0, 25);
       if (!urls.length) return errorJson('Provide at least one URL');
@@ -2420,32 +2556,28 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const appSettings = await getAppSettings(env);
       const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
       const [bunkrHealth, rawItems] = await Promise.all([
-        bunkrCheck(env),
-        Promise.all(
-          urls.map((u) =>
-            runPreflightForUrl(env, u, {
-              referer: body.referer,
-              userAgent: body.userAgent,
-              cookie: body.cookie,
-              sourceOverride: body.sourceOverride,
-            }),
-          ),
+        body.skipHealthCheck ? Promise.resolve(null) : bunkrCheck(env),
+        mapWithConcurrency(urls, 5, (u) =>
+          runPreflightForUrl(env, u, {
+            referer: body.referer,
+            userAgent: body.userAgent,
+            cookie: body.cookie,
+            sourceOverride: body.sourceOverride,
+          }),
         ),
       ]);
       const items = checkSeedbox
-        ? await Promise.all(
-            rawItems.map(async (it) => {
-              if (it.sourceType !== 'torrent' && it.sourceType !== 'magnet') return it;
-              const h = it.infoHash || (it.sourceType === 'magnet' ? extractMagnetInfoHashHex(it.normalizedUrl) : null);
-              if (!h) return it;
-              const match = await findSeedboxTorrentByHash(env, h, 1800);
-              if (!match) return { ...it, infoHash: h };
-              const nextFiles = it.files?.length
-                ? await annotateFilesWithSeedboxProgress(env, h, it.files, 1800)
-                : it.files;
-              return { ...it, infoHash: h, seedboxMatch: match, ...(nextFiles ? { files: nextFiles } : {}) };
-            }),
-          )
+        ? await mapWithConcurrency(rawItems, 5, async (it) => {
+            if (it.sourceType !== 'torrent' && it.sourceType !== 'magnet') return it;
+            const h = it.infoHash || (it.sourceType === 'magnet' ? extractMagnetInfoHashHex(it.normalizedUrl) : null);
+            if (!h) return it;
+            const match = await findSeedboxTorrentByHash(env, h, 1800);
+            if (!match) return { ...it, infoHash: h };
+            const nextFiles = it.files?.length
+              ? await annotateFilesWithSeedboxProgress(env, h, it.files, 1800)
+              : it.files;
+            return { ...it, infoHash: h, seedboxMatch: match, ...(nextFiles ? { files: nextFiles } : {}) };
+          })
         : rawItems;
       return withCookie(json({ ok: true, bunkrHealth, items }), slidingCookie);
     }
@@ -2745,7 +2877,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       await checkDeferredSeedboxJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
       const statusFilter = (url.searchParams.get('status') || 'all').toLowerCase();
       const q = (url.searchParams.get('q') || '').trim().toLowerCase();
-      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 80)));
+      const defaultLimit = statusFilter === 'active' ? 200 : 120;
+      const limit = Math.max(1, Math.min(250, Number(url.searchParams.get('limit') || defaultLimit)));
 
       const where: string[] = [];
       const binds: unknown[] = [];
@@ -2902,7 +3035,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         maxParallel?: number;
       }>(request);
 
-      const items = (body.items || []).filter((it) => it && String(it.url || '').trim()).slice(0, 50);
+      const items = (body.items || []).filter((it) => it && String(it.url || '').trim()).slice(0, 200);
       if (!items.length) return errorJson('Provide at least one source URL or torrent');
 
       const appSettings = await getAppSettings(env);
@@ -3110,6 +3243,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const immediateDispatchIds: string[] = [];
       const deferredJobIds: string[] = [];
       const sbLabelName = runnerSeedbox?.label || 'Seedbox';
+      const insertStmts: ReturnType<Env['DB']['prepare']>[] = [];
 
       for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
         const item = items[itemIdx];
@@ -3211,13 +3345,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         const jobId = randomId('j');
         const urlHash = await sha256Hex(srcUrl);
 
-        await env.DB.prepare(
-          `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
-           progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-           selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-          .bind(
+        insertStmts.push(
+          env.DB.prepare(
+            `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
+             progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
+             selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).bind(
             jobId,
             batchId,
             title,
@@ -3239,8 +3373,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             delivery,
             ts,
             ts,
-          )
-          .run();
+          ),
+        );
 
         const enc = await encryptPayloadAesGcm(
           {
@@ -3275,9 +3409,14 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           env.PAYLOAD_SECRET,
         );
 
-        await env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)')
-          .bind(jobId, 'job', enc, ts)
-          .run();
+        insertStmts.push(
+          env.DB.prepare('INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)').bind(
+            jobId,
+            'job',
+            enc,
+            ts,
+          ),
+        );
 
         createdJobIds.push(jobId);
         if (isDeferredSb) {
@@ -3285,6 +3424,11 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         } else {
           immediateDispatchIds.push(jobId);
         }
+      }
+
+      // Batch all job + payload inserts in chunks of 24 statements (fast even for 100-200 jobs!)
+      for (let i = 0; i < insertStmts.length; i += 24) {
+        await env.DB.batch(insertStmts.slice(i, i + 24));
       }
 
       if (immediateDispatchIds.length > 0) {
@@ -3312,13 +3456,18 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed';
+          const failTs = nowIso();
+          const failStmts: ReturnType<Env['DB']['prepare']>[] = [];
           for (const jid of immediateDispatchIds) {
-            await env.DB.prepare(
-              "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
-            )
-              .bind(msg, nowIso(), nowIso(), jid)
-              .run();
-            await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid).run();
+            failStmts.push(
+              env.DB.prepare(
+                "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+              ).bind(msg, failTs, failTs, jid),
+              env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jid),
+            );
+          }
+          for (let i = 0; i < failStmts.length; i += 24) {
+            await env.DB.batch(failStmts.slice(i, i + 24)).catch(() => {});
           }
           await logActivity(env, {
             level: 'err',

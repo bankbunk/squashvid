@@ -1065,7 +1065,7 @@ async function getWorkflowRun(env, runId) {
 }
 async function listWorkflowRunJobs(env, runId) {
   const all = [];
-  for (let page = 1; page <= 2; page++) {
+  for (let page = 1; page <= 3; page++) {
     const res = await fetch(`${repoBase(env)}/actions/runs/${runId}/jobs?per_page=100&page=${page}`, {
       headers: ghHeaders(env)
     });
@@ -3295,11 +3295,14 @@ async function maybeCleanupCancelledSeedboxHash(env, hash, cancelledJobId) {
 // functions/_lib/jobs.ts
 async function saveDispatchedRunInfo(env, jobIds, dispatched) {
   if (!dispatched?.runId || !jobIds.length) return;
-  const ph = jobIds.map(() => "?").join(",");
-  await env.DB.prepare(
-    `UPDATE jobs SET gh_run_id = COALESCE(gh_run_id, ?), gh_run_url = COALESCE(gh_run_url, ?) WHERE id IN (${ph})`
-  ).bind(dispatched.runId, dispatched.htmlUrl ?? null, ...jobIds).run().catch(() => {
-  });
+  for (let i = 0; i < jobIds.length; i += 40) {
+    const slice = jobIds.slice(i, i + 40);
+    const ph = slice.map(() => "?").join(",");
+    await env.DB.prepare(
+      `UPDATE jobs SET gh_run_id = COALESCE(gh_run_id, ?), gh_run_url = COALESCE(gh_run_url, ?) WHERE id IN (${ph})`
+    ).bind(dispatched.runId, dispatched.htmlUrl ?? null, ...slice).run().catch(() => {
+    });
+  }
 }
 async function cancelJobCleanly(env, jobId, source = "web") {
   const row = await env.DB.prepare(
@@ -3619,29 +3622,52 @@ async function resolveEmbedPreflight(rawUrl, env, prefetchedHtml) {
     title = extracted.title;
     mirrors = extracted.mirrors;
   } else {
-    let directOk = false;
+    let host = "";
     try {
-      const r = await fetchTimed3(trimmed, { headers: PAGE_HEADERS }, 5500);
-      lastStatus = r.status;
-      if (r.status === 404 || r.status === 410) {
-        notFound = true;
-      } else if (r.ok) {
-        const extracted = extractEmbedMirrorsFromHtml(await r.text());
-        title = extracted.title;
-        mirrors = extracted.mirrors;
-        directOk = true;
-      }
+      host = new URL(trimmed).hostname.toLowerCase();
     } catch {
     }
-    if (!directOk && !notFound && env?.EDGE_WORKER_URL) {
+    const preferEdgeWorker = Boolean(env?.EDGE_WORKER_URL && EMBED_PAGE_HOST_RE.test(host));
+    let resolvedViaEdge = false;
+    if (preferEdgeWorker) {
       const cfRes = await callEdgeWorkerProbe(env, trimmed, "embed");
       if (cfRes) {
         lastStatus = cfRes.status ?? lastStatus;
         if (cfRes.status === 404 || cfRes.status === 410) {
           notFound = true;
+          resolvedViaEdge = true;
         } else if (cfRes.ok && Array.isArray(cfRes.mirrors)) {
           title = (cfRes.title || "").trim();
           mirrors = cfRes.mirrors;
+          resolvedViaEdge = true;
+        }
+      }
+    }
+    if (!resolvedViaEdge && !notFound) {
+      let directOk = false;
+      try {
+        const r = await fetchTimed3(trimmed, { headers: PAGE_HEADERS }, 5500);
+        lastStatus = r.status;
+        if (r.status === 404 || r.status === 410) {
+          notFound = true;
+        } else if (r.ok) {
+          const extracted = extractEmbedMirrorsFromHtml(await r.text());
+          title = extracted.title;
+          mirrors = extracted.mirrors;
+          directOk = true;
+        }
+      } catch {
+      }
+      if (!directOk && !notFound && !preferEdgeWorker && env?.EDGE_WORKER_URL) {
+        const cfRes = await callEdgeWorkerProbe(env, trimmed, "embed");
+        if (cfRes) {
+          lastStatus = cfRes.status ?? lastStatus;
+          if (cfRes.status === 404 || cfRes.status === 410) {
+            notFound = true;
+          } else if (cfRes.ok && Array.isArray(cfRes.mirrors)) {
+            title = (cfRes.title || "").trim();
+            mirrors = cfRes.mirrors;
+          }
         }
       }
     }
@@ -8469,6 +8495,20 @@ async function listCustomPresets(env) {
     config: { ...BASE_ENCODER_CONFIG, ...safeJsonParse(r.config_json, {}) }
   }));
 }
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
 var lastReconcileMemMs = 0;
 var RECONCILE_MEM_COOLDOWN_MS = 12e3;
 async function reconcileActiveJobs(env, opts) {
@@ -8484,7 +8524,7 @@ async function reconcileActiveJobs(env, opts) {
      WHERE status NOT IN ('completed','failed','cancelled')
        AND updated_at < ?
        AND NOT (gh_run_id IS NULL AND INSTR(config_json, '"seedboxDeferred":true') > 0)
-     ORDER BY created_at DESC LIMIT 100`
+     ORDER BY created_at DESC LIMIT 250`
   ).bind(staleCutoff).all();
   if (!results?.length) return;
   const checkedRuns = /* @__PURE__ */ new Map();
@@ -8630,6 +8670,59 @@ async function reconcileActiveJobs(env, opts) {
       }
     }
   }
+  await reconcileStaleRelays(env, nowMs).catch(() => {
+  });
+}
+async function reconcileStaleRelays(env, nowMs = Date.now()) {
+  const { results: relayRows } = await env.DB.prepare(
+    `SELECT id, title, config_json
+     FROM jobs
+     WHERE status = 'completed'
+       AND INSTR(config_json, '"telegramRelay"') > 0
+       AND (INSTR(config_json, '"status":"queued"') > 0 OR INSTR(config_json, '"status":"running"') > 0)
+     ORDER BY updated_at DESC LIMIT 30`
+  ).all();
+  if (!relayRows?.length) return 0;
+  let settled = 0;
+  for (const row of relayRows) {
+    const cfg = safeJsonParse(row.config_json, {});
+    const rel = cfg.telegramRelay;
+    if (!rel || rel.status !== "queued" && rel.status !== "running") continue;
+    const updMs = Date.parse(rel.updatedAt || rel.startedAt || "");
+    if (Number.isFinite(updMs) && nowMs - updMs < 6e4) continue;
+    let deadMsg = null;
+    if (rel.ghRunId) {
+      const run = await getWorkflowRun(env, rel.ghRunId).catch(() => null);
+      if (run && run.status === "completed") {
+        const compMs = Date.parse(run.updated_at || "");
+        if (!Number.isFinite(compMs) || nowMs - compMs >= 3e4) {
+          deadMsg = run.conclusion === "cancelled" ? "Telegram send cancelled on GitHub Actions." : `Telegram send runner ended (${run.conclusion || "failure"}) without reporting completion.`;
+        }
+      }
+    } else if (Number.isFinite(updMs) && nowMs - updMs > 20 * 6e4) {
+      deadMsg = "Telegram send runner did not check in within 20 minutes.";
+    }
+    if (deadMsg) {
+      const ts = nowIso();
+      cfg.telegramRelay = {
+        ...rel,
+        status: deadMsg.includes("cancelled") ? "cancelled" : "failed",
+        stageLabel: deadMsg.includes("cancelled") ? "Cancelled" : "Telegram send failed",
+        speedText: null,
+        etaSec: null,
+        error: deadMsg,
+        updatedAt: ts,
+        completedAt: ts
+      };
+      await env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(cfg), ts, row.id).run();
+      if (rel.relayId) {
+        await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(rel.relayId).run().catch(() => {
+        });
+      }
+      settled++;
+    }
+  }
+  return settled;
 }
 async function retryJobsBatch(env, opts = {}) {
   const cap = Math.max(1, Math.min(50, Number(opts.limit || 40)));
@@ -9750,6 +9843,48 @@ async function handleWebhook(ctx, path) {
     const summary = await checkDeferredSeedboxJobs(env, { force: true, source: "cron" });
     return json({ ok: true, ...summary });
   }
+  if (request.method === "POST" && path === "/api/webhook/maintenance") {
+    const seedbox = await checkDeferredSeedboxJobs(env, { force: true, source: "cron" });
+    await reconcileActiveJobs(env, { force: true }).catch(() => {
+    });
+    await maybeAutoPurgeOldRuns(env).catch(() => {
+    });
+    await maybePurgeOldPreviews(env).catch(() => {
+    });
+    let cleanedPayloads = 0;
+    let cleanedInspections = 0;
+    try {
+      const lastHkRow = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'last_maintenance_hk_at'").first();
+      const lastHkMs = lastHkRow ? Date.parse(safeJsonParse(lastHkRow.value_json, "")) : 0;
+      const nowMs = Date.now();
+      if (!Number.isFinite(lastHkMs) || nowMs - lastHkMs >= 36e5) {
+        const payloadCutoff = new Date(nowMs - 24 * 36e5).toISOString();
+        const delPay = await env.DB.prepare(
+          `DELETE FROM job_payloads
+           WHERE created_at < ?
+             AND id NOT IN (SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled'))`
+        ).bind(payloadCutoff).run();
+        cleanedPayloads = Number(delPay.meta?.changes || 0);
+        const inspCutoff = new Date(nowMs - 30 * 6e4).toISOString();
+        const updInsp = await env.DB.prepare(
+          `UPDATE inspections
+           SET status = 'failed', error_message = COALESCE(error_message, 'Inspection timed out after 30 minutes.'), updated_at = ?
+           WHERE status IN ('queued','running') AND updated_at < ?`
+        ).bind(nowIso(), inspCutoff).run();
+        cleanedInspections = Number(updInsp.meta?.changes || 0);
+        await saveSettingKey(env, "last_maintenance_hk_at", nowIso()).catch(() => {
+        });
+      }
+    } catch {
+    }
+    return json({
+      ok: true,
+      seedbox,
+      reconciled: true,
+      cleanedPayloads,
+      cleanedInspections
+    });
+  }
   return errorJson("Unknown webhook route", 404);
 }
 var onRequest = async (ctx) => {
@@ -10148,29 +10283,27 @@ var onRequest = async (ctx) => {
       const appSettings = await getAppSettings(env);
       const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
       const [bunkrHealth, rawItems] = await Promise.all([
-        bunkrCheck(env),
-        Promise.all(
-          urls.map(
-            (u) => runPreflightForUrl(env, u, {
-              referer: body.referer,
-              userAgent: body.userAgent,
-              cookie: body.cookie,
-              sourceOverride: body.sourceOverride
-            })
-          )
+        body.skipHealthCheck ? Promise.resolve(null) : bunkrCheck(env),
+        mapWithConcurrency(
+          urls,
+          5,
+          (u) => runPreflightForUrl(env, u, {
+            referer: body.referer,
+            userAgent: body.userAgent,
+            cookie: body.cookie,
+            sourceOverride: body.sourceOverride
+          })
         )
       ]);
-      const items = checkSeedbox ? await Promise.all(
-        rawItems.map(async (it) => {
-          if (it.sourceType !== "torrent" && it.sourceType !== "magnet") return it;
-          const h = it.infoHash || (it.sourceType === "magnet" ? extractMagnetInfoHashHex(it.normalizedUrl) : null);
-          if (!h) return it;
-          const match = await findSeedboxTorrentByHash(env, h, 1800);
-          if (!match) return { ...it, infoHash: h };
-          const nextFiles = it.files?.length ? await annotateFilesWithSeedboxProgress(env, h, it.files, 1800) : it.files;
-          return { ...it, infoHash: h, seedboxMatch: match, ...nextFiles ? { files: nextFiles } : {} };
-        })
-      ) : rawItems;
+      const items = checkSeedbox ? await mapWithConcurrency(rawItems, 5, async (it) => {
+        if (it.sourceType !== "torrent" && it.sourceType !== "magnet") return it;
+        const h = it.infoHash || (it.sourceType === "magnet" ? extractMagnetInfoHashHex(it.normalizedUrl) : null);
+        if (!h) return it;
+        const match = await findSeedboxTorrentByHash(env, h, 1800);
+        if (!match) return { ...it, infoHash: h };
+        const nextFiles = it.files?.length ? await annotateFilesWithSeedboxProgress(env, h, it.files, 1800) : it.files;
+        return { ...it, infoHash: h, seedboxMatch: match, ...nextFiles ? { files: nextFiles } : {} };
+      }) : rawItems;
       return withCookie(json({ ok: true, bunkrHealth, items }), slidingCookie);
     }
     if (path === "/api/inspect/torrent-upload" && request.method === "POST") {
@@ -10417,7 +10550,8 @@ var onRequest = async (ctx) => {
       });
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
-      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || 80)));
+      const defaultLimit = statusFilter === "active" ? 200 : 120;
+      const limit = Math.max(1, Math.min(250, Number(url.searchParams.get("limit") || defaultLimit)));
       const where = [];
       const binds = [];
       if (statusFilter === "active") {
@@ -10526,7 +10660,7 @@ var onRequest = async (ctx) => {
     }
     if (path === "/api/jobs" && request.method === "POST") {
       const body = await readJsonBody(request);
-      const items = (body.items || []).filter((it) => it && String(it.url || "").trim()).slice(0, 50);
+      const items = (body.items || []).filter((it) => it && String(it.url || "").trim()).slice(0, 200);
       if (!items.length) return errorJson("Provide at least one source URL or torrent");
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
@@ -10688,6 +10822,7 @@ var onRequest = async (ctx) => {
       const immediateDispatchIds = [];
       const deferredJobIds = [];
       const sbLabelName = runnerSeedbox?.label || "Seedbox";
+      const insertStmts = [];
       for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
         const item = items[itemIdx];
         const srcUrl = String(item.url).trim();
@@ -10759,34 +10894,36 @@ var onRequest = async (ctx) => {
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId("j");
         const urlHash = await sha256Hex(srcUrl);
-        await env.DB.prepare(
-          `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
-           progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-           selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          jobId,
-          batchId,
-          title,
-          srcUrl,
-          urlHash,
-          stype,
-          initStatus,
-          initStage,
-          initPct,
-          presetId,
-          presetName,
-          JSON.stringify(itemConfig),
-          albumId,
-          albumName,
-          albumUrl,
-          item.selectedFiles || null,
-          item.inspectionId || null,
-          item.knownSizeBytes ?? null,
-          delivery,
-          ts,
-          ts
-        ).run();
+        insertStmts.push(
+          env.DB.prepare(
+            `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
+             progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
+             selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(
+            jobId,
+            batchId,
+            title,
+            srcUrl,
+            urlHash,
+            stype,
+            initStatus,
+            initStage,
+            initPct,
+            presetId,
+            presetName,
+            JSON.stringify(itemConfig),
+            albumId,
+            albumName,
+            albumUrl,
+            item.selectedFiles || null,
+            item.inspectionId || null,
+            item.knownSizeBytes ?? null,
+            delivery,
+            ts,
+            ts
+          )
+        );
         const enc = await encryptPayloadAesGcm(
           {
             job_id: jobId,
@@ -10817,13 +10954,23 @@ var onRequest = async (ctx) => {
           },
           env.PAYLOAD_SECRET
         );
-        await env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(jobId, "job", enc, ts).run();
+        insertStmts.push(
+          env.DB.prepare("INSERT INTO job_payloads (id, kind, payload_enc, created_at) VALUES (?, ?, ?, ?)").bind(
+            jobId,
+            "job",
+            enc,
+            ts
+          )
+        );
         createdJobIds.push(jobId);
         if (isDeferredSb) {
           deferredJobIds.push(jobId);
         } else {
           immediateDispatchIds.push(jobId);
         }
+      }
+      for (let i = 0; i < insertStmts.length; i += 24) {
+        await env.DB.batch(insertStmts.slice(i, i + 24));
       }
       if (immediateDispatchIds.length > 0) {
         try {
@@ -10850,11 +10997,19 @@ var onRequest = async (ctx) => {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : "GitHub workflow dispatch failed";
+          const failTs = nowIso();
+          const failStmts = [];
           for (const jid of immediateDispatchIds) {
-            await env.DB.prepare(
-              "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
-            ).bind(msg, nowIso(), nowIso(), jid).run();
-            await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid).run();
+            failStmts.push(
+              env.DB.prepare(
+                "UPDATE jobs SET status = 'failed', stage_label = 'Dispatch Failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?"
+              ).bind(msg, failTs, failTs, jid),
+              env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jid)
+            );
+          }
+          for (let i = 0; i < failStmts.length; i += 24) {
+            await env.DB.batch(failStmts.slice(i, i + 24)).catch(() => {
+            });
           }
           await logActivity(env, {
             level: "err",
