@@ -2416,333 +2416,393 @@ export function ComposerView({
           );
         }
         return (
-          <section className="panel">
-            <div className="panel-head">
-              <h2 className="panel-title">
-                Encoding Preset
-                <span className="badge green">{activePreset?.name || 'Custom'}</span>
-              </h2>
-              <div className="row" style={{ gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setNewPresetName(activePreset && !activePreset.builtIn ? activePreset.name : '');
-                    setSaveModalOpen(true);
-                  }}
-                >
-                  <BookmarkPlus size={13} />
-                  Save Preset
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-expanded={state.settingsExpanded}
-                  onClick={() => onStateChange({ ...state, settingsExpanded: !state.settingsExpanded })}
-                >
-                  {state.settingsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                  {state.settingsExpanded ? 'Hide Settings' : 'All Settings'}
-                </button>
+          <details className="panel preset-disclosure">
+            <summary className="panel-head preset-summary">
+              <div className="row-wrap" style={{ gap: 8, minWidth: 0, flex: 1 }}>
+                <span className="panel-title">
+                  Encoding Preset
+                  <span className="badge green">{activePreset?.name || 'Custom'}</span>
+                </span>
+                <span className="mono preset-summary-meta hide-sm">
+                  {summarizeConfig(state.config)} ·{' '}
+                  <span style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>
+                    {fitsBunkr ? 'Fits Bunkr ✓' : 'Auto-split / cap'}
+                  </span>
+                </span>
+              </div>
+              <span className="preset-summary-toggle mono">
+                <ChevronDown size={13} className="preset-summary-chev" aria-hidden="true" />
+                <span>Customize</span>
+              </span>
+            </summary>
+
+            <div className="panel-body stack-md" style={{ gap: 10 }}>
+              <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="preset-strip" role="group" aria-label="Encoding presets">
+                  {allPresets.map((p) => {
+                    const selected = state.presetId === p.id;
+                    const tipId = `preset-tip-${p.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                    return (
+                      <span key={p.id} className="preset-pill-wrap">
+                        <button
+                          type="button"
+                          className={`preset-pill ${selected ? 'selected' : ''}`}
+                          aria-pressed={selected}
+                          aria-describedby={tipId}
+                          {...({ interestfor: tipId } as Record<string, string>)}
+                          onClick={() => applyPreset(p)}
+                        >
+                          <span className="preset-pill-dot" aria-hidden="true" />
+                          <span>{p.name}</span>
+                          {p.id === 'asmr-av1-essential' ? (
+                            <span className="preset-pill-est">CRF 46</span>
+                          ) : p.id === 'asmr-ultra-av1' ? (
+                            <span className="preset-pill-est">CRF 50</span>
+                          ) : null}
+                        </button>
+                        {!p.builtIn ? (
+                          <button
+                            type="button"
+                            className="preset-pill-del"
+                            title="Delete custom preset"
+                            aria-label={`Delete preset ${p.name}`}
+                            onClick={() => void onDeletePreset(p.id)}
+                          >
+                            <X size={11} />
+                          </button>
+                        ) : null}
+                        <div
+                          id={tipId}
+                          role="tooltip"
+                          className="preset-tooltip"
+                          {...({ popover: 'hint' } as Record<string, string>)}
+                        >
+                          <div className="preset-tip-head">
+                            <span>{p.name}</span>
+                            <span className="badge green">{p.badge}</span>
+                          </div>
+                          <div className="preset-tip-desc">{p.description}</div>
+                          <div className="preset-tip-meta">
+                            {p.estLabel} · {summarizeConfig(p.config)}
+                          </div>
+                        </div>
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setNewPresetName(activePreset && !activePreset.builtIn ? activePreset.name : '');
+                      setSaveModalOpen(true);
+                    }}
+                  >
+                    <BookmarkPlus size={13} />
+                    Save Preset
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-expanded={state.settingsExpanded}
+                    onClick={() => onStateChange({ ...state, settingsExpanded: !state.settingsExpanded })}
+                  >
+                    {state.settingsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    {state.settingsExpanded ? 'Hide Settings' : 'All Settings'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Pipeline Summary, Quick Speed Dropdown & Instant Size/Time Estimator */}
+              <div className="pipeline-strip">
+                <span style={{ color: 'var(--text-1)' }}>{summarizeConfig(state.config)}</span>
+                <div className="row-wrap" style={{ gap: 8 }}>
+                  {state.config.videoCodec !== 'none' && state.config.videoCodec !== 'copy' ? (
+                    <>
+                      <label className="row" style={{ gap: 5, fontSize: 11, color: 'var(--text-2)' }}>
+                        <span>Speed:</span>
+                        {state.config.videoCodec === 'libsvtav1' ? (
+                          <select
+                            aria-label="Encoder speed preset"
+                            className="select mono"
+                            style={{ height: 23, padding: '0 6px', fontSize: 11, width: 'auto' }}
+                            value={state.config.encoderPreset}
+                            onChange={(e) => updateConfig({ encoderPreset: e.target.value })}
+                          >
+                            {[12, 10, 8, 7, 6, 5, 4, 3, 2].map((n) => (
+                              <option key={n} value={String(n)}>
+                                P{n}{n === 6 ? ' (default)' : ''}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <select
+                            aria-label="Encoder speed preset"
+                            className="select mono"
+                            style={{ height: 23, padding: '0 6px', fontSize: 11, width: 'auto' }}
+                            value={state.config.encoderPreset}
+                            onChange={(e) => updateConfig({ encoderPreset: e.target.value })}
+                          >
+                            {(['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'] as const).map((p) => (
+                              <option key={p} value={p}>
+                                {p}{p === 'medium' ? ' (default)' : ''}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </label>
+                      <span>·</span>
+                    </>
+                  ) : null}
+                  <span title="Estimated compressed size for duration">
+                    Est ({estLabelUnit}):{' '}
+                    <strong style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>
+                      {fmtBytes(estBytes, 0)}
+                    </strong>
+                  </span>
+                  <span>·</span>
+                  <span title={`Rough encode time on ${runnerCores}-vCPU GitHub runner`}>
+                    ~{estMins} min ({runnerCores}c)
+                  </span>
+                  <span>·</span>
+                  <span style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>
+                    {fitsBunkr ? 'Fits Bunkr ✓' : 'Auto-split / cap'}
+                  </span>
+                </div>
               </div>
             </div>
 
-            <div className="panel-body stack-md" style={{ gap: 10 }}>
-          <div className="preset-strip" role="group" aria-label="Encoding presets">
-            {allPresets.map((p) => {
-              const selected = state.presetId === p.id;
-              const tipId = `preset-tip-${p.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-              return (
-                <span key={p.id} className="preset-pill-wrap">
-                  <button
-                    type="button"
-                    className={`preset-pill ${selected ? 'selected' : ''}`}
-                    aria-pressed={selected}
-                    aria-describedby={tipId}
-                    {...({ interestfor: tipId } as Record<string, string>)}
-                    onClick={() => applyPreset(p)}
-                  >
-                    <span className="preset-pill-dot" aria-hidden="true" />
-                    <span>{p.name}</span>
-                    {p.id === 'asmr-av1-essential' ? (
-                      <span className="preset-pill-est">CRF 46</span>
-                    ) : p.id === 'asmr-ultra-av1' ? (
-                      <span className="preset-pill-est">CRF 50</span>
-                    ) : null}
-                  </button>
-                  {!p.builtIn ? (
-                    <button
-                      type="button"
-                      className="preset-pill-del"
-                      title="Delete custom preset"
-                      aria-label={`Delete preset ${p.name}`}
-                      onClick={() => void onDeletePreset(p.id)}
-                    >
-                      <X size={11} />
-                    </button>
-                  ) : null}
-                  <div
-                    id={tipId}
-                    role="tooltip"
-                    className="preset-tooltip"
-                    {...({ popover: 'hint' } as Record<string, string>)}
-                  >
-                    <div className="preset-tip-head">
-                      <span>{p.name}</span>
-                      <span className="badge green">{p.badge}</span>
-                    </div>
-                    <div className="preset-tip-desc">{p.description}</div>
-                    <div className="preset-tip-meta">
-                      {p.estLabel} · {summarizeConfig(p.config)}
-                    </div>
-                  </div>
-                </span>
-              );
-            })}
-          </div>
-
-          {/* Live Pipeline Summary, Quick Speed Dropdown & Instant Size/Time Estimator */}
-          <div className="pipeline-strip">
-            <span style={{ color: 'var(--text-1)' }}>{summarizeConfig(state.config)}</span>
-            <div className="row-wrap" style={{ gap: 8 }}>
-              {state.config.videoCodec !== 'none' && state.config.videoCodec !== 'copy' ? (
-                <>
-                  <label className="row" style={{ gap: 5, fontSize: 11, color: 'var(--text-2)' }}>
-                    <span>Speed:</span>
-                    {state.config.videoCodec === 'libsvtav1' ? (
-                      <select
-                        aria-label="Encoder speed preset"
-                        className="select mono"
-                        style={{ height: 23, padding: '0 6px', fontSize: 11, width: 'auto' }}
-                        value={state.config.encoderPreset}
-                        onChange={(e) => updateConfig({ encoderPreset: e.target.value })}
-                      >
-                        {[12, 10, 8, 7, 6, 5, 4, 3, 2].map((n) => (
-                          <option key={n} value={String(n)}>
-                            P{n}{n === 6 ? ' (default)' : ''}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <select
-                        aria-label="Encoder speed preset"
-                        className="select mono"
-                        style={{ height: 23, padding: '0 6px', fontSize: 11, width: 'auto' }}
-                        value={state.config.encoderPreset}
-                        onChange={(e) => updateConfig({ encoderPreset: e.target.value })}
-                      >
-                        {(['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'] as const).map((p) => (
-                          <option key={p} value={p}>
-                            {p}{p === 'medium' ? ' (default)' : ''}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </label>
-                  <span>·</span>
-                </>
-              ) : null}
-              <span title="Estimated compressed size for duration">
-                Est ({estLabelUnit}):{' '}
-                <strong style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>
-                  {fmtBytes(estBytes, 0)}
-                </strong>
-              </span>
-              <span>·</span>
-              <span title={`Rough encode time on ${runnerCores}-vCPU GitHub runner`}>
-                ~{estMins} min ({runnerCores}c)
-              </span>
-              <span>·</span>
-              <span style={{ color: fitsBunkr ? 'var(--accent-bright)' : '#fbbf24' }}>
-                {fitsBunkr ? 'Fits Bunkr ✓' : 'Auto-split / cap'}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {state.settingsExpanded ? (
-          <EncoderTabs
-            activeTab={state.activeSettingsTab}
-            onTabChange={(tab) => onStateChange({ ...state, activeSettingsTab: tab })}
-            config={state.config}
-            onChange={updateConfig}
-            cookies={cookies}
-            onCookiesChange={setCookies}
-          />
-        ) : null}
-      </section>
+            {state.settingsExpanded ? (
+              <EncoderTabs
+                activeTab={state.activeSettingsTab}
+                onTabChange={(tab) => onStateChange({ ...state, activeSettingsTab: tab })}
+                config={state.config}
+                onChange={updateConfig}
+                cookies={cookies}
+                onCookiesChange={setCookies}
+              />
+            ) : null}
+          </details>
         );
       })()}
 
       {/* 3. DESTINATION & DISPATCH BAR */}
-      <section className="panel">
-        <div className="panel-body stack-md">
-          <div className="row-between" style={{ flexWrap: 'wrap', gap: 14 }}>
-            <div className="stack-sm" style={{ flex: '1 1 420px' }}>
-              <div className="field-label">
-                <span>Bunkr Album Destination</span>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-xs"
-                  disabled={refreshingAlbums}
-                  onClick={async () => {
-                    setRefreshingAlbums(true);
-                    try { await onRefreshAlbums(); } finally { setRefreshingAlbums(false); }
-                  }}
-                >
-                  <RefreshCw size={11} className={refreshingAlbums ? 'spin' : ''} /> Refresh
-                </button>
-              </div>
-              <div className="row-wrap">
-                <div className="segmented">
-                  {(
-                    [
-                      ['none', 'No Album'],
-                      ['existing', 'Existing'],
-                      ['create_new', 'New Album'],
-                      ['auto_per_batch', 'Auto Batch'],
-                    ] as const
-                  ).map(([mode, lbl]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={`seg-btn accent ${state.albumMode === mode ? 'active' : ''}`}
-                      onClick={() => onStateChange({ ...state, albumMode: mode })}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-
-                {state.albumMode === 'existing' ? (
-                  <select
-                    aria-label="Choose existing Bunkr album"
-                    className="select"
-                    style={{ width: 'auto', minWidth: 210, flex: '1 1 210px' }}
-                    value={state.albumId}
-                    onChange={(e) => onStateChange({ ...state, albumId: e.target.value })}
-                  >
-                    <option value="">Select album…</option>
-                    {albums.map((a) => (
-                      <option key={a.id} value={String(a.id)}>
-                        {a.name} ({a.uploads ?? 0} files)
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
-
-                {state.albumMode === 'create_new' ? (
-                  <div className="row" style={{ flex: '1 1 240px' }}>
-                    <input
-                      type="text"
-                      className="input"
-                      aria-label="New album name"
-                      placeholder="New album name…"
-                      value={state.newAlbumName}
-                      onChange={(e) => onStateChange({ ...state, newAlbumName: e.target.value })}
-                    />
-                    <label
-                      className="check-row"
-                      style={{ whiteSpace: 'nowrap', fontSize: 12 }}
-                      title="Enable Public Listing on bunkr-albums.io (leave off for an unlisted accessible link)"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={state.newAlbumPublic}
-                        onChange={(e) => onStateChange({ ...state, newAlbumPublic: e.target.checked })}
-                      />
-                      <span>List publicly</span>
-                    </label>
-                  </div>
-                ) : null}
-
-                {state.albumMode === 'auto_per_batch' ? (
-                  <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                    <FolderPlus size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                    Creates a fresh private album named after the first video
-                  </span>
-                ) : null}
-              </div>
-            </div>
-
-            {dispatchItems.length > 1 || tgInbox.length > 1 ? (() => {
-              const savedCap = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS)));
-              const batchCount = dispatchItems.length > 1 ? dispatchItems.length : tgInbox.length;
-              const effectiveRunners = Math.min(savedCap, batchCount);
-              return (
-                <div
-                  className="field"
-                  style={{ width: 180 }}
-                  title={`Max concurrent Linux runners: ${savedCap}× (this batch of ${batchCount} uses ${effectiveRunners} runner${effectiveRunners === 1 ? '' : 's'} · GitHub Free limit: ${MAX_PARALLEL_RUNNERS})`}
-                >
-                  <label htmlFor="max-parallel" className="field-label">
-                    Parallel Runners
-                    <span className="mono" style={{ color: 'var(--accent-bright)' }}>
-                      {savedCap}×
-                      {effectiveRunners < savedCap ? (
-                        <span style={{ color: 'var(--text-3)', fontWeight: 400 }}> ({effectiveRunners})</span>
-                      ) : null}
-                    </span>
-                  </label>
-                  <input
-                    id="max-parallel"
-                    type="range"
-                    min={1}
-                    max={MAX_PARALLEL_RUNNERS}
-                    value={savedCap}
-                    onChange={(e) => onStateChange({ ...state, maxParallel: Number(e.target.value) })}
-                  />
-                </div>
-              );
-            })() : null}
-
-            {(() => {
-              const allLeech = dispatchItems.length > 0 && dispatchItems.every((it) => it.torrentNoCompress);
-              const actionLabel = allLeech
-                ? dispatchItems.length > 1
-                  ? `Leech ${dispatchItems.length} Batches`
-                  : 'Start Direct Leech'
-                : dispatchItems.length > 1
-                  ? `Start ${dispatchItems.length} Runners`
-                  : 'Start Compression';
-              const defDelivery: DeliveryMode = state.config.delivery || 'bunkr';
-              const opts: Array<{ mode: DeliveryMode; label: string; hint: string }> = [
-                { mode: 'bunkr', label: 'Bunkr', hint: 'Upload to Bunkr only' },
-                { mode: 'both', label: 'Bunkr + Telegram', hint: 'Upload to Bunkr & pick Telegram recipient(s)' },
-                { mode: 'telegram', label: 'Telegram', hint: 'Pick Telegram recipient(s) only (no Bunkr upload)' },
-              ];
-              return (
-                <div className="start-wrap">
-                  <span className="start-cap mono">{submitting ? 'Dispatching…' : actionLabel}</span>
-                  <div className="btn-split" role="group" aria-label={`${actionLabel} - choose destination`}>
-                    {opts.map((o) => (
+      {(() => {
+        const allLeech = dispatchItems.length > 0 && dispatchItems.every((it) => it.torrentNoCompress);
+        const chosenAlbum = albums.find((a) => String(a.id) === String(state.albumId));
+        const albumSummary =
+          state.albumMode === 'none'
+            ? 'No Album'
+            : state.albumMode === 'existing'
+              ? chosenAlbum?.name || 'No album selected'
+              : state.albumMode === 'create_new'
+                ? state.newAlbumName.trim()
+                  ? `New: ${state.newAlbumName.trim()}`
+                  : 'New Album'
+                : 'Auto Batch Album';
+        const actionLabel = allLeech
+          ? dispatchItems.length > 1
+            ? `Leech ${dispatchItems.length} Batches`
+            : 'Direct Leech'
+          : dispatchItems.length > 1
+            ? `${dispatchItems.length} Runners`
+            : dispatchItems.length === 1
+              ? '1 Runner'
+              : 'No Sources';
+        const defDelivery: DeliveryMode = state.config.delivery || 'bunkr';
+        const btnDisabled = submitting || dispatchItems.length === 0;
+        const bunkrCtaText = allLeech
+          ? dispatchItems.length > 1
+            ? `Leech ${dispatchItems.length} · Bunkr`
+            : 'Leech · Bunkr'
+          : dispatchItems.length > 1
+            ? `Start ${dispatchItems.length} · Bunkr`
+            : 'Start · Bunkr';
+        return (
+          <section className="panel dispatch-panel">
+            <div className="dispatch-config-row">
+              <div className="dispatch-album-group">
+                <span className="dispatch-label mono">Bunkr Album</span>
+                <div className="dispatch-album-controls">
+                  <div className="segmented" role="group" aria-label="Bunkr album mode">
+                    {(
+                      [
+                        ['none', 'No Album'],
+                        ['existing', 'Existing'],
+                        ['create_new', 'New Album'],
+                        ['auto_per_batch', 'Auto Batch'],
+                      ] as const
+                    ).map(([mode, lbl]) => (
                       <button
-                        key={o.mode}
+                        key={mode}
                         type="button"
-                        className="btn btn-primary btn-lg"
-                        disabled={submitting || dispatchItems.length === 0}
-                        onClick={() => handleRequestDispatch(o.mode)}
-                        title={`${actionLabel}: ${o.hint}${defDelivery === o.mode ? ' (Ctrl+Enter default)' : ''}${o.mode !== 'bunkr' && !telegramConfigured && !telegramRecipients.length ? ' — configure Telegram in Settings first' : ''}`}
+                        className={`seg-btn accent ${state.albumMode === mode ? 'active' : ''}`}
+                        onClick={() => onStateChange({ ...state, albumMode: mode })}
                       >
-                        {submitting ? (
-                          <Loader2 size={15} className="spin" />
-                        ) : o.mode === 'telegram' ? (
-                          <Send size={15} />
-                        ) : (
-                          <Zap size={15} />
-                        )}
-                        {o.label}
-                        {!submitting && dispatchItems.length > 0 && defDelivery === o.mode ? (
-                          <span className="kbd hide-sm">Ctrl↵</span>
-                        ) : null}
+                        {lbl}
                       </button>
                     ))}
                   </div>
+
+                  {state.albumMode === 'existing' ? (
+                    <div className="dispatch-album-picker">
+                      <select
+                        aria-label="Choose existing Bunkr album"
+                        className="select dispatch-album-select"
+                        value={state.albumId}
+                        onChange={(e) => onStateChange({ ...state, albumId: e.target.value })}
+                      >
+                        <option value="">Select album…</option>
+                        {albums.map((a) => (
+                          <option key={a.id} value={String(a.id)}>
+                            {a.name} ({a.uploads ?? 0} files)
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-icon dispatch-refresh-btn"
+                        disabled={refreshingAlbums}
+                        aria-label="Refresh Bunkr albums"
+                        title="Refresh Bunkr albums"
+                        onClick={async () => {
+                          setRefreshingAlbums(true);
+                          try { await onRefreshAlbums(); } finally { setRefreshingAlbums(false); }
+                        }}
+                      >
+                        <RefreshCw size={13} className={refreshingAlbums ? 'spin' : ''} />
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {state.albumMode === 'create_new' ? (
+                    <div className="dispatch-album-picker">
+                      <input
+                        type="text"
+                        className="input dispatch-album-select"
+                        aria-label="New album name"
+                        placeholder="New album name…"
+                        value={state.newAlbumName}
+                        onChange={(e) => onStateChange({ ...state, newAlbumName: e.target.value })}
+                      />
+                      <label
+                        className="check-row"
+                        style={{ whiteSpace: 'nowrap', fontSize: 12 }}
+                        title="Enable Public Listing on bunkr-albums.io (leave off for an unlisted accessible link)"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={state.newAlbumPublic}
+                          onChange={(e) => onStateChange({ ...state, newAlbumPublic: e.target.checked })}
+                        />
+                        <span>Public</span>
+                      </label>
+                    </div>
+                  ) : null}
+
+                  {state.albumMode === 'auto_per_batch' ? (
+                    <span className="dispatch-hint">
+                      <FolderPlus size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+                      Fresh private album named after first video
+                    </span>
+                  ) : null}
                 </div>
-              );
-            })()}
-          </div>
-        </div>
-      </section>
+              </div>
+
+              {dispatchItems.length > 1 || tgInbox.length > 1 ? (() => {
+                const savedCap = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS)));
+                const batchCount = dispatchItems.length > 1 ? dispatchItems.length : tgInbox.length;
+                const effectiveRunners = Math.min(savedCap, batchCount);
+                return (
+                  <div
+                    className="dispatch-parallel-group"
+                    title={`Max concurrent Linux runners: ${savedCap}× (this batch of ${batchCount} uses ${effectiveRunners} runner${effectiveRunners === 1 ? '' : 's'} · GitHub Free limit: ${MAX_PARALLEL_RUNNERS})`}
+                  >
+                    <label htmlFor="max-parallel" className="field-label">
+                      <span>Parallel Runners</span>
+                      <span className="mono" style={{ color: 'var(--accent-bright)' }}>
+                        {savedCap}×
+                        {effectiveRunners < savedCap ? (
+                          <span style={{ color: 'var(--text-3)', fontWeight: 400 }}> ({effectiveRunners})</span>
+                        ) : null}
+                      </span>
+                    </label>
+                    <input
+                      id="max-parallel"
+                      type="range"
+                      min={1}
+                      max={MAX_PARALLEL_RUNNERS}
+                      value={savedCap}
+                      onChange={(e) => onStateChange({ ...state, maxParallel: Number(e.target.value) })}
+                    />
+                  </div>
+                );
+              })() : null}
+            </div>
+
+            <div className="dispatch-action-bar">
+              <div className="dispatch-summary mono">
+                {dispatchItems.length > 0 ? (
+                  <>
+                    <strong style={{ color: 'var(--text-1)' }}>{submitting ? 'Dispatching…' : actionLabel}</strong>
+                    <span className="dispatch-sep" aria-hidden="true">·</span>
+                    <span>{albumSummary}</span>
+                    <span className="dispatch-sep hide-sm" aria-hidden="true">·</span>
+                    <span className="hide-sm" style={{ color: 'var(--text-3)' }}>
+                      {allLeech ? 'Raw (No Encode)' : activePreset?.name || 'Custom'}
+                    </span>
+                  </>
+                ) : (
+                  <span style={{ color: 'var(--text-3)' }}>Add a URL or .torrent above to start</span>
+                )}
+              </div>
+
+              <div className="dispatch-actions" role="group" aria-label="Start job and choose delivery destination">
+                <button
+                  type="button"
+                  className="btn dispatch-btn"
+                  disabled={btnDisabled}
+                  onClick={() => handleRequestDispatch('telegram')}
+                  title={`Send to Telegram only (no Bunkr upload)${defDelivery === 'telegram' ? ' · Ctrl+Enter default' : ''}${!telegramConfigured && !telegramRecipients.length ? ' — configure Telegram in Settings first' : ''}`}
+                >
+                  {submitting ? <Loader2 size={14} className="spin" /> : <Send size={13} style={{ color: 'var(--cyan)' }} />}
+                  Telegram
+                  {!submitting && dispatchItems.length > 0 && defDelivery === 'telegram' ? (
+                    <span className="kbd hide-sm">Ctrl↵</span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-cyan dispatch-btn"
+                  disabled={btnDisabled}
+                  onClick={() => handleRequestDispatch('both')}
+                  title={`Upload to Bunkr & send to Telegram recipient(s)${defDelivery === 'both' ? ' · Ctrl+Enter default' : ''}${!telegramConfigured && !telegramRecipients.length ? ' — configure Telegram in Settings first' : ''}`}
+                >
+                  {submitting ? <Loader2 size={14} className="spin" /> : <Zap size={14} />}
+                  Bunkr + Telegram
+                  {!submitting && dispatchItems.length > 0 && defDelivery === 'both' ? (
+                    <span className="kbd hide-sm">Ctrl↵</span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary dispatch-btn"
+                  disabled={btnDisabled}
+                  onClick={() => handleRequestDispatch('bunkr')}
+                  title={`Upload to Bunkr only${defDelivery === 'bunkr' ? ' · Ctrl+Enter default' : ''}`}
+                >
+                  {submitting ? <Loader2 size={14} className="spin" /> : <Zap size={14} />}
+                  {bunkrCtaText}
+                  {!submitting && dispatchItems.length > 0 && defDelivery === 'bunkr' ? (
+                    <span className="kbd hide-sm">Ctrl↵</span>
+                  ) : null}
+                </button>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* TELEGRAM RECIPIENT PICKER DIALOG */}
       <TelegramRecipientModal
