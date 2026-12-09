@@ -832,6 +832,7 @@ export function EncoderTabs({
                   <option value="direct">Force Direct HTTP (aria2c)</option>
                   <option value="ytdlp">Force yt-dlp extractor</option>
                   <option value="hls">Force HLS / DASH stream</option>
+                  <option value="embed">Force Stream Mirror (MixDrop / VOE / Lulu)</option>
                   <option value="archive">Force Archive unpack</option>
                   <option value="torrent">Force .torrent</option>
                   <option value="magnet">Force Magnet URI</option>

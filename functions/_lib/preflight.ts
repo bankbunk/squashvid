@@ -5,6 +5,7 @@ import { classifyTorrentTrackers, computeTorrentInfoHash, extractMagnetTrackers,
 import { isAllowedHttpUrl, nowIso, randomId } from './env.ts';
 import { sha256Hex, toBase64 } from './crypto.ts';
 import { BUNKR_HOST_RE, resolveBunkrAlbumMeta, resolveBunkrFileMeta } from './bunkr.ts';
+import { extractEmbedMirrorsFromHtml, isEmbedSourceHost, resolveEmbedPreflight } from './embed.ts';
 
 const GIB = 1024 ** 3;
 const DEFAULT_FREE_BYTES = 14 * GIB;
@@ -55,6 +56,7 @@ export function classifySourceUrl(rawUrl: string, override: SourceType = 'auto')
   if (host.includes('mediafire.com')) return 'mediafire';
   if (host === 'mega.nz' || host.endsWith('.mega.nz') || host === 'mega.co.nz') return 'mega';
   if (BUNKR_HOST_RE.test(host)) return 'bunkr';
+  if (isEmbedSourceHost(host)) return 'embed';
   if (
     path.endsWith('.tar.gz') ||
     path.endsWith('.tar.xz') ||
@@ -610,6 +612,41 @@ export async function runPreflightForUrl(
       };
     }
 
+    if (sourceType === 'embed') {
+      const em = await resolveEmbedPreflight(trimmed);
+      if (em.ok && em.mirrors.length > 0) {
+        const uniqueLabels = Array.from(new Set(em.mirrors.map((m) => m.label.replace(/\s+\d+$/, ''))));
+        const baseName = em.title || filenameFromUrl(trimmed);
+        const fname = /\.(mp4|mkv|webm|mov)$/i.test(baseName) ? baseName : `${baseName}.mp4`;
+        const df = diskFlags(em.sizeBytes, false);
+        return {
+          url: rawUrl,
+          normalizedUrl: trimmed,
+          sourceType: 'embed',
+          status: df.exceedsRunnerDisk ? 'error' : 'ready',
+          httpStatus: 200,
+          filename: fname,
+          sizeBytes: em.sizeBytes ?? null,
+          acceptRanges: em.mirrors.some((m) => m.kind === 'mixdrop'),
+          ...df,
+          message: df.exceedsRunnerDisk
+            ? 'File exceeds ~58 GB runner disk cap'
+            : `Verified · ${uniqueLabels.join(', ')} (runner auto-picks best quality)`,
+          duplicateJob,
+        };
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: 'embed',
+        status: em.notFound ? 'error' : 'unverified',
+        httpStatus: em.httpStatus,
+        filename: em.title || filenameFromUrl(trimmed),
+        message: em.error || 'Could not probe mirrors from edge — runner will retry directly.',
+        duplicateJob,
+      };
+    }
+
     if (sourceType === 'gdrive' || sourceType === 'mediafire') {
       const r = await fetchWithTimeout(trimmed, { method: 'GET', headers: { ...reqHeaders, Range: 'bytes=0-2048' } }, 5000).catch(() => null);
       if (r && (r.status === 404 || r.status === 410)) {
@@ -682,6 +719,40 @@ export async function runPreflightForUrl(
       };
     }
     if (ctype.includes('text/html')) {
+      // Auto-detect sister sites using the same data-servers / MixDrop / VOE / LuluStream player template
+      try {
+        const htmlRes = await fetchWithTimeout(trimmed, { headers: reqHeaders }, 5500);
+        if (htmlRes.ok) {
+          const htmlBody = await htmlRes.text();
+          if (htmlBody.includes('data-servers=') || /mixdrop|voe\.sx|lulustream/i.test(htmlBody)) {
+            const parsedEm = extractEmbedMirrorsFromHtml(htmlBody);
+            if (parsedEm.mirrors.length > 0) {
+              const em = await resolveEmbedPreflight(trimmed, htmlBody);
+              if (em.ok && em.mirrors.length > 0) {
+                const uniqueLabels = Array.from(new Set(em.mirrors.map((m) => m.label.replace(/\s+\d+$/, ''))));
+                const baseName = em.title || fname;
+                const outName = /\.(mp4|mkv|webm|mov)$/i.test(baseName) ? baseName : `${baseName}.mp4`;
+                const df = diskFlags(em.sizeBytes, false);
+                return {
+                  url: rawUrl,
+                  normalizedUrl: trimmed,
+                  sourceType: 'embed',
+                  status: df.exceedsRunnerDisk ? 'error' : 'ready',
+                  httpStatus: 200,
+                  filename: outName,
+                  sizeBytes: em.sizeBytes ?? null,
+                  acceptRanges: em.mirrors.some((m) => m.kind === 'mixdrop'),
+                  ...df,
+                  message: `Verified · ${uniqueLabels.join(', ')} (runner auto-picks best quality)`,
+                  duplicateJob,
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        /* fall through to generic yt-dlp */
+      }
       return {
         url: rawUrl, normalizedUrl: trimmed, sourceType: 'ytdlp',
         status: 'unverified', httpStatus: resp.status, filename: fname, contentType: ctype,

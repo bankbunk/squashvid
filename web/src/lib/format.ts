@@ -76,6 +76,7 @@ export function sourceLabel(t: SourceType): string {
     mediafire: 'MediaFire',
     mega: 'MEGA',
     bunkr: 'Bunkr',
+    embed: 'Stream',
     archive: 'Archive',
     torrent: 'Torrent',
     magnet: 'Magnet',

@@ -10,6 +10,7 @@ export type SourceType =
   | 'mediafire'
   | 'mega'
   | 'bunkr'
+  | 'embed'
   | 'archive'
   | 'torrent'
   | 'magnet'

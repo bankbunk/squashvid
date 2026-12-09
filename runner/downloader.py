@@ -102,6 +102,10 @@ def detect_source_type(url: str, override: str = "auto") -> str:
         return "mega"
     if re.search(r"(^|\.)bunkr[a-z0-9-]*\.[a-z]{2,}$", host):
         return "bunkr"
+    from embed_io import is_embed_source_host
+
+    if is_embed_source_host(host):
+        return "embed"
     if any(path.endswith(ext) for ext in (".zip", ".7z", ".rar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
         return "archive"
     if any(path.endswith(ext) for ext in VIDEO_EXTS):
@@ -295,6 +299,14 @@ def probe_remote_size(
                 m_sz = re.search(r"/(\d+)$", cr)
                 if m_sz:
                     return int(m_sz.group(1))
+
+        if source_type == "embed":
+            from embed_io import resolve_best_embed_candidates
+
+            _, cands = resolve_best_embed_candidates(url)
+            if cands and cands[0].get("size_bytes"):
+                return int(cands[0]["size_bytes"])
+            return None
 
         if source_type in ("direct", "archive", "dropbox"):
             target = _rewrite_dropbox(url) if source_type == "dropbox" else url
@@ -1116,6 +1128,84 @@ def unpack_archive_file(archive_path: str, extract_dir: str) -> list[str]:
     return _collect_files(extract_dir)
 
 
+def _download_embed_source(
+    url: str,
+    raw_dir: str,
+    config: dict[str, Any],
+    headers: dict[str, str],
+    cookies_file: str | None = None,
+    cookies_text: str | None = None,
+    progress_cb: ProgressFn | None = None,
+) -> list[str]:
+    """Resolve multi-mirror streaming page (Pornkino, SpeedPorn, MixDrop, VOE, LuluStream) and download best quality."""
+    from embed_io import resolve_best_embed_candidates
+
+    if progress_cb:
+        progress_cb(1.0, None, None, "Probing mirrors for best quality...")
+    clean_title, ranked = resolve_best_embed_candidates(url)
+    safe_stem = _bunkr_sanitize_out_name(clean_title) or "video"
+    # Strip trailing video ext if already in title
+    stem_base, stem_ext = os.path.splitext(safe_stem)
+    if stem_base and stem_ext.lower() in VIDEO_EXTS:
+        safe_stem = stem_base
+
+    last_err = "All streaming mirrors failed"
+    for idx, cand in enumerate(ranked, start=1):
+        host_lbl = str(cand.get("label") or cand.get("host") or f"Mirror {idx}")
+        h_val = int(cand.get("height") or 0)
+        q_tag = f" ({h_val}p)" if h_val > 0 else ""
+        # Clear any partial files from a previous failed attempt
+        for prev in _collect_files(raw_dir):
+            try:
+                os.remove(prev)
+            except OSError:
+                pass
+        try:
+            def _m_cb(pct: float, spd: str | None, eta: int | None, _lbl: str | None, _hl: str = host_lbl, _qt: str = q_tag) -> None:
+                if progress_cb:
+                    progress_cb(pct, spd, eta, f"Downloading via {_hl}{_qt} ({pct:.0f}%)")
+
+            if cand.get("kind") == "mp4":
+                dl_hdrs = {**headers, "Referer": str(cand.get("referer") or url)}
+                files = _run_aria2_http(
+                    str(cand["url"]),
+                    raw_dir,
+                    dl_hdrs,
+                    out_name=f"{safe_stem}.mp4",
+                    progress_cb=_m_cb,
+                )
+            else:
+                hls_cfg = {**config, "referer": str(cand.get("referer") or url), "userAgent": DEFAULT_UA}
+                files = _run_ytdlp(
+                    str(cand["url"]),
+                    raw_dir,
+                    hls_cfg,
+                    cookies_file=cookies_file,
+                    cookies_text=cookies_text,
+                    selected_files=None,
+                    progress_cb=_m_cb,
+                )
+                # Rename generic HLS filename (e.g. master [master].mkv) to the clean video title
+                if len(files) == 1 and os.path.isfile(files[0]) and safe_stem != "video":
+                    ext = os.path.splitext(files[0])[1] or ".mkv"
+                    target_path = os.path.join(raw_dir, f"{safe_stem}{ext}")
+                    if os.path.abspath(files[0]) != os.path.abspath(target_path):
+                        try:
+                            os.replace(files[0], target_path)
+                            files = [target_path]
+                        except OSError:
+                            pass
+            if files and os.path.isfile(files[0]) and os.path.getsize(files[0]) > 50_000:
+                return files
+            last_err = f"{host_lbl} returned an empty or invalid file"
+        except Exception as exc:
+            last_err = f"{host_lbl}: {exc}"
+            if idx < len(ranked):
+                log_info(f"[embed] {host_lbl} failed ({exc}); falling back to next mirror...", flush=True)
+                continue
+    raise RuntimeError(f"Failed to download from all streaming mirrors: {last_err}")
+
+
 def download_source(
     url: str,
     source_type: str,
@@ -1269,6 +1359,17 @@ def download_source(
             bk_headers = {**headers, "Referer": ref}
             downloaded = _run_aria2_http(direct, raw_dir, bk_headers, out_name=orig_name, progress_cb=progress_cb)
 
+    elif source_type == "embed":
+        downloaded = _download_embed_source(
+            url=url,
+            raw_dir=raw_dir,
+            config=config,
+            headers=headers,
+            cookies_file=cookies_file,
+            cookies_text=cookies_text,
+            progress_cb=progress_cb,
+        )
+
     else:
         # Direct or archive; attach official GOFILE_TOKEN automatically for *.gofile.io/download/...
         dl_headers = _apply_gofile_auth(url, headers)
@@ -1279,11 +1380,22 @@ def download_source(
             downloaded = _run_aria2_http(url, raw_dir, dl_headers, cookies_file=cookies_file, progress_cb=progress_cb, **aria_kw)
         except RuntimeError as exc:
             if "HTML webpage" in str(exc) and not is_gf and config.get("sourceOverride", "auto") == "auto":
-                log_info("[download] direct link served HTML; retrying with yt-dlp...", flush=True)
-                downloaded = _run_ytdlp(
-                    url, raw_dir, config, cookies_file=cookies_file,
-                    cookies_text=cookies_text, selected_files=selected_files, progress_cb=progress_cb
-                )
+                try:
+                    downloaded = _download_embed_source(
+                        url=url,
+                        raw_dir=raw_dir,
+                        config=config,
+                        headers=headers,
+                        cookies_file=cookies_file,
+                        cookies_text=cookies_text,
+                        progress_cb=progress_cb,
+                    )
+                except Exception:
+                    log_info("[download] direct link served HTML; retrying with yt-dlp...", flush=True)
+                    downloaded = _run_ytdlp(
+                        url, raw_dir, config, cookies_file=cookies_file,
+                        cookies_text=cookies_text, selected_files=selected_files, progress_cb=progress_cb
+                    )
             else:
                 raise
 
