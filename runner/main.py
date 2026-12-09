@@ -1079,6 +1079,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
                 # Upload up-front 12-frame collages for up to 6 non-stub videos in this batch so the
                 # user can inspect every video's preview immediately without waiting hours for File 2/3.
+                # Also persist each video's tg_sheet.jpg in out_{f_idx}/ so Telegram delivery (initial
+                # or added mid-run) pairs every video 1:1 with its own sheet with zero duplicate work.
+                upfront_sheets: dict[int, str] = {}
                 vid_entries: list[tuple[int, int, str, float]] = []
                 for loc_i, (fp, _, _) in enumerate(work_queue, start=1):
                     if os.path.isfile(fp) and is_video_file(fp):
@@ -1092,16 +1095,24 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         break
                     if more_files_coming and f_sz < 15_000_000 and len(vid_entries) > 1:
                         continue
-                    _maybe_upload_preview(
+                    f_out_dir = os.path.join(work_dir, f"out_{f_idx}")
+                    os.makedirs(f_out_dir, exist_ok=True)
+                    f_sheet_target = os.path.join(f_out_dir, "tg_sheet.jpg")
+                    saved_sh = _maybe_upload_preview(
                         f_path,
                         f_dur,
                         file_size_bytes=f_sz,
                         allow_small_stub=(not more_files_coming and len(vid_entries) == 1),
+                        save_sheet_path=f_sheet_target,
                         file_index=f_idx,
                         file_name=os.path.basename(f_path),
                         make_primary=(f_idx == largest_idx and not preview_uploaded),
                     )
+                    if saved_sh and os.path.isfile(saved_sh):
+                        upfront_sheets[f_idx] = saved_sh
                     uploaded_upfront += 1
+            else:
+                upfront_sheets = {}
 
             for local_i, (src_path, should_encode, is_gen_temp) in enumerate(work_queue, start=1):
                 if not os.path.isfile(src_path) or os.path.getsize(src_path) <= 0:
@@ -1185,19 +1196,25 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     )
                     if first_input_info is None and current_input_info:
                         first_input_info = current_input_info
-                    if is_vid_item and (not preview_uploaded or idx not in uploaded_preview_indices or wants_telegram):
-                        is_last_possible = (not defer_raw_delete) and (idx >= total_items)
-                        need_item_sheet = wants_telegram and not pack_all_zip
-                        sheet_target = os.path.join(item_out_dir, "tg_sheet.jpg") if need_item_sheet else None
-                        item_sheet_path = _maybe_upload_preview(
-                            src_path,
-                            item_dur,
-                            file_size_bytes=in_size,
-                            allow_small_stub=is_last_possible or (total_items == 1) or bool(sheet_target),
-                            save_sheet_path=sheet_target,
-                            file_index=idx,
-                            file_name=item_base,
-                        )
+                    if is_vid_item:
+                        cached_sh = upfront_sheets.get(idx)
+                        if cached_sh and os.path.isfile(cached_sh):
+                            item_sheet_path = cached_sh
+                        if not preview_uploaded or idx not in uploaded_preview_indices or (wants_telegram and not pack_all_zip and not item_sheet_path):
+                            is_last_possible = (not defer_raw_delete) and (idx >= total_items)
+                            need_item_sheet = wants_telegram and not pack_all_zip and not item_sheet_path
+                            sheet_target = os.path.join(item_out_dir, "tg_sheet.jpg") if need_item_sheet else None
+                            gen_sh = _maybe_upload_preview(
+                                src_path,
+                                item_dur,
+                                file_size_bytes=in_size,
+                                allow_small_stub=is_last_possible or (total_items == 1) or bool(sheet_target),
+                                save_sheet_path=sheet_target,
+                                file_index=idx,
+                                file_name=item_base,
+                            )
+                            if gen_sh and os.path.isfile(gen_sh):
+                                item_sheet_path = gen_sh
                 else:
                     current_input_info = None
                 if pack_all_zip and not item_sheet_path:
