@@ -1,23 +1,27 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   ExternalLink,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   Loader2,
   RefreshCw,
+  Search,
   Send,
   Trash2,
-  ChevronLeft,
-  ChevronRight,
-  HardDrive,
+  X,
 } from 'lucide-react';
 import type { BunkrAlbum, BunkrUploadFile, TelegramRecipientOption } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 import { copyToClipboard, fmtBytes, fmtUnixTime } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
 import { TelegramRecipientModal } from './TelegramRecipientModal.tsx';
+
+const PAGE_SIZE = 25;
 
 interface VaultViewProps {
   albums: BunkrAlbum[];
@@ -40,11 +44,14 @@ export function VaultView({
   onSentToTelegram,
   notify,
 }: VaultViewProps) {
+  const tableCaptionId = useId();
   const [files, setFiles] = useState<BunkrUploadFile[]>([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [albumFilter, setAlbumFilter] = useState<string>('all'); // 'all' | 'none' | String(album.id)
 
   const [newAlbumOpen, setNewAlbumOpen] = useState(false);
   const [albumName, setAlbumName] = useState('');
@@ -58,27 +65,71 @@ export function VaultView({
   const [sendingTg, setSendingTg] = useState(false);
   const [refreshingTgRecs, setRefreshingTgRecs] = useState(false);
 
-  const loadUploads = useCallback(async (p: number) => {
-    setLoading(true);
-    try {
-      const res = await api.listUploads(p);
-      setFiles(res.files);
-      setCount(res.count);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load Bunkr uploads', 'err');
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
+  const loadUploads = useCallback(
+    async (p: number) => {
+      setLoading(true);
+      try {
+        const res = await api.listUploads(p);
+        setFiles(res.files);
+        setCount(res.count);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to load Bunkr uploads', 'err');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [notify],
+  );
 
   useEffect(() => {
     void loadUploads(page);
   }, [page, loadUploads]);
 
-  async function handleCopy(key: string, text: string) {
+  const albumById = useMemo(() => new Map(albums.map((a) => [a.id, a])), [albums]);
+
+  const vaultStats = useMemo(() => {
+    let totalAlbumBytes = 0;
+    let totalAlbumFiles = 0;
+    let unlisted = 0;
+    let listed = 0;
+    for (const a of albums) {
+      totalAlbumBytes += a.size || 0;
+      totalAlbumFiles += a.uploads || 0;
+      if (a.public === false) continue;
+      if (a.download) listed++;
+      else unlisted++;
+    }
+    const maxAlbumBytes = albums.reduce((m, a) => Math.max(m, a.size || 0), 0);
+    return { totalAlbumBytes, totalAlbumFiles, unlisted, listed, maxAlbumBytes };
+  }, [albums]);
+
+  const filteredFiles = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return files.filter((f) => {
+      if (albumFilter === 'none') {
+        if (f.albumid) return false;
+      } else if (albumFilter !== 'all') {
+        if (String(f.albumid ?? '') !== albumFilter) return false;
+      }
+      if (q) {
+        const name = (f.original || f.name || '').toLowerCase();
+        const albName = f.albumid ? (albumById.get(f.albumid)?.name || '').toLowerCase() : '';
+        if (!name.includes(q) && !albName.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [files, albumFilter, searchQuery, albumById]);
+
+  const totalPages = Math.max(1, Math.ceil(count / PAGE_SIZE));
+  const rangeStart = count === 0 ? 0 : page * PAGE_SIZE + 1;
+  const rangeEnd = Math.min(count, page * PAGE_SIZE + files.length);
+  const activeFilterAlbum =
+    albumFilter !== 'all' && albumFilter !== 'none' ? albumById.get(Number(albumFilter)) || null : null;
+
+  async function handleCopy(key: string, text: string, label = 'Copied link to clipboard') {
     if (await copyToClipboard(text)) {
       setCopiedId(key);
-      notify('Copied link to clipboard', 'ok');
+      notify(label, 'ok');
       setTimeout(() => setCopiedId((c) => (c === key ? null : c)), 1500);
     }
   }
@@ -143,11 +194,44 @@ export function VaultView({
     }
   }
 
-  const albumById = new Map(albums.map((a) => [a.id, a]));
-
   return (
     <div className="stack-lg">
-      {/* Albums Section */}
+      {/* Compact Vault KPI Strip */}
+      <div className="vault-kpi-grid">
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>Vault Storage</span>
+            <HardDrive size={13} style={{ color: 'var(--accent)' }} />
+          </div>
+          <div className="kpi-val" style={{ color: 'var(--accent-bright)' }}>
+            {albumsLoading && albums.length === 0 ? '…' : vaultStats.totalAlbumBytes > 0 ? fmtBytes(vaultStats.totalAlbumBytes, 2) : '0 MB'}
+          </div>
+          <div className="kpi-sub">Across {albums.length} album{albums.length === 1 ? '' : 's'}</div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>Total Uploads</span>
+            <FolderOpen size={13} style={{ color: 'var(--cyan)' }} />
+          </div>
+          <div className="kpi-val">{loading && count === 0 ? '…' : count}</div>
+          <div className="kpi-sub">
+            {count > 0 ? `Showing ${rangeStart}–${rangeEnd} · Page ${page + 1}/${totalPages}` : 'No uploads yet'}
+          </div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">
+            <span>Albums</span>
+          </div>
+          <div className="kpi-val">{albumsLoading && albums.length === 0 ? '…' : albums.length}</div>
+          <div className="kpi-sub">
+            {vaultStats.unlisted} unlisted · {vaultStats.listed} listed
+          </div>
+        </div>
+      </div>
+
+      {/* Bunkr Albums Grid */}
       <section className="panel">
         <div className="panel-head">
           <h2 className="panel-title">
@@ -168,66 +252,94 @@ export function VaultView({
             </button>
           </div>
         </div>
+
         <div className="panel-body">
           {albumsLoading && albums.length === 0 ? (
-            <div className="preset-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }} aria-busy="true" aria-label="Loading albums">
+            <div className="vault-album-grid" aria-busy="true" aria-label="Loading albums">
               {[0, 1, 2, 3].map((i) => (
-                <div key={i} className="pf-item" style={{ padding: '11px 12px', gap: 9 }} aria-hidden="true">
+                <div key={i} className="vault-album-card" aria-hidden="true">
                   <div className="skel-row">
-                    <div className="skel" style={{ width: '54%', height: 13 }} />
+                    <div className="skel" style={{ width: '58%', height: 13 }} />
                     <div className="skel" style={{ width: 48, height: 17 }} />
                   </div>
-                  <div className="skel" style={{ width: '42%', height: 11 }} />
-                  <div className="row" style={{ gap: 5, marginTop: 2 }}>
-                    <div className="skel" style={{ flex: 1, height: 23 }} />
-                    <div className="skel" style={{ flex: 1, height: 23 }} />
+                  <div className="skel" style={{ width: '44%', height: 11 }} />
+                  <div className="skel" style={{ width: '100%', height: 3 }} />
+                  <div className="row" style={{ gap: 6, marginTop: 2 }}>
+                    <div className="skel" style={{ flex: 1, height: 24 }} />
+                    <div className="skel" style={{ flex: 1, height: 24 }} />
                   </div>
                 </div>
               ))}
             </div>
           ) : albums.length === 0 ? (
-            <div style={{ color: 'var(--text-3)', fontSize: 12.5 }}>No albums yet. Create one to organize compressed batches.</div>
+            <div style={{ color: 'var(--text-3)', fontSize: 12.5 }}>
+              No albums yet. Create one to organize compressed batches.
+            </div>
           ) : (
-            <div className="preset-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }}>
-              {albums.map((a) => (
-                <div key={a.id} className="pf-item" style={{ padding: '11px 12px', gap: 7 }}>
-                  <div className="row-between">
-                    <span style={{ fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={a.name}>
-                      {a.name}
-                    </span>
-                    <span
-                      className={`badge ${a.public === false ? 'rose' : a.download ? 'amber' : 'green'}`}
-                      title={
-                        a.public === false
-                          ? 'Album link disabled on Bunkr'
-                          : a.download
-                            ? 'Publicly listed on bunkr-albums.io'
-                            : 'Unlisted — accessible via direct link, hidden from bunkr-albums.io'
-                      }
-                    >
-                      {a.public === false ? 'link off' : a.download ? 'listed' : 'unlisted'}
-                    </span>
-                  </div>
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                    {a.uploads ?? 0} file{(a.uploads ?? 0) === 1 ? '' : 's'}
-                    {a.size ? ` · ${fmtBytes(a.size)}` : ''}
-                  </div>
-                  <div className="row" style={{ gap: 5, marginTop: 2 }}>
+            <div className="vault-album-grid">
+              {albums.map((a) => {
+                const isSelected = albumFilter === String(a.id);
+                const sharePct =
+                  vaultStats.maxAlbumBytes > 0 && a.size
+                    ? Math.max(4, Math.min(100, (a.size / vaultStats.maxAlbumBytes) * 100))
+                    : 0;
+                return (
+                  <div
+                    key={a.id}
+                    className={`vault-album-card${isSelected ? ' is-active' : ''}`}
+                  >
                     <button
                       type="button"
-                      className="btn btn-xs"
-                      style={{ flex: 1 }}
-                      onClick={() => void handleCopy(`alb-${a.id}`, a.url)}
+                      className="vault-album-hit"
+                      aria-pressed={isSelected}
+                      title={isSelected ? `Clear "${a.name}" filter` : `Filter recent uploads by "${a.name}"`}
+                      onClick={() => setAlbumFilter((cur) => (cur === String(a.id) ? 'all' : String(a.id)))}
                     >
-                      {copiedId === `alb-${a.id}` ? <Check size={11} /> : <Copy size={11} />}
-                      Copy URL
+                      <div className="row-between" style={{ gap: 8 }}>
+                        <span className="vault-album-name" title={a.name}>
+                          {a.name}
+                        </span>
+                        <span
+                          className={`badge ${a.public === false ? 'rose' : a.download ? 'amber' : 'green'}`}
+                          title={
+                            a.public === false
+                              ? 'Album link disabled on Bunkr'
+                              : a.download
+                                ? 'Publicly listed on bunkr-albums.io'
+                                : 'Unlisted — accessible via direct link, hidden from bunkr-albums.io'
+                          }
+                        >
+                          {a.public === false ? 'link off' : a.download ? 'listed' : 'unlisted'}
+                        </span>
+                      </div>
+                      <div className="mono vault-album-meta">
+                        <span>
+                          {a.uploads ?? 0} file{(a.uploads ?? 0) === 1 ? '' : 's'}
+                        </span>
+                        {a.size ? <span>{fmtBytes(a.size, 2)}</span> : null}
+                      </div>
+                      <div className="vault-album-bar" aria-hidden="true">
+                        <div className="vault-album-bar-fill" style={{ width: `${sharePct}%` }} />
+                      </div>
                     </button>
-                    <a href={a.url} target="_blank" rel="noreferrer" className="btn btn-xs" style={{ flex: 1 }}>
-                      Open <ExternalLink size={10} />
-                    </a>
+
+                    <div className="vault-album-actions">
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        style={{ flex: 1 }}
+                        onClick={() => void handleCopy(`alb-${a.id}`, a.url)}
+                      >
+                        {copiedId === `alb-${a.id}` ? <Check size={11} /> : <Copy size={11} />}
+                        Copy URL
+                      </button>
+                      <a href={a.url} target="_blank" rel="noreferrer" className="btn btn-xs" style={{ flex: 1 }}>
+                        Open <ExternalLink size={10} />
+                      </a>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -235,29 +347,86 @@ export function VaultView({
 
       {/* Recent Uploads */}
       <section className="panel">
-        <div className="panel-head">
+        <div className="panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
           <h2 className="panel-title">
             <HardDrive size={14} />
             Recent Uploads
             {loading && files.length === 0 ? (
               <span className="skel" style={{ width: 28, height: 17 }} aria-hidden="true" />
             ) : (
-              <span className="badge">{count}</span>
+              <span className="badge">
+                {searchQuery.trim() || albumFilter !== 'all' ? `${filteredFiles.length} / ${files.length}` : count}
+              </span>
             )}
+            {activeFilterAlbum ? (
+              <button
+                type="button"
+                className="badge green vault-filter-chip"
+                onClick={() => setAlbumFilter('all')}
+                title="Clear album filter"
+              >
+                {activeFilterAlbum.name} <X size={10} />
+              </button>
+            ) : albumFilter === 'none' ? (
+              <button
+                type="button"
+                className="badge vault-filter-chip"
+                onClick={() => setAlbumFilter('all')}
+                title="Clear album filter"
+              >
+                No Album <X size={10} />
+              </button>
+            ) : null}
           </h2>
-          <div className="row" style={{ gap: 6 }}>
+
+          <div className="vault-toolbar">
+            <div className="vault-search-wrap">
+              <Search size={12} className="vault-search-ico" aria-hidden="true" />
+              <input
+                type="search"
+                className="input vault-search-input"
+                aria-label="Filter uploads on this page"
+                placeholder="Filter page by filename…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+            <select
+              aria-label="Filter uploads by album"
+              className="select vault-filter-select"
+              value={albumFilter}
+              onChange={(e) => setAlbumFilter(e.target.value)}
+            >
+              <option value="all">All albums</option>
+              <option value="none">No album</option>
+              {albums.map((a) => (
+                <option key={a.id} value={String(a.id)}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
               className="btn btn-sm"
-              disabled={files.length === 0}
-              onClick={() => void handleCopy('page-all', files.map((f) => f.url).join('\n'))}
+              disabled={filteredFiles.length === 0}
+              onClick={() =>
+                void handleCopy(
+                  'page-all',
+                  filteredFiles.map((f) => f.url).join('\n'),
+                  `Copied ${filteredFiles.length} link${filteredFiles.length === 1 ? '' : 's'} to clipboard`,
+                )
+              }
+              title="Copy Bunkr page URLs for all visible rows"
             >
-              <Copy size={12} /> Copy Page Links
+              {copiedId === 'page-all' ? <Check size={12} /> : <Copy size={12} />}
+              Copy Links
             </button>
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm btn-icon"
               disabled={loading}
+              aria-label="Refresh Bunkr uploads and albums"
+              title="Refresh uploads & albums"
               onClick={() => void Promise.all([loadUploads(page), onRefreshAlbums()])}
             >
               <RefreshCw size={12} className={loading ? 'spin' : ''} />
@@ -267,25 +436,25 @@ export function VaultView({
 
         <div className="panel-body stack-md">
           {loading && files.length === 0 ? (
-            <div className="table-wrap" role="status" aria-busy="true" aria-label="Loading Bunkr uploads">
+            <div className="vault-table-wrap" role="status" aria-busy="true" aria-label="Loading Bunkr uploads">
               <span className="sr-only">Loading Bunkr files…</span>
-              <table className="data-table" aria-hidden="true">
+              <table className="vault-table" aria-hidden="true">
                 <thead>
                   <tr>
-                    <th>Filename</th>
-                    <th>Album</th>
-                    <th>Size</th>
-                    <th>Uploaded</th>
-                    <th style={{ textAlign: 'right' }}>Actions</th>
+                    <th className="vault-col-name">Filename</th>
+                    <th className="vault-col-album">Album</th>
+                    <th className="vault-col-size">Size</th>
+                    <th className="vault-col-date">Uploaded</th>
+                    <th className="vault-col-act">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {[0, 1, 2, 3, 4, 5].map((i) => (
                     <tr key={i}>
-                      <td><div className="skel" style={{ width: `${52 + (i % 3) * 14}%`, height: 12 }} /></td>
-                      <td><div className="skel" style={{ width: 64, height: 18 }} /></td>
-                      <td><div className="skel" style={{ width: 58, height: 12 }} /></td>
-                      <td><div className="skel" style={{ width: 92, height: 12 }} /></td>
+                      <th scope="row"><div className="skel" style={{ width: `${52 + (i % 3) * 14}%`, height: 12 }} /></th>
+                      <td><div className="skel" style={{ width: 58, height: 18 }} /></td>
+                      <td><div className="skel" style={{ width: 56, height: 12, marginLeft: 'auto' }} /></td>
+                      <td><div className="skel" style={{ width: 96, height: 12, marginLeft: 'auto' }} /></td>
                       <td>
                         <div className="row" style={{ justifyContent: 'flex-end', gap: 5 }}>
                           <div className="skel" style={{ width: 24, height: 22 }} />
@@ -298,55 +467,82 @@ export function VaultView({
                 </tbody>
               </table>
             </div>
-          ) : files.length === 0 ? (
-            <div className="empty-state">
-              <span>No files on this page.</span>
+          ) : filteredFiles.length === 0 ? (
+            <div className="empty-state" style={{ padding: '26px 16px' }}>
+              <span>
+                {files.length === 0
+                  ? 'No files on this page.'
+                  : 'No files on this page match your filter — try clearing the filter or checking another page.'}
+              </span>
+              {files.length > 0 && (searchQuery || albumFilter !== 'all') ? (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setAlbumFilter('all');
+                  }}
+                >
+                  Clear Filter
+                </button>
+              ) : null}
             </div>
           ) : (
-            <div className="table-wrap">
-              <table className="data-table">
+            <div tabIndex={0} role="region" aria-labelledby={tableCaptionId} className="vault-table-wrap">
+              <table className="vault-table">
+                <caption id={tableCaptionId} className="sr-only">
+                  Recent Bunkr uploads
+                </caption>
                 <thead>
                   <tr>
-                    <th>Filename</th>
-                    <th>Album</th>
-                    <th>Size</th>
-                    <th>Uploaded</th>
-                    <th style={{ textAlign: 'right' }}>Actions</th>
+                    <th scope="col" className="vault-col-name">Filename</th>
+                    <th scope="col" className="vault-col-album">Album</th>
+                    <th scope="col" className="vault-col-size">Size</th>
+                    <th scope="col" className="vault-col-date">Uploaded</th>
+                    <th scope="col" className="vault-col-act">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {files.map((f, i) => {
+                  {filteredFiles.map((f, i) => {
                     const key = String(f.id ?? `${f.name}-${i}`);
                     const alb = f.albumid ? albumById.get(f.albumid) : undefined;
+                    const displayName = f.original || f.name;
                     return (
                       <tr key={key}>
-                        <td style={{ maxWidth: 360 }}>
-                          <div className="mono" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={f.original || f.name}>
-                            {f.original || f.name}
-                          </div>
-                        </td>
-                        <td>
+                        <th scope="row" className="vault-col-name">
+                          <a
+                            href={f.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="vault-file-link mono"
+                            title={displayName}
+                          >
+                            {displayName}
+                          </a>
+                        </th>
+                        <td className="vault-col-album">
                           {alb ? (
-                            <a href={alb.url} target="_blank" rel="noreferrer" className="badge" style={{ textDecoration: 'none' }}>
+                            <button
+                              type="button"
+                              className="badge vault-alb-pill"
+                              title={`Filter by album "${alb.name}"`}
+                              onClick={() => setAlbumFilter((cur) => (cur === String(alb.id) ? 'all' : String(alb.id)))}
+                            >
                               {alb.name}
-                            </a>
+                            </button>
                           ) : (
                             <span style={{ color: 'var(--text-3)' }}>—</span>
                           )}
                         </td>
-                        <td className="mono" style={{ whiteSpace: 'nowrap', color: 'var(--text-2)' }}>
-                          {fmtBytes(f.size)}
-                        </td>
-                        <td className="mono" style={{ whiteSpace: 'nowrap', color: 'var(--text-3)', fontSize: 11.5 }}>
-                          {fmtUnixTime(f.timestamp)}
-                        </td>
-                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          <div className="row" style={{ justifyContent: 'flex-end', gap: 5 }}>
+                        <td className="vault-col-size mono">{fmtBytes(f.size)}</td>
+                        <td className="vault-col-date mono">{fmtUnixTime(f.timestamp)}</td>
+                        <td className="vault-col-act">
+                          <div className="vault-row-actions">
                             <button
                               type="button"
                               className="btn btn-xs"
-                              aria-label={`Send to Telegram: ${f.original || f.name}`}
-                              title="Send this Bunkr file to Telegram (no re-encoding)"
+                              aria-label={`Send to Telegram: ${displayName}`}
+                              title="Send to Telegram (no re-encoding)"
                               onClick={() => setTgTarget(f)}
                             >
                               <Send size={10} aria-hidden="true" />
@@ -354,7 +550,8 @@ export function VaultView({
                             <button
                               type="button"
                               className="btn btn-xs"
-                              aria-label={`Copy link: ${f.original || f.name}`}
+                              aria-label={`Copy link: ${displayName}`}
+                              title="Copy Bunkr page link"
                               onClick={() => void handleCopy(key, f.url)}
                             >
                               {copiedId === key ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
@@ -364,7 +561,8 @@ export function VaultView({
                               target="_blank"
                               rel="noreferrer"
                               className="btn btn-xs"
-                              aria-label={`Open ${f.original || f.name}`}
+                              aria-label={`Open ${displayName}`}
+                              title="Open on Bunkr"
                             >
                               <ExternalLink size={10} aria-hidden="true" />
                             </a>
@@ -372,10 +570,11 @@ export function VaultView({
                               <button
                                 type="button"
                                 className="btn btn-xs btn-danger"
-                                aria-label={`Delete ${f.original || f.name}`}
+                                aria-label={`Delete ${displayName}`}
+                                title="Delete permanently from Bunkr"
                                 onClick={() => setDeleteTarget(f)}
                               >
-                                <Trash2 size={10} />
+                                <Trash2 size={10} aria-hidden="true" />
                               </button>
                             ) : null}
                           </div>
@@ -388,9 +587,11 @@ export function VaultView({
             </div>
           )}
 
-          <div className="row-between">
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-              Page {page + 1}
+              {count > 0
+                ? `Showing ${rangeStart}–${rangeEnd} of ${count} · Page ${page + 1} of ${totalPages}`
+                : `Page ${page + 1}`}
             </span>
             <div className="row" style={{ gap: 6 }}>
               <button
@@ -404,7 +605,7 @@ export function VaultView({
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={files.length < 25 || loading}
+                disabled={(page + 1) * PAGE_SIZE >= count || files.length < PAGE_SIZE || loading}
                 onClick={() => setPage((p) => p + 1)}
               >
                 Next <ChevronRight size={13} />
