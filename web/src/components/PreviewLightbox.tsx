@@ -33,7 +33,7 @@ interface LightboxPrefs {
 }
 
 const PREFS_KEY = 'squash_lightbox_prefs_v1';
-const DEFAULT_PREFS: LightboxPrefs = { hoverMode: 'inplace', hoverScale: 1.3 };
+const DEFAULT_PREFS: LightboxPrefs = { hoverMode: 'inplace', hoverScale: 1.2 };
 
 function loadLightboxPrefs(): LightboxPrefs {
   if (typeof window === 'undefined') return DEFAULT_PREFS;

@@ -1065,12 +1065,16 @@ export function JobsView({
             const showSourceLine = hasHttpSource && job.status !== 'completed';
             const isSeedboxStage = /^Giga-Rapid:/i.test(job.stage_label || '');
             const deferredRetry = active && !job.gh_run_id && job.config?.deferredRetry?.active ? job.config.deferredRetry : null;
-            const deferredWaitMin = deferredRetry
-              ? Math.max(1, Math.ceil((Date.parse(deferredRetry.nextCheckAt) - Date.now()) / 60_000))
-              : 0;
+            const deferredRemMs = deferredRetry ? Date.parse(deferredRetry.nextCheckAt) - Date.now() : 0;
+            const deferredWaitTxt =
+              deferredRetry && Number.isFinite(deferredRemMs)
+                ? deferredRemMs <= 15_000
+                  ? 'checking soon'
+                  : `next in ${Math.ceil(deferredRemMs / 60_000)}m`
+                : 'next in 5m';
             const stageProg = resolveStageProgress(job, pipeline.activeKey, fileCount);
             const stageText = deferredRetry
-              ? `Source offline${deferredRetry.cdnHost ? ` (${deferredRetry.cdnHost})` : ''} · check ${deferredRetry.attempt}/${deferredRetry.maxAttempts} · next in ${deferredWaitMin}m · 0 runner min`
+              ? `Source offline${deferredRetry.cdnHost ? ` (${deferredRetry.cdnHost})` : ''} · check ${deferredRetry.attempt}/${deferredRetry.maxAttempts} · ${deferredWaitTxt} · 0 runner min`
               : stageProg.cleanLabel || (job.stage_label || '');
             const speedText = (job.speed_text || '').replace(isSeedboxStage ? /\s*·\s*Giga-Rapid\s*$/i : /$^/, '');
             const etaClock =
@@ -1098,9 +1102,7 @@ export function JobsView({
                 ? Math.floor((Date.now() - Date.parse(job.updated_at)) / 60_000)
                 : 0;
 
-            const isWaitingJob = Boolean(
-              deferredRetry || (active && job.config?.seedboxDeferred && !job.gh_run_id),
-            );
+            const isWaitingJob = Boolean(deferredRetry);
 
             return (
               <article
@@ -1438,7 +1440,7 @@ export function JobsView({
                           {deferredRetry ? (
                             <span
                               className="badge amber"
-                              title={`Auto-checking source without using GitHub Actions runners (${deferredRetry.attempt}/${deferredRetry.maxAttempts}, next check in ~${deferredWaitMin}m). Last error: ${deferredRetry.lastError}`}
+                              title={`Auto-checking source without using GitHub Actions runners (${deferredRetry.attempt}/${deferredRetry.maxAttempts}, ${deferredWaitTxt}). Last error: ${deferredRetry.lastError}`}
                             >
                               <Clock size={10} /> auto-retry {deferredRetry.attempt}/{deferredRetry.maxAttempts}
                             </span>

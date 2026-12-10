@@ -13383,7 +13383,7 @@ function createD1RestDatabase(cfg) {
 }
 
 // functions/_lib/vercel-entry.ts
-var SQUASH_BUILD_ID = true ? "d23dad2d591d" : "";
+var SQUASH_BUILD_ID = true ? "784fc94b4a77" : "";
 var VERCEL_CTX_SYMBOL = Symbol.for("@vercel/request-context");
 function getVercelWaitUntil() {
   const holder = globalThis[VERCEL_CTX_SYMBOL];
