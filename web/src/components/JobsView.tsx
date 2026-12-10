@@ -1096,6 +1096,10 @@ export function JobsView({
             const staleMin =
               active && job.updated_at ? Math.floor((Date.now() - Date.parse(job.updated_at)) / 60_000) : 0;
 
+            const isWaitingJob = Boolean(
+              deferredRetry || (active && job.config?.seedboxDeferred && !job.gh_run_id),
+            );
+
             return (
               <article
                 key={job.id}
@@ -1106,7 +1110,9 @@ export function JobsView({
                 }
                 className={`job-card ${
                   active
-                    ? 'is-active'
+                    ? isWaitingJob
+                      ? 'is-active is-waiting'
+                      : 'is-active'
                     : job.status === 'completed'
                       ? 'is-completed'
                       : job.status === 'failed'
