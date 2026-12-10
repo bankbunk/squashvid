@@ -25,7 +25,7 @@ import type {
   TorrentPackMode,
   TorrentTrackerTier,
 } from '@shared/types.ts';
-import { fmtBytes, fmtDuration } from '../lib/format.ts';
+import { fmtBytes, fmtDuration, formatBunkrAlbumUrl } from '../lib/format.ts';
 
 type TypeFilter = 'all' | 'on_box' | 'videos' | 'other' | 'undownloaded';
 type SortMode = 'default' | 'seedbox' | 'name' | 'size_desc' | 'size_asc';
@@ -718,7 +718,7 @@ export function TorrentFileBrowser({
             {hist?.status === 'completed' ? (
               hist.url || hist.albumUrl ? (
                 <a
-                  href={hist.url || hist.albumUrl || '#'}
+                  href={formatBunkrAlbumUrl(hist.url || hist.albumUrl) || '#'}
                   target="_blank"
                   rel="noreferrer"
                   className="badge green"

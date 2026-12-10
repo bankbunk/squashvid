@@ -53,6 +53,7 @@ export function hydrateJobRow(
   files: JobFileRecord[],
   hasPreview = false,
   previewItems?: JobPreviewItem[],
+  previewMeta?: { thumbUrl?: string | null; fullUrl?: string | null; frames?: number | null } | null,
 ): JobRecord {
   return {
     id: String(row.id),
@@ -98,6 +99,9 @@ export function hydrateJobRow(
     updated_at: String(row.updated_at),
     completed_at: (row.completed_at as string | null) ?? null,
     has_preview: hasPreview || Boolean(previewItems && previewItems.length > 0),
+    ...(previewMeta?.thumbUrl ? { preview_thumb_url: previewMeta.thumbUrl } : {}),
+    ...(previewMeta?.fullUrl ? { preview_full_url: previewMeta.fullUrl } : {}),
+    ...(previewMeta?.frames ? { preview_frames: previewMeta.frames } : {}),
     ...(previewItems && previewItems.length > 0 ? { preview_items: previewItems } : {}),
     files,
   };

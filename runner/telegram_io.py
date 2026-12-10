@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import threading
 import time
@@ -889,6 +890,25 @@ def _make_video_thumbnail(video_path: str, duration_sec: float, out_thumb: str) 
     return None
 
 
+def _format_bunkr_album_url(url: str | None) -> str | None:
+    """Append ?advanced=1 to Bunkr /a/<id> album links so Bunkr shows all files beyond the 100-item page cap."""
+    raw = str(url or "").strip()
+    if not raw or not raw.startswith(("http://", "https://")):
+        return raw or None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if re.search(r"(^|\.)bunkr[a-z0-9-]*\.[a-z]{2,}$", host) and re.match(r"^/a/[A-Za-z0-9_-]+/?$", path, re.I):
+            q = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            if not any(k.lower() == "advanced" for k, _ in q):
+                q.append(("advanced", "1"))
+            return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q)))
+    except Exception:
+        pass
+    return raw
+
+
 def _build_upload_caption(
     display_name: str,
     input_bytes: int | None,
@@ -914,8 +934,9 @@ def _build_upload_caption(
         lines.append(f"📁 Album: <b>{html.escape(album_name[:80])}</b>")
     if bunkr_url and bunkr_url.startswith(("http://", "https://")):
         lines.append(f"🔗 {html.escape(bunkr_url)}")
-    if album_url and album_url.startswith(("http://", "https://")) and album_url != bunkr_url:
-        lines.append(f"📂 {html.escape(album_url)}")
+    fmt_alb = _format_bunkr_album_url(album_url)
+    if fmt_alb and fmt_alb.startswith(("http://", "https://")) and fmt_alb != bunkr_url:
+        lines.append(f"📂 {html.escape(fmt_alb)}")
     return "\n".join(lines)[:1020]
 
 
@@ -926,8 +947,9 @@ def _build_inline_reply_markup(
     buttons: list[dict[str, str]] = []
     if bunkr_url and bunkr_url.startswith(("http://", "https://")):
         buttons.append({"text": "🔗 Direct Link", "url": bunkr_url})
-    if album_url and album_url.startswith(("http://", "https://")):
-        buttons.append({"text": "📂 Open Album", "url": album_url})
+    fmt_alb = _format_bunkr_album_url(album_url)
+    if fmt_alb and fmt_alb.startswith(("http://", "https://")):
+        buttons.append({"text": "📂 Open Album", "url": fmt_alb})
     if not buttons:
         return None
     return {"inline_keyboard": [buttons]}
@@ -1452,8 +1474,9 @@ async def _mtproto_upload_async(
             mt_btns: list[Any] = []
             if bunkr_url and bunkr_url.startswith(("http://", "https://")):
                 mt_btns.append(Button.url("🔗 Direct Link", bunkr_url))
-            if album_url and album_url.startswith(("http://", "https://")):
-                mt_btns.append(Button.url("📂 Open Album", album_url))
+            fmt_mt_alb = _format_bunkr_album_url(album_url)
+            if fmt_mt_alb and fmt_mt_alb.startswith(("http://", "https://")):
+                mt_btns.append(Button.url("📂 Open Album", fmt_mt_alb))
             mt_markup = [mt_btns] if mt_btns else None
         except Exception as btn_exc:
             log_info(f"[telegram] inline buttons unavailable ({btn_exc.__class__.__name__}); sending without buttons", flush=True)

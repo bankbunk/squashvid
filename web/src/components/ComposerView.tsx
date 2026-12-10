@@ -55,7 +55,7 @@ import type {
   TorrentTrackerTier,
 } from '@shared/types.ts';
 import { api, type BunkrHealth, type InspectionResponse } from '../lib/api.ts';
-import { compressIndices, fmtBytes, fmtDuration, sourceLabel, summarizeConfig } from '../lib/format.ts';
+import { compressIndices, fmtBytes, fmtDuration, formatBunkrAlbumUrl, sourceLabel, summarizeConfig } from '../lib/format.ts';
 import { EncoderTabs } from './EncoderTabs.tsx';
 import { Modal } from './Modal.tsx';
 import { SeedboxPicker } from './SeedboxPicker.tsx';
@@ -2175,7 +2175,7 @@ export function ComposerView({
                             </span>
                             {splitDup.albumUrl || splitDup.firstUrl ? (
                               <a
-                                href={splitDup.albumUrl || splitDup.firstUrl}
+                                href={formatBunkrAlbumUrl(splitDup.albumUrl || splitDup.firstUrl)}
                                 target="_blank"
                                 rel="noreferrer"
                                 className="btn btn-xs"
@@ -2459,7 +2459,7 @@ export function ComposerView({
                         </span>
                         {pf.duplicateJob.albumUrl || pf.duplicateJob.firstUrl ? (
                           <a
-                            href={pf.duplicateJob.albumUrl || pf.duplicateJob.firstUrl}
+                            href={formatBunkrAlbumUrl(pf.duplicateJob.albumUrl || pf.duplicateJob.firstUrl)}
                             target="_blank"
                             rel="noreferrer"
                             className="btn btn-xs"

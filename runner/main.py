@@ -601,6 +601,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
         # Mask sensitive inputs from logs (safe on public repos)
         mask_value(os.environ.get("GOFILE_TOKEN"))
+        mask_value(os.environ.get("MEDIA_GITHUB_TOKEN"))
+        mask_value(os.environ.get("MEDIA_GITHUB_REPO"))
         raw_gf_tokens = payload.get("gofile_tokens")
         extra_gf_tokens = [str(t).strip() for t in raw_gf_tokens if str(t or "").strip()] if isinstance(raw_gf_tokens, list) else []
         for _gt in extra_gf_tokens:
@@ -822,6 +824,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     duration_sec=duration_sec,
                     work_dir=work_dir,
                     tg_out_path=save_sheet_path,
+                    job_id=job_id,
+                    file_index=file_index,
                 )
                 if collage:
                     if save_sheet_path and collage.get("tg_jpeg_path"):

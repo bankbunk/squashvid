@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, ExternalLink, Loader2, Maximize2, Minimize2, X } from 'lucide-react';
 import type { JobRecord } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
+import { formatBunkrAlbumUrl } from '../lib/format.ts';
 
 let cachedDisplayTransitionSupport: boolean | undefined;
 
@@ -24,31 +25,66 @@ function supportsTopLayerExit(): boolean {
   return typeof window !== 'undefined' && Boolean(window.CSS?.supports?.('overlay', 'auto')) && canTransitionDisplay();
 }
 
+export interface CustomLightboxPreview {
+  title: string;
+  thumbUrl: string;
+  fullUrl: string;
+  frames?: number | null;
+  openUrl?: string | null;
+}
+
 interface PreviewLightboxProps {
-  job: JobRecord | null;
+  job?: JobRecord | null;
+  customPreview?: CustomLightboxPreview | null;
   initialFileIndex?: number | null;
   primaryLink?: string | null;
   onClose: () => void;
 }
 
-export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onClose }: PreviewLightboxProps) {
+export function PreviewLightbox({
+  job = null,
+  customPreview = null,
+  initialFileIndex = null,
+  primaryLink,
+  onClose,
+}: PreviewLightboxProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const [fullLoaded, setFullLoaded] = useState(false);
   const [fullError, setFullError] = useState(false);
   const [zoomed, setZoomed] = useState(false);
   const [activePos, setActivePos] = useState(0);
+  const isOpen = Boolean(job || customPreview);
 
   const gallery = useMemo(() => {
+    if (customPreview) {
+      return [
+        {
+          fileIndex: 0,
+          fileName: customPreview.title,
+          thumbUrl: customPreview.thumbUrl,
+          fullUrl: customPreview.fullUrl,
+          frames: customPreview.frames ?? 16,
+        },
+      ];
+    }
     if (!job) return [];
     if (Array.isArray(job.preview_items) && job.preview_items.length > 0) {
       return job.preview_items;
     }
-    return [{ fileIndex: 0, fileName: job.title }];
-  }, [job]);
+    return [
+      {
+        fileIndex: 0,
+        fileName: job.title,
+        thumbUrl: job.preview_thumb_url || null,
+        fullUrl: job.preview_full_url || null,
+        frames: job.preview_frames ?? 12,
+      },
+    ];
+  }, [job, customPreview]);
 
   useEffect(() => {
-    if (!job) {
+    if (!isOpen) {
       setActivePos(0);
       return;
     }
@@ -58,23 +94,29 @@ export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onC
     } else {
       setActivePos(0);
     }
-  }, [job?.id, initialFileIndex, gallery]);
+  }, [job?.id, customPreview?.fullUrl, isOpen, initialFileIndex, gallery]);
 
   const currentItem = gallery[activePos] || gallery[0] || null;
   const currentFileIdx = currentItem && currentItem.fileIndex >= 1 ? currentItem.fileIndex : undefined;
-  const fullUrl = job ? api.jobPreviewUrl(job.id, 'full', currentFileIdx) : '';
-  const thumbUrl = job ? api.jobPreviewUrl(job.id, 'thumb', currentFileIdx) : '';
+  const fullUrl =
+    currentItem?.fullUrl ||
+    (job ? (currentFileIdx ? api.jobPreviewUrl(job.id, 'full', currentFileIdx) : job.preview_full_url || api.jobPreviewUrl(job.id, 'full')) : '');
+  const thumbUrl =
+    currentItem?.thumbUrl ||
+    (job ? (currentFileIdx ? api.jobPreviewUrl(job.id, 'thumb', currentFileIdx) : job.preview_thumb_url || api.jobPreviewUrl(job.id, 'thumb')) : '');
   const activeTitle =
-    gallery.length > 1 && currentItem?.fileName ? currentItem.fileName : job?.title || '';
+    customPreview?.title || (gallery.length > 1 && currentItem?.fileName ? currentItem.fileName : job?.title || '');
+  const activeFrames = currentItem?.frames || job?.preview_frames || 16;
+  const resolvedOpenLink = formatBunkrAlbumUrl(customPreview?.openUrl || primaryLink || null);
 
   useEffect(() => {
     setFullLoaded(false);
     setFullError(false);
     setZoomed(false);
-  }, [job?.id, currentFileIdx]);
+  }, [job?.id, customPreview?.fullUrl, currentFileIdx]);
 
   useEffect(() => {
-    if (!job || gallery.length <= 1) return;
+    if (!isOpen || gallery.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -86,7 +128,7 @@ export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onC
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [job, gallery.length]);
+  }, [isOpen, gallery.length]);
 
   const closeAnimated = useCallback(async () => {
     const dialog = dialogRef.current;
@@ -109,13 +151,13 @@ export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onC
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (job && !dialog.open) {
+    if (isOpen && !dialog.open) {
       dialog.removeAttribute('data-closing');
       dialog.showModal();
-    } else if (!job && dialog.open) {
+    } else if (!isOpen && dialog.open) {
       void closeAnimated();
     }
-  }, [job, closeAnimated]);
+  }, [isOpen, closeAnimated]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -176,7 +218,7 @@ export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onC
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as Record<string, string>)}
     >
-      {job ? (
+      {isOpen ? (
         <>
           <div className="lightbox-head">
             <div style={{ minWidth: 0, flex: 1 }}>
@@ -185,8 +227,8 @@ export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onC
               </h1>
               <div className="lightbox-sub mono">
                 {gallery.length > 1
-                  ? `Video ${activePos + 1} of ${gallery.length} · 12-frame contact sheet · ←/→ to switch`
-                  : `12-frame contact sheet · click image to ${zoomed ? 'fit' : 'zoom 100%'}`}
+                  ? `Video ${activePos + 1} of ${gallery.length} · ${activeFrames}-frame contact sheet · ←/→ to switch`
+                  : `${activeFrames}-frame contact sheet · click image to ${zoomed ? 'fit' : 'zoom 100%'}`}
               </div>
             </div>
             <div className="row" style={{ gap: 6, flexShrink: 0 }}>
@@ -234,13 +276,13 @@ export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onC
               >
                 New Tab <ExternalLink size={10} />
               </a>
-              {primaryLink ? (
+              {resolvedOpenLink ? (
                 <a
-                  href={primaryLink}
+                  href={resolvedOpenLink}
                   target="_blank"
                   rel="noreferrer"
                   className="btn btn-xs btn-primary"
-                  title="Open Bunkr video"
+                  title="Open on Bunkr"
                 >
                   Open Video <ExternalLink size={10} />
                 </a>
@@ -281,7 +323,7 @@ export function PreviewLightbox({ job, initialFileIndex = null, primaryLink, onC
               </div>
             ) : (
               <img
-                key={`${job.id}:${currentFileIdx ?? 0}`}
+                key={`${job?.id || customPreview?.fullUrl || 'p'}:${currentFileIdx ?? 0}`}
                 src={fullUrl}
                 alt={`Video frame collage for ${activeTitle}`}
                 decoding="async"

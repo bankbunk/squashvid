@@ -1,6 +1,23 @@
 import type { AppSettings, ComposerSavedState, EncoderConfig, InspectedFileItem, PresetDefinition, TorrentPackMode } from './types.ts';
 import { groupSplitArchiveItems, type SplitArchiveKind } from './split-archives.ts';
 
+export function formatBunkrAlbumUrl(rawUrl: string | null | undefined): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    if (/(^|\.)bunkr[a-z0-9-]*\.[a-z]{2,}$/i.test(u.hostname) && /^\/a\/[A-Za-z0-9_-]+\/?$/i.test(u.pathname)) {
+      if (!u.searchParams.has('advanced')) {
+        u.searchParams.set('advanced', '1');
+      }
+      return u.toString();
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return trimmed;
+}
+
 export const BASE_ENCODER_CONFIG: EncoderConfig = {
   videoCodec: 'libsvtav1',
   bitDepth: 10,

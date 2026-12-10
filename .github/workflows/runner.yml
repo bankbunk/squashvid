@@ -87,6 +87,8 @@ jobs:
           WEBHOOK_BASE_URL: ${{ secrets.WEBHOOK_BASE_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           PAYLOAD_SECRET: ${{ secrets.PAYLOAD_SECRET }}
+          MEDIA_GITHUB_REPO: ${{ secrets.MEDIA_GITHUB_REPO }}
+          MEDIA_GITHUB_TOKEN: ${{ secrets.MEDIA_GITHUB_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           REPO_IS_PRIVATE: ${{ github.event.repository.private }}
         run: |

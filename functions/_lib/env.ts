@@ -13,6 +13,8 @@ export interface Env {
   TG_WEBHOOK_SECRET?: string;
   APP_BASE_URL?: string;
   EDGE_WORKER_URL?: string;
+  MEDIA_GITHUB_REPO?: string;
+  MEDIA_GITHUB_TOKEN?: string;
   PAYLOAD_SECRET: string;
   WEBHOOK_SECRET: string;
   SESSION_SECRET: string;

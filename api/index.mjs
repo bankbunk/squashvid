@@ -862,6 +862,21 @@ function isSplitArchivePartName(rawName) {
 }
 
 // shared/presets.ts
+function formatBunkrAlbumUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    if (/(^|\.)bunkr[a-z0-9-]*\.[a-z]{2,}$/i.test(u.hostname) && /^\/a\/[A-Za-z0-9_-]+\/?$/i.test(u.pathname)) {
+      if (!u.searchParams.has("advanced")) {
+        u.searchParams.set("advanced", "1");
+      }
+      return u.toString();
+    }
+  } catch {
+  }
+  return trimmed;
+}
 var BASE_ENCODER_CONFIG = {
   videoCodec: "libsvtav1",
   bitDepth: 10,
@@ -1503,7 +1518,7 @@ async function saveSettingKey(env, key, value) {
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
   ).bind(key, JSON.stringify(value)).run();
 }
-function hydrateJobRow(row, files, hasPreview = false, previewItems) {
+function hydrateJobRow(row, files, hasPreview = false, previewItems, previewMeta) {
   return {
     id: String(row.id),
     batch_id: row.batch_id ?? null,
@@ -1545,6 +1560,9 @@ function hydrateJobRow(row, files, hasPreview = false, previewItems) {
     updated_at: String(row.updated_at),
     completed_at: row.completed_at ?? null,
     has_preview: hasPreview || Boolean(previewItems && previewItems.length > 0),
+    ...previewMeta?.thumbUrl ? { preview_thumb_url: previewMeta.thumbUrl } : {},
+    ...previewMeta?.fullUrl ? { preview_full_url: previewMeta.fullUrl } : {},
+    ...previewMeta?.frames ? { preview_frames: previewMeta.frames } : {},
     ...previewItems && previewItems.length > 0 ? { preview_items: previewItems } : {},
     files
   };
@@ -6195,7 +6213,7 @@ async function buildRecentView(env) {
       const inp = Number(r.input_size_bytes || 0);
       const out = Number(r.output_size_bytes || 0);
       const pct = inp > 0 && out > 0 ? ` (\u2212${((inp - out) / inp * 100).toFixed(0)}%)` : "";
-      const url = String(r.first_url || r.album_url || "");
+      const url = formatBunkrAlbumUrl(String(r.first_url || r.album_url || ""));
       const hasHttp = /^https?:\/\//i.test(url);
       const titleHtml = hasHttp ? `<a href="${escHtml(url)}">${escHtml(trunc(String(r.title), 36))}</a>` : escHtml(trunc(String(r.title), 36));
       const destTag = r.destination === "telegram" ? " \u{1F4E8}" : r.destination === "both" ? " \u2601\uFE0F\u{1F4E8}" : "";
@@ -6449,7 +6467,7 @@ async function checkDuplicate(env, hashInput) {
      ORDER BY j.completed_at DESC LIMIT 1`
   ).bind(hash).first();
   if (existing) {
-    return { isDup: true, url: existing.first_url || existing.album_url || null };
+    return { isDup: true, url: formatBunkrAlbumUrl(existing.first_url || existing.album_url) || null };
   }
   return { isDup: false, url: null };
 }
@@ -6839,7 +6857,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
       return;
     }
     const isDup = Boolean(dupRow);
-    const dupUrl = dupRow ? dupRow.first_url || dupRow.album_url || null : null;
+    const dupUrl = dupRow ? formatBunkrAlbumUrl(dupRow.first_url || dupRow.album_url) || null : null;
     const rawCaption = (msg.caption || "").trim();
     const autoCustomName = !isForwarded && rawCaption.length > 0 && rawCaption.length <= 100 && !rawCaption.includes("\n") && !/https?:\/\//i.test(rawCaption) && !rawCaption.startsWith("/") ? rawCaption : null;
     const srcUrl = `telegram://${ownerId}/${msg.message_id}?name=${encodeURIComponent(mediaInfo.fileName)}`;
@@ -7313,7 +7331,7 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
   const kb = [
     [
       { text: "\u{1F4CA} Live Status", callback_data: "p:stat" },
-      ...launched.album?.url ? [{ text: "\u{1F4C2} Open Album", url: launched.album.url }] : []
+      ...launched.album?.url ? [{ text: "\u{1F4C2} Open Album", url: formatBunkrAlbumUrl(launched.album.url) }] : []
     ],
     [{ text: remaining.length ? `\u{1F3AC} Inbox (${remaining.length} left)` : "\u{1F3AC} New Inbox Panel", callback_data: "p:main" }]
   ];
@@ -8154,7 +8172,7 @@ async function copyTelegramMessagesToRecipients(env, groups, recipientIds) {
       } else {
         const buttons = [];
         if (grp.bunkrUrl && /^https?:\/\//i.test(grp.bunkrUrl)) buttons.push({ text: "\u{1F517} Open on Bunkr", url: grp.bunkrUrl });
-        if (grp.albumUrl && /^https?:\/\//i.test(grp.albumUrl)) buttons.push({ text: "\u{1F4C2} Bunkr Album", url: grp.albumUrl });
+        if (grp.albumUrl && /^https?:\/\//i.test(grp.albumUrl)) buttons.push({ text: "\u{1F4C2} Bunkr Album", url: formatBunkrAlbumUrl(grp.albumUrl) });
         const payload = {
           chat_id: recId,
           from_chat_id: grp.fromChatId,
@@ -9275,6 +9293,53 @@ var lastPreviewPurgeMs = 0;
 function previewCutoffIso() {
   return new Date(Date.now() - PREVIEW_RETENTION_DAYS * 864e5).toISOString();
 }
+async function signMediaAssetUrl(env, assetId) {
+  const cleanId = String(assetId || "").trim();
+  const secret = String(env.WEBHOOK_SECRET || "").trim();
+  const edgeBase = String(env.EDGE_WORKER_URL || "").trim().replace(/\/+$/, "");
+  if (!cleanId || !/^\d{1,20}$/.test(cleanId) || !secret || !edgeBase) return null;
+  const BUCKET_SEC = 7 * 86400;
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const exp = Math.floor(nowSec / BUCKET_SEC) * BUCKET_SEC + BUCKET_SEC * 2;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`media:gh:${cleanId}:${exp}`)));
+  const sig = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${edgeBase}/media/gh/${cleanId}?exp=${exp}&sig=${sig}`;
+}
+async function deleteGithubMediaAssets(env, assetIds) {
+  const repo = String(env.MEDIA_GITHUB_REPO || "").trim();
+  const token = String(env.MEDIA_GITHUB_TOKEN || "").trim();
+  if (!repo || !token || !assetIds.length) return;
+  const unique = Array.from(new Set(assetIds.map((x) => String(x || "").trim()).filter((x) => /^\d{1,20}$/.test(x))));
+  for (const aid of unique) {
+    await fetch(`https://api.github.com/repos/${repo}/releases/assets/${aid}`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Squash-API",
+        "X-GitHub-Api-Version": "2022-11-28"
+      }
+    }).catch(() => {
+    });
+  }
+}
+function inferPreviewFrames(frames, width, height) {
+  if (typeof frames === "number" && Number.isFinite(frames) && frames > 0) return Math.round(frames);
+  if (width && height && height > 0) {
+    const ar = width / height;
+    if (ar > 2) return 12;
+    if (ar < 1.25 && width > 1800) return 18;
+    return 16;
+  }
+  return 12;
+}
 async function ensurePreviewTable(env) {
   if (previewTableReady) return;
   await env.DB.batch([
@@ -9286,6 +9351,9 @@ async function ensurePreviewTable(env) {
         full_b64 TEXT NOT NULL,
         width INTEGER,
         height INTEGER,
+        thumb_asset_id TEXT,
+        full_asset_id TEXT,
+        frames INTEGER,
         created_at TEXT NOT NULL
       )`
     ),
@@ -9300,12 +9368,27 @@ async function ensurePreviewTable(env) {
         full_b64 TEXT NOT NULL,
         width INTEGER,
         height INTEGER,
+        thumb_asset_id TEXT,
+        full_asset_id TEXT,
+        frames INTEGER,
         created_at TEXT NOT NULL,
         PRIMARY KEY (job_id, file_index)
       )`
     ),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_job_item_previews_created ON job_item_previews(created_at)")
   ]);
+  const alters = [
+    "ALTER TABLE job_previews ADD COLUMN thumb_asset_id TEXT",
+    "ALTER TABLE job_previews ADD COLUMN full_asset_id TEXT",
+    "ALTER TABLE job_previews ADD COLUMN frames INTEGER",
+    "ALTER TABLE job_item_previews ADD COLUMN thumb_asset_id TEXT",
+    "ALTER TABLE job_item_previews ADD COLUMN full_asset_id TEXT",
+    "ALTER TABLE job_item_previews ADD COLUMN frames INTEGER"
+  ];
+  for (const sql of alters) {
+    await env.DB.prepare(sql).run().catch(() => {
+    });
+  }
   previewTableReady = true;
 }
 async function maybePurgeOldPreviews(env, force = false) {
@@ -9315,8 +9398,8 @@ async function maybePurgeOldPreviews(env, force = false) {
   await ensurePreviewTable(env);
   const cut = previewCutoffIso();
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM job_previews WHERE created_at < ?").bind(cut),
-    env.DB.prepare("DELETE FROM job_item_previews WHERE created_at < ?").bind(cut)
+    env.DB.prepare("DELETE FROM job_previews WHERE (full_asset_id IS NULL OR full_asset_id = '') AND created_at < ?").bind(cut),
+    env.DB.prepare("DELETE FROM job_item_previews WHERE (full_asset_id IS NULL OR full_asset_id = '') AND created_at < ?").bind(cut)
   ]);
 }
 async function purgeCompletedWorkflowRuns(env, opts) {
@@ -9456,8 +9539,13 @@ async function handleWebhook(ctx, path) {
   const mPrevHook = path.match(/^\/api\/webhook\/preview\/([A-Za-z0-9_-]+)$/);
   if (request.method === "GET" && mPrevHook) {
     await ensurePreviewTable(env);
-    const pRow = await env.DB.prepare("SELECT mime_type, full_b64 FROM job_previews WHERE job_id = ?").bind(mPrevHook[1]).first();
-    if (!pRow?.full_b64) return errorJson("Preview not found", 404);
+    const pRow = await env.DB.prepare("SELECT mime_type, full_b64, full_asset_id FROM job_previews WHERE job_id = ?").bind(mPrevHook[1]).first();
+    if (!pRow) return errorJson("Preview not found", 404);
+    const signedUrl = pRow.full_asset_id ? await signMediaAssetUrl(env, pRow.full_asset_id) : null;
+    if (signedUrl) {
+      return json({ ok: true, mime_type: pRow.mime_type || "image/webp", full_url: signedUrl });
+    }
+    if (!pRow.full_b64) return errorJson("Preview not found", 404);
     return json({ ok: true, mime_type: pRow.mime_type || "image/webp", full_b64: pRow.full_b64 });
   }
   const mTor = path.match(/^\/api\/webhook\/torrent\/([A-Za-z0-9_-]+)$/);
@@ -9476,14 +9564,18 @@ async function handleWebhook(ctx, path) {
     if (!jobId || !/^[A-Za-z0-9_-]{4,64}$/.test(jobId)) return errorJson("Invalid job_id");
     const mimeRaw = String(d.mime_type || "image/webp").toLowerCase().trim();
     const mimeType = mimeRaw === "image/jpeg" || mimeRaw === "image/jpg" ? "image/jpeg" : "image/webp";
-    const thumbB64 = String(d.thumb_b64 || "").trim();
-    const fullB64 = String(d.full_b64 || "").trim();
-    if (!thumbB64 || !fullB64) return errorJson("Missing preview payload");
-    if (thumbB64.length > 14e4 || fullB64.length > 78e4) {
+    const thumbAssetId = /^\d{1,20}$/.test(String(d.thumb_asset_id || "").trim()) ? String(d.thumb_asset_id).trim() : null;
+    const fullAssetId = /^\d{1,20}$/.test(String(d.full_asset_id || "").trim()) ? String(d.full_asset_id).trim() : null;
+    const isExternal = Boolean(thumbAssetId && fullAssetId);
+    const thumbB64 = isExternal ? "" : String(d.thumb_b64 || "").trim();
+    const fullB64 = isExternal ? "" : String(d.full_b64 || "").trim();
+    if (!isExternal && (!thumbB64 || !fullB64)) return errorJson("Missing preview payload");
+    if (!isExternal && (thumbB64.length > 14e4 || fullB64.length > 78e4)) {
       return errorJson("Preview exceeds D1 row size budget", 413);
     }
     const width = typeof d.width === "number" && Number.isFinite(d.width) ? Math.round(d.width) : null;
     const height = typeof d.height === "number" && Number.isFinite(d.height) ? Math.round(d.height) : null;
+    const frames = typeof d.frames === "number" && Number.isFinite(d.frames) && d.frames > 0 ? Math.round(d.frames) : null;
     const rawFileIdx = typeof d.file_index === "number" && Number.isFinite(d.file_index) ? Math.round(d.file_index) : null;
     const fileIndex = rawFileIdx !== null && rawFileIdx >= 1 && rawFileIdx <= 200 ? rawFileIdx : null;
     const fileName = typeof d.file_name === "string" && d.file_name.trim() ? d.file_name.trim().slice(0, 200) : null;
@@ -9494,8 +9586,8 @@ async function handleWebhook(ctx, path) {
     if (fileIndex !== null) {
       stmts.push(
         env.DB.prepare(
-          `INSERT INTO job_item_previews (job_id, file_index, file_name, mime_type, thumb_b64, full_b64, width, height, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO job_item_previews (job_id, file_index, file_name, mime_type, thumb_b64, full_b64, width, height, thumb_asset_id, full_asset_id, frames, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(job_id, file_index) DO UPDATE SET
              file_name = COALESCE(excluded.file_name, job_item_previews.file_name),
              mime_type = excluded.mime_type,
@@ -9503,23 +9595,29 @@ async function handleWebhook(ctx, path) {
              full_b64 = excluded.full_b64,
              width = excluded.width,
              height = excluded.height,
+             thumb_asset_id = excluded.thumb_asset_id,
+             full_asset_id = excluded.full_asset_id,
+             frames = excluded.frames,
              created_at = excluded.created_at`
-        ).bind(jobId, fileIndex, fileName, mimeType, thumbB64, fullB64, width, height, ts)
+        ).bind(jobId, fileIndex, fileName, mimeType, thumbB64, fullB64, width, height, thumbAssetId, fullAssetId, frames, ts)
       );
     }
     if (isPrimary) {
       stmts.push(
         env.DB.prepare(
-          `INSERT INTO job_previews (job_id, mime_type, thumb_b64, full_b64, width, height, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO job_previews (job_id, mime_type, thumb_b64, full_b64, width, height, thumb_asset_id, full_asset_id, frames, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(job_id) DO UPDATE SET
              mime_type = excluded.mime_type,
              thumb_b64 = excluded.thumb_b64,
              full_b64 = excluded.full_b64,
              width = excluded.width,
              height = excluded.height,
+             thumb_asset_id = excluded.thumb_asset_id,
+             full_asset_id = excluded.full_asset_id,
+             frames = excluded.frames,
              created_at = excluded.created_at`
-        ).bind(jobId, mimeType, thumbB64, fullB64, width, height, ts)
+        ).bind(jobId, mimeType, thumbB64, fullB64, width, height, thumbAssetId, fullAssetId, frames, ts)
       );
     }
     if (stmts.length > 0) {
@@ -10920,6 +11018,7 @@ var onRequest = async (ctx) => {
       const ids = (jobRows || []).map((r) => String(r.id));
       const filesByJob = /* @__PURE__ */ new Map();
       const previewJobIds = /* @__PURE__ */ new Set();
+      const previewMetaByJob = /* @__PURE__ */ new Map();
       const previewItemsByJob = /* @__PURE__ */ new Map();
       await ensurePreviewTable(env).catch(() => {
       });
@@ -10935,10 +11034,13 @@ var onRequest = async (ctx) => {
               `SELECT * FROM job_files WHERE job_id IN (${placeholders}) ORDER BY part_index ASC, created_at ASC`
             ).bind(...slice),
             env.DB.prepare(
-              `SELECT job_id FROM job_previews WHERE job_id IN (${placeholders}) AND created_at >= ?`
+              `SELECT job_id, thumb_asset_id, full_asset_id, frames, width, height FROM job_previews
+               WHERE job_id IN (${placeholders}) AND ((full_asset_id IS NOT NULL AND full_asset_id != '') OR created_at >= ?)`
             ).bind(...slice, cutoffIso2),
             env.DB.prepare(
-              `SELECT job_id, file_index, file_name FROM job_item_previews WHERE job_id IN (${placeholders}) AND created_at >= ? ORDER BY file_index ASC`
+              `SELECT job_id, file_index, file_name, thumb_asset_id, full_asset_id, frames, width, height FROM job_item_previews
+               WHERE job_id IN (${placeholders}) AND ((full_asset_id IS NOT NULL AND full_asset_id != '') OR created_at >= ?)
+               ORDER BY file_index ASC`
             ).bind(...slice, cutoffIso2)
           ]);
           const fRows = bRes[0]?.results || [];
@@ -10949,20 +11051,47 @@ var onRequest = async (ctx) => {
           }
           const pRows = bRes[1]?.results || [];
           for (const pr of pRows) {
-            if (pr?.job_id) previewJobIds.add(String(pr.job_id));
+            if (!pr?.job_id) continue;
+            const jid = String(pr.job_id);
+            previewJobIds.add(jid);
+            const [tUrl, fUrl] = await Promise.all([
+              pr.thumb_asset_id ? signMediaAssetUrl(env, pr.thumb_asset_id) : Promise.resolve(null),
+              pr.full_asset_id ? signMediaAssetUrl(env, pr.full_asset_id) : Promise.resolve(null)
+            ]);
+            previewMetaByJob.set(jid, {
+              thumbUrl: tUrl,
+              fullUrl: fUrl,
+              frames: inferPreviewFrames(pr.frames, pr.width, pr.height)
+            });
           }
           const piRows = bRes[2]?.results || [];
           for (const pir of piRows) {
             if (!pir?.job_id) continue;
+            const [tUrl, fUrl] = await Promise.all([
+              pir.thumb_asset_id ? signMediaAssetUrl(env, pir.thumb_asset_id) : Promise.resolve(null),
+              pir.full_asset_id ? signMediaAssetUrl(env, pir.full_asset_id) : Promise.resolve(null)
+            ]);
             const list = previewItemsByJob.get(pir.job_id) || [];
-            list.push({ fileIndex: Number(pir.file_index), fileName: pir.file_name ?? null });
+            list.push({
+              fileIndex: Number(pir.file_index),
+              fileName: pir.file_name ?? null,
+              ...tUrl ? { thumbUrl: tUrl } : {},
+              ...fUrl ? { fullUrl: fUrl } : {},
+              frames: inferPreviewFrames(pir.frames, pir.width, pir.height)
+            });
             previewItemsByJob.set(pir.job_id, list);
           }
         }
       }
       const jobs = (jobRows || []).map((r) => {
         const jid = String(r.id);
-        return hydrateJobRow(r, filesByJob.get(jid) || [], previewJobIds.has(jid), previewItemsByJob.get(jid));
+        return hydrateJobRow(
+          r,
+          filesByJob.get(jid) || [],
+          previewJobIds.has(jid),
+          previewItemsByJob.get(jid),
+          previewMetaByJob.get(jid) || null
+        );
       });
       const appSettings = await getAppSettings(env);
       if (!isFast && appSettings.seedboxEnabled !== false) {
@@ -11503,7 +11632,16 @@ var onRequest = async (ctx) => {
         await ensurePreviewTable(env).catch(() => {
         });
       }
+      const orphanAssets = [];
       for (const id of deadIds) {
+        const pAss = await env.DB.prepare("SELECT thumb_asset_id, full_asset_id FROM job_previews WHERE job_id = ?").bind(id).first().catch(() => null);
+        if (pAss?.thumb_asset_id) orphanAssets.push(pAss.thumb_asset_id);
+        if (pAss?.full_asset_id) orphanAssets.push(pAss.full_asset_id);
+        const piAss = await env.DB.prepare("SELECT thumb_asset_id, full_asset_id FROM job_item_previews WHERE job_id = ?").bind(id).all().catch(() => ({ results: [] }));
+        for (const r of piAss.results || []) {
+          if (r.thumb_asset_id) orphanAssets.push(r.thumb_asset_id);
+          if (r.full_asset_id) orphanAssets.push(r.full_asset_id);
+        }
         await env.DB.batch([
           env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(id),
           env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(id),
@@ -11511,6 +11649,9 @@ var onRequest = async (ctx) => {
           env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(id),
           env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(id)
         ]);
+      }
+      if (orphanAssets.length > 0) {
+        ctx.waitUntil(deleteGithubMediaAssets(env, orphanAssets));
       }
       return withCookie(json({ ok: true, deleted: deadIds.length }), slidingCookie);
     }
@@ -11527,19 +11668,32 @@ var onRequest = async (ctx) => {
     if (mPrev && request.method === "GET") {
       const size = (url.searchParams.get("size") || "thumb").toLowerCase() === "full" ? "full" : "thumb";
       const col = size === "full" ? "full_b64" : "thumb_b64";
+      const assetCol = size === "full" ? "full_asset_id" : "thumb_asset_id";
       const idxRaw = url.searchParams.get("idx");
       const reqIdx = idxRaw && /^\d+$/.test(idxRaw) ? Number(idxRaw) : null;
       await ensurePreviewTable(env);
       let row = null;
       if (reqIdx !== null && reqIdx >= 1) {
         row = await env.DB.prepare(
-          `SELECT mime_type, ${col} AS b64, created_at FROM job_item_previews WHERE job_id = ? AND file_index = ?`
+          `SELECT mime_type, ${col} AS b64, ${assetCol} AS asset_id, created_at FROM job_item_previews WHERE job_id = ? AND file_index = ?`
         ).bind(mPrev[1], reqIdx).first();
       }
       if (!row && (reqIdx === null || reqIdx === 1)) {
         row = await env.DB.prepare(
-          `SELECT mime_type, ${col} AS b64, created_at FROM job_previews WHERE job_id = ?`
+          `SELECT mime_type, ${col} AS b64, ${assetCol} AS asset_id, created_at FROM job_previews WHERE job_id = ?`
         ).bind(mPrev[1]).first();
+      }
+      if (row?.asset_id) {
+        const signed = await signMediaAssetUrl(env, row.asset_id);
+        if (signed) {
+          return withCookie(
+            new Response(null, {
+              status: 302,
+              headers: { Location: signed, "Cache-Control": "private, max-age=3600" }
+            }),
+            slidingCookie
+          );
+        }
       }
       if (!row?.b64 || row.created_at < previewCutoffIso()) {
         return errorJson("Preview not found or expired", 404);
@@ -12187,6 +12341,15 @@ var onRequest = async (ctx) => {
       }
       await ensurePreviewTable(env).catch(() => {
       });
+      const delAssets = [];
+      const dpMain = await env.DB.prepare("SELECT thumb_asset_id, full_asset_id FROM job_previews WHERE job_id = ?").bind(mJob[1]).first().catch(() => null);
+      if (dpMain?.thumb_asset_id) delAssets.push(dpMain.thumb_asset_id);
+      if (dpMain?.full_asset_id) delAssets.push(dpMain.full_asset_id);
+      const dpItems = await env.DB.prepare("SELECT thumb_asset_id, full_asset_id FROM job_item_previews WHERE job_id = ?").bind(mJob[1]).all().catch(() => ({ results: [] }));
+      for (const r of dpItems.results || []) {
+        if (r.thumb_asset_id) delAssets.push(r.thumb_asset_id);
+        if (r.full_asset_id) delAssets.push(r.full_asset_id);
+      }
       await env.DB.batch([
         env.DB.prepare("DELETE FROM job_files WHERE job_id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM job_previews WHERE job_id = ?").bind(mJob[1]),
@@ -12194,6 +12357,9 @@ var onRequest = async (ctx) => {
         env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(mJob[1])
       ]);
+      if (delAssets.length > 0) {
+        ctx.waitUntil(deleteGithubMediaAssets(env, delAssets));
+      }
       return withCookie(json({ ok: true }), slidingCookie);
     }
     if (path === "/api/gofile/tokens" && request.method === "GET") {
@@ -12311,6 +12477,78 @@ var onRequest = async (ctx) => {
     if (path === "/api/bunkr/uploads" && request.method === "GET") {
       const page = Math.max(0, Number(url.searchParams.get("page") || 0) || 0);
       const data = await bunkrListUploads(env, page);
+      try {
+        if (data.files.length > 0) {
+          await ensurePreviewTable(env).catch(() => {
+          });
+          const urlList = Array.from(new Set(data.files.map((f) => String(f.url || "").trim()).filter(Boolean)));
+          const nameList = Array.from(
+            new Set(data.files.map((f) => String(f.original || f.name || "").trim().toLowerCase()).filter(Boolean))
+          );
+          const matchedJobs = /* @__PURE__ */ new Map();
+          for (let i = 0; i < urlList.length; i += 40) {
+            const sl = urlList.slice(i, i + 40);
+            const ph = sl.map(() => "?").join(",");
+            const rows = await env.DB.prepare(
+              `SELECT job_id, url, file_name FROM job_files WHERE url IN (${ph}) ORDER BY created_at DESC`
+            ).bind(...sl).all();
+            for (const r of rows.results || []) {
+              if (r.url && !matchedJobs.has(r.url)) matchedJobs.set(r.url, { jobId: r.job_id, fileName: r.file_name });
+            }
+          }
+          const byNameJobs = /* @__PURE__ */ new Map();
+          for (let i = 0; i < nameList.length; i += 40) {
+            const sl = nameList.slice(i, i + 40);
+            const ph = sl.map(() => "?").join(",");
+            const rows = await env.DB.prepare(
+              `SELECT job_id, file_name FROM job_files WHERE LOWER(file_name) IN (${ph}) ORDER BY created_at DESC`
+            ).bind(...sl).all();
+            for (const r of rows.results || []) {
+              const k = String(r.file_name || "").toLowerCase();
+              if (k && !byNameJobs.has(k)) byNameJobs.set(k, { jobId: r.job_id, fileName: r.file_name });
+            }
+          }
+          const jIds = Array.from(
+            /* @__PURE__ */ new Set([
+              ...Array.from(matchedJobs.values()).map((v) => v.jobId),
+              ...Array.from(byNameJobs.values()).map((v) => v.jobId)
+            ])
+          );
+          if (jIds.length > 0) {
+            const cutIso = previewCutoffIso();
+            const jobPrevMap = /* @__PURE__ */ new Map();
+            for (let i = 0; i < jIds.length; i += 40) {
+              const sl = jIds.slice(i, i + 40);
+              const ph = sl.map(() => "?").join(",");
+              const pRows = await env.DB.prepare(
+                `SELECT job_id, thumb_asset_id, full_asset_id, frames, width, height FROM job_previews
+                 WHERE job_id IN (${ph}) AND ((full_asset_id IS NOT NULL AND full_asset_id != '') OR created_at >= ?)`
+              ).bind(...sl, cutIso).all();
+              for (const pr of pRows.results || []) {
+                const [tUrl, fUrl] = await Promise.all([
+                  pr.thumb_asset_id ? signMediaAssetUrl(env, pr.thumb_asset_id) : Promise.resolve(null),
+                  pr.full_asset_id ? signMediaAssetUrl(env, pr.full_asset_id) : Promise.resolve(null)
+                ]);
+                jobPrevMap.set(pr.job_id, {
+                  thumbUrl: tUrl || `/api/jobs/${encodeURIComponent(pr.job_id)}/preview?size=thumb`,
+                  fullUrl: fUrl || `/api/jobs/${encodeURIComponent(pr.job_id)}/preview?size=full`,
+                  frames: inferPreviewFrames(pr.frames, pr.width, pr.height)
+                });
+              }
+            }
+            for (const f of data.files) {
+              const hit = matchedJobs.get(String(f.url || "").trim()) || byNameJobs.get(String(f.original || f.name || "").trim().toLowerCase());
+              const pm = hit ? jobPrevMap.get(hit.jobId) : void 0;
+              if (pm) {
+                f.previewThumbUrl = pm.thumbUrl;
+                f.previewFullUrl = pm.fullUrl;
+                f.previewFrames = pm.frames;
+              }
+            }
+          }
+        }
+      } catch {
+      }
       return withCookie(json({ ok: true, ...data }), slidingCookie);
     }
     if (path === "/api/bunkr/uploads/delete" && request.method === "POST") {

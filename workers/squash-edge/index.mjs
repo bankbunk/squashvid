@@ -13,6 +13,8 @@
  * Bindings required:
  *  - WEBHOOK_SECRET (secret): HMAC-SHA256 secret shared with Squash API
  *  - WEBHOOK_BASE_URL (plain_text, optional): defaults to https://squashvid.vercel.app
+ *  - MEDIA_GITHUB_REPO (plain_text, optional): private GitHub repo storing Release Asset previews
+ *  - MEDIA_GITHUB_TOKEN (secret, optional): single-repo fine-grained PAT for MEDIA_GITHUB_REPO
  */
 
 const BROWSER_UA =
@@ -164,11 +166,134 @@ function extractEmbedMirrors(pageHtml) {
   return { title, mirrors };
 }
 
+function timingSafeEqualHex(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function sniffImageMime(bytes, fallback = 'image/webp') {
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    return 'image/webp';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  return fallback;
+}
+
+async function handleMediaAssetRequest(request, env, ctx, assetId) {
+  const url = new URL(request.url);
+  const exp = (url.searchParams.get('exp') || '').trim();
+  const sig = (url.searchParams.get('sig') || '').trim().toLowerCase();
+  const secret = String(env.WEBHOOK_SECRET || '').trim();
+  if (!secret || !/^\d+$/.test(exp) || !sig) {
+    return new Response('Forbidden', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (Number(exp) < Math.floor(Date.now() / 1000)) {
+    return new Response('Expired', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const expected = await signHmacHex(secret, `media:gh:${assetId}:${exp}`);
+  if (!timingSafeEqualHex(expected, sig)) {
+    return new Response('Forbidden', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  const repo = String(env.MEDIA_GITHUB_REPO || '').trim();
+  const token = String(env.MEDIA_GITHUB_TOKEN || '').trim();
+  if (!repo || !token) {
+    return new Response('Media storage not configured', { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  const cache = caches.default;
+  const cacheKey = new Request(`https://squash-media.cache/gh/${assetId}`, { method: 'GET' });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    const outHeaders = new Headers(cached.headers);
+    outHeaders.set('Cache-Control', 'private, max-age=2592000, immutable');
+    outHeaders.set('X-Content-Type-Options', 'nosniff');
+    outHeaders.set('X-Media-Cache', 'HIT');
+    return new Response(request.method === 'HEAD' ? null : cached.body, {
+      status: 200,
+      headers: outHeaders,
+    });
+  }
+
+  const apiResp = await fetch(`https://api.github.com/repos/${repo}/releases/assets/${assetId}`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/octet-stream',
+      'User-Agent': 'Squash-Edge',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    redirect: 'manual',
+  });
+
+  let blobResp = apiResp;
+  if (apiResp.status >= 300 && apiResp.status < 400) {
+    const loc = apiResp.headers.get('Location');
+    if (!loc) {
+      return new Response('Upstream redirect missing Location', { status: 502, headers: { 'Cache-Control': 'no-store' } });
+    }
+    // Strip Authorization header before fetching Azure Blob (objects.githubusercontent.com rejects Bearer auth)
+    blobResp = await fetch(loc, {
+      method: 'GET',
+      headers: { 'User-Agent': 'Squash-Edge' },
+      redirect: 'follow',
+    });
+  }
+
+  if (!blobResp.ok) {
+    return new Response(blobResp.status === 404 ? 'Not Found' : 'Upstream error', {
+      status: blobResp.status === 404 ? 404 : 502,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const buf = await blobResp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const rawCt = (blobResp.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  const mime = rawCt.startsWith('image/') ? rawCt : sniffImageMime(bytes, 'image/webp');
+
+  const cacheResp = new Response(buf, {
+    status: 200,
+    headers: {
+      'Content-Type': mime,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+    },
+  });
+  ctx.waitUntil(cache.put(cacheKey, cacheResp.clone()));
+
+  return new Response(request.method === 'HEAD' ? null : buf, {
+    status: 200,
+    headers: {
+      'Content-Type': mime,
+      'Cache-Control': 'private, max-age=2592000, immutable',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Media-Cache': 'MISS',
+    },
+  });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/health') {
-      return json({ ok: true, service: 'squash-edge', cron: true });
+      return json({
+        ok: true,
+        service: 'squash-edge',
+        cron: true,
+        media: Boolean(env.MEDIA_GITHUB_REPO && env.MEDIA_GITHUB_TOKEN),
+      });
+    }
+
+    const mMedia = url.pathname.match(/^\/media\/gh\/(\d{1,20})$/);
+    if (mMedia && (request.method === 'GET' || request.method === 'HEAD')) {
+      return handleMediaAssetRequest(request, env, ctx, mMedia[1]);
     }
 
     if (request.method !== 'POST' || url.pathname !== '/probe') {

@@ -13,6 +13,7 @@ import {
   BUILTIN_PRESETS,
   estimateEncodeMinutes,
   estimateOutputSizeBytes,
+  formatBunkrAlbumUrl,
   MAX_PARALLEL_RUNNERS,
   VIDEO_EXTENSIONS,
 } from '../../shared/presets.ts';
@@ -1906,7 +1907,7 @@ async function buildRecentView(env: Env): Promise<{ text: string; keyboard: TgIn
       const inp = Number(r.input_size_bytes || 0);
       const out = Number(r.output_size_bytes || 0);
       const pct = inp > 0 && out > 0 ? ` (−${(((inp - out) / inp) * 100).toFixed(0)}%)` : '';
-      const url = String(r.first_url || r.album_url || '');
+      const url = formatBunkrAlbumUrl(String(r.first_url || r.album_url || ''));
       const hasHttp = /^https?:\/\//i.test(url);
       const titleHtml = hasHttp
         ? `<a href="${escHtml(url)}">${escHtml(trunc(String(r.title), 36))}</a>`
@@ -2246,7 +2247,7 @@ async function checkDuplicate(
     .bind(hash)
     .first<{ album_url: string | null; first_url: string | null }>();
   if (existing) {
-    return { isDup: true, url: existing.first_url || existing.album_url || null };
+    return { isDup: true, url: formatBunkrAlbumUrl(existing.first_url || existing.album_url) || null };
   }
   return { isDup: false, url: null };
 }
@@ -2697,7 +2698,7 @@ async function handleMessage(
     }
 
     const isDup = Boolean(dupRow);
-    const dupUrl = dupRow ? dupRow.first_url || dupRow.album_url || null : null;
+    const dupUrl = dupRow ? formatBunkrAlbumUrl(dupRow.first_url || dupRow.album_url) || null : null;
     const rawCaption = (msg.caption || '').trim();
     // Auto-use short clean single-line captions as custom rename ONLY on direct (non-forwarded) uploads
     const autoCustomName =
@@ -3270,7 +3271,7 @@ async function triggerBotBatchStart(
   const kb: TgInlineButton[][] = [
     [
       { text: '📊 Live Status', callback_data: 'p:stat' },
-      ...(launched.album?.url ? [{ text: '📂 Open Album', url: launched.album.url }] : []),
+      ...(launched.album?.url ? [{ text: '📂 Open Album', url: formatBunkrAlbumUrl(launched.album.url) }] : []),
     ],
     [{ text: remaining.length ? `🎬 Inbox (${remaining.length} left)` : '🎬 New Inbox Panel', callback_data: 'p:main' }],
   ];
@@ -4245,7 +4246,7 @@ export async function copyTelegramMessagesToRecipients(
       } else {
         const buttons: Array<{ text: string; url: string }> = [];
         if (grp.bunkrUrl && /^https?:\/\//i.test(grp.bunkrUrl)) buttons.push({ text: '🔗 Open on Bunkr', url: grp.bunkrUrl });
-        if (grp.albumUrl && /^https?:\/\//i.test(grp.albumUrl)) buttons.push({ text: '📂 Bunkr Album', url: grp.albumUrl });
+        if (grp.albumUrl && /^https?:\/\//i.test(grp.albumUrl)) buttons.push({ text: '📂 Bunkr Album', url: formatBunkrAlbumUrl(grp.albumUrl) });
         const payload: Record<string, unknown> = {
           chat_id: recId,
           from_chat_id: grp.fromChatId,

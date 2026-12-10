@@ -85,6 +85,8 @@ export function sourceLabel(t: SourceType): string {
   return map[t] || t;
 }
 
+export { formatBunkrAlbumUrl } from '@shared/presets.ts';
+
 export function fmtSourceDisplay(url: string): string {
   const raw = String(url || '').trim();
   const low = raw.toLowerCase();

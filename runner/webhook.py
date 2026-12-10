@@ -148,6 +148,11 @@ class WebhookClient:
                     return None
                 if resp.status_code == 200:
                     data = resp.json()
+                    full_url = data.get("full_url")
+                    if full_url:
+                        r_img = self._session.get(str(full_url), timeout=30)
+                        if r_img.status_code == 200 and r_img.content:
+                            return r_img.content, str(r_img.headers.get("Content-Type") or data.get("mime_type") or "image/webp")
                     b64 = data.get("full_b64")
                     if b64:
                         return base64.b64decode(b64), str(data.get("mime_type") or "image/webp")
@@ -250,17 +255,24 @@ class WebhookClient:
         file_name: str | None = None,
         is_primary: bool = False,
     ) -> bool:
-        """Upload 2-tier frame collage to Cloudflare D1 (best-effort; never aborts a job)."""
-        if not preview or not preview.get("thumb_b64") or not preview.get("full_b64"):
+        """Upload 2-tier frame collage metadata (GitHub Release Asset IDs or D1 inline fallback)."""
+        has_gh = bool(preview and preview.get("thumb_asset_id") and preview.get("full_asset_id"))
+        has_b64 = bool(preview and preview.get("thumb_b64") and preview.get("full_b64"))
+        if not (has_gh or has_b64):
             return False
         payload: dict[str, Any] = {
             "job_id": self.job_id,
             "mime_type": preview.get("mime_type") or "image/webp",
-            "thumb_b64": preview["thumb_b64"],
-            "full_b64": preview["full_b64"],
             "width": preview.get("width"),
             "height": preview.get("height"),
+            "frames": preview.get("frames"),
         }
+        if has_gh:
+            payload["thumb_asset_id"] = str(preview["thumb_asset_id"])
+            payload["full_asset_id"] = str(preview["full_asset_id"])
+        else:
+            payload["thumb_b64"] = preview["thumb_b64"]
+            payload["full_b64"] = preview["full_b64"]
         if file_index is not None and file_index >= 1:
             payload["file_index"] = int(file_index)
         if file_name:

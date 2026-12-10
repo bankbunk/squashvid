@@ -398,6 +398,9 @@ export interface ProbeEstimate {
 export interface JobPreviewItem {
   fileIndex: number;
   fileName?: string | null;
+  thumbUrl?: string | null;
+  fullUrl?: string | null;
+  frames?: number | null;
 }
 
 export interface JobFileRecord {
@@ -458,6 +461,9 @@ export interface JobRecord {
   updated_at: string;
   completed_at?: string | null;
   has_preview?: boolean;
+  preview_thumb_url?: string | null;
+  preview_full_url?: string | null;
+  preview_frames?: number | null;
   preview_items?: JobPreviewItem[];
   files: JobFileRecord[];
 }
@@ -535,6 +541,9 @@ export interface BunkrUploadFile {
   albumid?: number | null;
   url: string;
   thumb?: string;
+  previewThumbUrl?: string | null;
+  previewFullUrl?: string | null;
+  previewFrames?: number | null;
 }
 
 export interface DashboardStats {

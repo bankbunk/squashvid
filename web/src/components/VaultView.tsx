@@ -17,8 +17,9 @@ import {
 } from 'lucide-react';
 import type { BunkrAlbum, BunkrUploadFile, TelegramRecipientOption } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
-import { copyToClipboard, fmtBytes, fmtUnixTime } from '../lib/format.ts';
+import { copyToClipboard, fmtBytes, fmtUnixTime, formatBunkrAlbumUrl } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
+import { PreviewLightbox, type CustomLightboxPreview } from './PreviewLightbox.tsx';
 import { TelegramRecipientModal } from './TelegramRecipientModal.tsx';
 
 const PAGE_SIZE = 25;
@@ -60,6 +61,7 @@ export function VaultView({
   const [creatingAlbum, setCreatingAlbum] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<BunkrUploadFile | null>(null);
+  const [vaultPreview, setVaultPreview] = useState<CustomLightboxPreview | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [tgTarget, setTgTarget] = useState<BunkrUploadFile | null>(null);
   const [sendingTg, setSendingTg] = useState(false);
@@ -328,12 +330,12 @@ export function VaultView({
                         type="button"
                         className="btn btn-xs"
                         style={{ flex: 1 }}
-                        onClick={() => void handleCopy(`alb-${a.id}`, a.url)}
+                        onClick={() => void handleCopy(`alb-${a.id}`, formatBunkrAlbumUrl(a.url))}
                       >
                         {copiedId === `alb-${a.id}` ? <Check size={11} /> : <Copy size={11} />}
                         Copy URL
                       </button>
-                      <a href={a.url} target="_blank" rel="noreferrer" className="btn btn-xs" style={{ flex: 1 }}>
+                      <a href={formatBunkrAlbumUrl(a.url)} target="_blank" rel="noreferrer" className="btn btn-xs" style={{ flex: 1 }}>
                         Open <ExternalLink size={10} />
                       </a>
                     </div>
@@ -510,15 +512,36 @@ export function VaultView({
                     return (
                       <tr key={key}>
                         <th scope="row" className="vault-col-name">
-                          <a
-                            href={f.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="vault-file-link mono"
-                            title={displayName}
-                          >
-                            {displayName}
-                          </a>
+                          <div className="row" style={{ gap: 8, minWidth: 0 }}>
+                            {f.previewThumbUrl && f.previewFullUrl ? (
+                              <button
+                                type="button"
+                                className="vault-thumb-btn"
+                                title={`Open ${f.previewFrames || 16}-frame HD contact sheet`}
+                                aria-label={`Preview ${displayName}`}
+                                onClick={() =>
+                                  setVaultPreview({
+                                    title: displayName,
+                                    thumbUrl: f.previewThumbUrl!,
+                                    fullUrl: f.previewFullUrl!,
+                                    frames: f.previewFrames,
+                                    openUrl: f.url,
+                                  })
+                                }
+                              >
+                                <img src={f.previewThumbUrl} alt="" loading="lazy" decoding="async" />
+                              </button>
+                            ) : null}
+                            <a
+                              href={f.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="vault-file-link mono"
+                              title={displayName}
+                            >
+                              {displayName}
+                            </a>
+                          </div>
                         </th>
                         <td className="vault-col-album">
                           {alb ? (
@@ -668,7 +691,7 @@ export function VaultView({
         open={Boolean(tgTarget)}
         delivery="telegram"
         titleOverride="Send Bunkr File to Telegram"
-        noteText="Fetches directly from Bunkr with zero re-encoding, attaches a 12-frame contact sheet for videos, and sends to everyone selected."
+        noteText="Fetches directly from Bunkr with zero re-encoding, attaches an HD contact sheet for videos, and sends to everyone selected."
         summaryText={tgTarget ? `${tgTarget.original || tgTarget.name} (${fmtBytes(tgTarget.size)})` : undefined}
         confirmVerb="Send"
         recipients={telegramRecipients}
@@ -686,6 +709,9 @@ export function VaultView({
         onClose={() => setTgTarget(null)}
         onConfirm={(ids) => void confirmSendVaultToTelegram(ids)}
       />
+
+      {/* Vault Permanent Preview Lightbox */}
+      <PreviewLightbox customPreview={vaultPreview} onClose={() => setVaultPreview(null)} />
 
       {/* Delete File Confirmation Modal */}
       <Modal

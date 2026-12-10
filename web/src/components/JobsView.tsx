@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import type { BunkrAlbum, DashboardStats, DeliveryMode, JobRecord, JobStatus, TelegramRecipientOption } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
-import { copyToClipboard, fmtBytes, fmtClock, fmtDuration, fmtRelativeTime, fmtSourceDisplay, sourceLabel } from '../lib/format.ts';
+import { copyToClipboard, fmtBytes, fmtClock, fmtDuration, fmtRelativeTime, fmtSourceDisplay, formatBunkrAlbumUrl, sourceLabel } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
 import {
   formatTelegramRecipientName,
@@ -975,9 +975,10 @@ export function JobsView({
                 ? Math.max(2, Math.min(100, (job.output_size_bytes / job.input_size_bytes) * 100))
                 : 0;
             const allLinks = job.files.map((f) => f.url).filter((u) => Boolean(u && /^https?:\/\//i.test(u)));
+            const safeAlbumUrl = job.album_url ? formatBunkrAlbumUrl(job.album_url) : null;
             const primaryLink =
               job.status === 'completed'
-                ? allLinks[0] || (job.album_url && /^https?:\/\//i.test(job.album_url) ? job.album_url : null)
+                ? allLinks[0] || (safeAlbumUrl && /^https?:\/\//i.test(safeAlbumUrl) ? safeAlbumUrl : null)
                 : null;
             const showPreview = Boolean(job.has_preview) && !failedPreviews.has(job.id);
             const thumbLoaded = loadedPreviews.has(job.id);
@@ -1093,23 +1094,26 @@ export function JobsView({
                 }`}
               >
                 <div className={`job-card-shell ${showPreview ? 'has-preview' : ''}`}>
-                  {showPreview ? (
+                  {showPreview ? (() => {
+                    const thumbSrc = job.preview_thumb_url || api.jobPreviewUrl(job.id, 'thumb');
+                    const frameCnt = job.preview_frames || 12;
+                    return (
                     <button
                       type="button"
                       className={`job-thumb-btn ${thumbLoaded ? 'is-loaded' : ''}`}
                       onClick={() => setPreviewState({ job })}
-                      aria-label={`Open 12-frame collage preview for ${job.title}`}
+                      aria-label={`Open ${frameCnt}-frame collage preview for ${job.title}`}
                       title={
                         previewCount > 1
                           ? `Click to inspect ${previewCount} video collages`
-                          : 'Click to inspect full HD 12-frame collage'
+                          : `Click to inspect full HD ${frameCnt}-frame collage`
                       }
                     >
                       <img
-                        src={api.jobPreviewUrl(job.id, 'thumb')}
+                        src={thumbSrc}
                         alt={`Preview frames for ${job.title}`}
-                        width={184}
-                        height={104}
+                        width={208}
+                        height={117}
                         loading="lazy"
                         decoding="async"
                         className={`job-thumb-img ${thumbLoaded ? 'is-loaded' : ''}`}
@@ -1131,10 +1135,11 @@ export function JobsView({
                         }
                       />
                       <span className="job-thumb-badge mono" aria-hidden="true">
-                        <Expand size={10} /> {previewCount > 1 ? `12f · ${previewCount}` : '12f'}
+                        <Expand size={10} /> {previewCount > 1 ? `${frameCnt}f · ${previewCount}` : `${frameCnt}f`}
                       </span>
                     </button>
-                  ) : null}
+                    );
+                  })() : null}
 
                   <div className="job-card-main">
                 {/* Header */}
@@ -1231,7 +1236,11 @@ export function JobsView({
                         {job.gh_duration_sec ? ` · ran ${fmtDuration(job.gh_duration_sec)}` : ''}
                       </span>
                     </div>
-                    {primaryLink ? (
+                    {primaryLink ? (() => {
+                      const spIdx = job.title.lastIndexOf(' ');
+                      const titleLead = spIdx > 0 ? job.title.slice(0, spIdx + 1) : '';
+                      const titleTail = spIdx > 0 ? job.title.slice(spIdx + 1) : job.title;
+                      return (
                       <a
                         href={primaryLink}
                         target="_blank"
@@ -1239,10 +1248,14 @@ export function JobsView({
                         className="job-title job-title-link"
                         title={allLinks[0] ? 'Open video on Bunkr' : 'Open Bunkr album'}
                       >
-                        <span>{job.title}</span>
-                        <ExternalLink size={12} className="job-title-ext" aria-hidden="true" />
+                        {titleLead ? <span>{titleLead}</span> : null}
+                        <span className="job-title-tail">
+                          <span>{titleTail}</span>
+                          <ExternalLink size={12} className="job-title-ext" aria-hidden="true" />
+                        </span>
                       </a>
-                    ) : active && fileCount <= 1 ? (
+                      );
+                    })() : active && fileCount <= 1 ? (
                       <div className="job-title-row">
                         <div className="job-title">{job.title}</div>
                         <button
@@ -1272,10 +1285,10 @@ export function JobsView({
                   {/* Action Buttons */}
                   <div className="row-wrap" style={{ gap: 5 }}>
                     {active ? (
-                      job.album_url ? (
+                      safeAlbumUrl ? (
                         <div className="btn-split" role="group" aria-label="Album">
                           <a
-                            href={job.album_url}
+                            href={safeAlbumUrl}
                             target="_blank"
                             rel="noreferrer"
                             className="btn btn-xs"
@@ -1307,8 +1320,8 @@ export function JobsView({
                           {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Set Album')}
                         </button>
                       )
-                    ) : job.album_url ? (
-                      <a href={job.album_url} target="_blank" rel="noreferrer" className="btn btn-xs">
+                    ) : safeAlbumUrl ? (
+                      <a href={safeAlbumUrl} target="_blank" rel="noreferrer" className="btn btn-xs">
                         <FolderOpen size={11} />
                         {job.album_name || 'Album'}
                       </a>
