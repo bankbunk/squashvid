@@ -221,22 +221,27 @@ input[type='checkbox'][switch]:focus-visible{outline:2px solid var(--accent-brig
 .ratio-saved{flex:1;background:repeating-linear-gradient(-45deg,rgba(16,185,129,0.20) 0 3px,rgba(16,185,129,0.03) 3px 7px)}
 .stage-steps{display:grid;grid-template-columns:repeat(var(--stage-cols,6),minmax(0,1fr));gap:4px}
 .stage-step{display:flex;flex-direction:column;gap:3px;min-width:0}
-.stage-seg{position:relative;height:3px;background:#1f2532;border-radius:1px;overflow:hidden;container-type:inline-size}
+.stage-seg{position:relative;height:3px;background:#1f2532;border-radius:1px;overflow:hidden}
 .stage-seg.done{background:var(--accent)}
 .stage-seg.partial{background:repeating-linear-gradient(90deg,var(--accent) 0 6px,rgba(56,189,248,0.5) 6px 10px)}
 .stage-seg.active.is-det{background:#1f2532}
 .stage-seg-fill{display:block;height:100%;background:var(--cyan);transition:width 260ms linear}
-.stage-seg.active.is-indet{background:#1f2532}
-.stage-seg.active.is-indet::after{content:"";display:block;height:100%;inline-size:40%;margin-right:auto;background:var(--cyan);animation:stage-indet var(--stage-indet-dur,1.5s) infinite linear}
+.stage-seg.active.is-indet{background:var(--cyan)}
+@media (prefers-reduced-motion: no-preference){.stage-seg.active.is-indet{animation:stage-seg-pulse 2s ease-in-out infinite}.stage-steps.is-standby .stage-seg.active.is-indet{animation:stage-seg-pulse 3s ease-in-out infinite}}
+@keyframes stage-seg-pulse{0%,100%{opacity:0.38}50%{opacity:1}}
+.stage-steps.is-standby .stage-seg.active.is-indet{background:var(--amber)}
+.stage-steps.is-standby .stage-lbl.active{color:var(--amber-bright,var(--amber))}
 .stage-lbl{font-family:var(--font-mono);font-size:9.5px;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .stage-lbl.done{color:var(--accent-bright)}
 .stage-lbl.active{color:var(--cyan)}
-progress.stage-progress{appearance:none;border:0 solid;overflow:clip;container-type:inline-size;display:block;width:100%;height:5px;border-radius:1px;background:#1b202b;--stage-indet-dur:1.5s}
+.standby-bar{width:100%;height:5px;border-radius:2px;border:1px solid rgba(245,158,11,0.24);background:repeating-linear-gradient(-45deg,rgba(245,158,11,0.22) 0 4px,rgba(245,158,11,0.04) 4px 10px)}
+progress.stage-progress{appearance:none;border:0 solid;overflow:clip;container-type:inline-size;display:block;width:100%;height:5px;border-radius:1px;background:#1b202b;--stage-indet-dur:2.2s}
 progress.stage-progress::-webkit-progress-bar{background:transparent}
 progress.stage-progress::-webkit-progress-value{background:var(--cyan);border-radius:1px;transition:inline-size 260ms linear;animation:var(--stage-anim,revert-rule)}
 progress.stage-progress::-moz-progress-bar{background:var(--cyan);border-radius:1px;transition:inline-size 260ms linear;animation:var(--stage-anim,revert-rule)}
-progress.stage-progress:indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite linear}
-progress.stage-progress:dir(rtl):indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite linear reverse}
+progress.stage-progress:indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite cubic-bezier(0.4,0,0.2,1)}
+progress.stage-progress:dir(rtl):indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite cubic-bezier(0.4,0,0.2,1) reverse}
+@media (prefers-reduced-motion: reduce){progress.stage-progress:indeterminate{--stage-anim:none}}
 @keyframes stage-indet{from,to{inline-size:28%;margin-right:auto}from{translate:-100%}to{translate:100cqi}}
 .job-card{background:var(--bg-panel);border:1px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;display:flex;flex-direction:column;gap:10px}
 .job-card.is-active{background:linear-gradient(90deg,rgba(56,189,248,0.09) 0%,rgba(56,189,248,0.02) 28%,#121722 65%);border-color:rgba(56,189,248,0.28);border-left:3px solid var(--cyan);box-shadow:0 6px 22px rgba(0,0,0,0.45)}

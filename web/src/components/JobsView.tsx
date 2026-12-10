@@ -1094,7 +1094,9 @@ export function JobsView({
                 ? job.config.torrentSelectedNames
                 : [];
             const staleMin =
-              active && job.updated_at ? Math.floor((Date.now() - Date.parse(job.updated_at)) / 60_000) : 0;
+              active && !deferredRetry && !(job.config?.seedboxDeferred && !job.gh_run_id) && job.updated_at
+                ? Math.floor((Date.now() - Date.parse(job.updated_at)) / 60_000)
+                : 0;
 
             const isWaitingJob = Boolean(
               deferredRetry || (active && job.config?.seedboxDeferred && !job.gh_run_id),
@@ -1388,9 +1390,13 @@ export function JobsView({
                             />
                           ) : null}
                           {active ? (
-                            <span className="badge cyan">
-                              <span className="dot live" /> {job.status}
-                            </span>
+                            deferredRetry ? (
+                              <span className="badge amber">waiting</span>
+                            ) : (
+                              <span className="badge cyan">
+                                <span className="dot live" /> {job.status}
+                              </span>
+                            )
                           ) : job.status === 'completed' ? (
                             <span className="badge green">completed</span>
                           ) : job.status === 'failed' ? (
@@ -1630,7 +1636,7 @@ export function JobsView({
                 {active ? (
                   <div className="stack-sm">
                     <div
-                      className="stage-steps"
+                      className={`stage-steps${deferredRetry ? ' is-standby' : ''}`}
                       style={{ '--stage-cols': pipeline.stages.length } as CSSProperties}
                     >
                       {pipeline.stages.map((st, idx) => {
@@ -1665,16 +1671,20 @@ export function JobsView({
                         );
                       })}
                     </div>
-                    <progress
-                      className={`stage-progress${wakingSync ? ' job-live-syncing' : ''}`}
-                      max={100}
-                      value={stageProg.pct !== null ? Math.max(stageProg.pct > 0 ? 1 : 0, stageProg.pct) : undefined}
-                      aria-label={
-                        stageProg.pctLabel
-                          ? `${stageText || pipeline.stages[pipeline.activeIdx]?.label || 'Job'} — ${stageProg.pctLabel}`
-                          : stageText || pipeline.stages[pipeline.activeIdx]?.label || 'Job in progress'
-                      }
-                    />
+                    {deferredRetry ? (
+                      <div className="standby-bar" role="status" aria-label={stageText} />
+                    ) : (
+                      <progress
+                        className={`stage-progress${wakingSync ? ' job-live-syncing' : ''}`}
+                        max={100}
+                        value={stageProg.pct !== null ? Math.max(stageProg.pct > 0 ? 1 : 0, stageProg.pct) : undefined}
+                        aria-label={
+                          stageProg.pctLabel
+                            ? `${stageText || pipeline.stages[pipeline.activeIdx]?.label || 'Job'} — ${stageProg.pctLabel}`
+                            : stageText || pipeline.stages[pipeline.activeIdx]?.label || 'Job in progress'
+                        }
+                      />
+                    )}
                     <div
                       className={wakingSync ? 'row-between mono job-live-syncing' : 'row-between mono'}
                       style={{ fontSize: 11.5, color: 'var(--text-2)', flexWrap: 'wrap', gap: 8 }}
