@@ -2,6 +2,8 @@ import type { Env } from './env.ts';
 import type { BunkrAlbum, BunkrUploadFile } from '../../shared/types.ts';
 
 const BUNKR_API = 'https://dash.bunkr.cr/api';
+const BUNKR_RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530]);
+const BUNKR_GATEWAY_RETRY_STATUSES = new Set([408, 429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530]);
 
 function bunkrHeaders(token: string, extra?: Record<string, string>): Record<string, string> {
   return {
@@ -12,6 +14,46 @@ function bunkrHeaders(token: string, extra?: Record<string, string>): Record<str
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
     ...extra,
   };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function bunkrApiFetch(
+  path: string,
+  init: RequestInit,
+  opts: { attempts?: number; timeoutMs?: number; retryStatuses?: Set<number> } = {},
+): Promise<Response> {
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const timeoutMs = opts.timeoutMs ?? 7000;
+  const retryStatuses = opts.retryStatuses ?? BUNKR_RETRY_STATUSES;
+  const url = `${BUNKR_API}${path.startsWith('/') ? path : `/${path}`}`;
+  let lastRes: Response | null = null;
+  let lastErr: unknown = null;
+
+  for (let i = 0; i < attempts; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...init, signal: ctrl.signal });
+      clearTimeout(timer);
+      if (res.ok || !retryStatuses.has(res.status) || i === attempts - 1) {
+        return res;
+      }
+      lastRes = res;
+      res.body?.cancel().catch(() => {});
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (i === attempts - 1) break;
+    }
+    const backoff = Math.min(1600, 280 * Math.pow(2, i)) + Math.floor(Math.random() * 140);
+    await sleepMs(backoff);
+  }
+
+  if (lastRes) return lastRes;
+  throw lastErr instanceof Error ? lastErr : new Error('Bunkr API unreachable');
 }
 
 export async function bunkrCheck(env: Env): Promise<{
@@ -26,8 +68,8 @@ export async function bunkrCheck(env: Env): Promise<{
 }> {
   try {
     const [checkRes, nodeRes] = await Promise.all([
-      fetch(`${BUNKR_API}/check`, { headers: bunkrHeaders(env.BUNKR_TOKEN) }),
-      fetch(`${BUNKR_API}/node`, { headers: bunkrHeaders(env.BUNKR_TOKEN) }),
+      bunkrApiFetch('/check', { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 4, timeoutMs: 6500 }),
+      bunkrApiFetch('/node', { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 4, timeoutMs: 6500 }),
     ]);
     if (!checkRes.ok) {
       return { ok: false, maintenance: false, maxSize: '2000MB', maxSizeMb: 2000, defaultChunkMb: 25, maxChunkMb: 95, error: `HTTP ${checkRes.status}` };
@@ -70,7 +112,7 @@ export async function bunkrCheck(env: Env): Promise<{
 }
 
 export async function bunkrListAlbums(env: Env): Promise<BunkrAlbum[]> {
-  const res = await fetch(`${BUNKR_API}/albums`, { headers: bunkrHeaders(env.BUNKR_TOKEN) });
+  const res = await bunkrApiFetch('/albums', { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 4, timeoutMs: 7000 });
   if (!res.ok) throw new Error(`Bunkr albums HTTP ${res.status}`);
   const data = (await res.json()) as {
     success?: boolean;
@@ -104,18 +146,22 @@ export async function bunkrCreateAlbum(
 ): Promise<BunkrAlbum> {
   const cleanName = name.trim().slice(0, 120);
   const cleanDesc = description.trim().slice(0, 300);
-  const res = await fetch(`${BUNKR_API}/albums`, {
-    method: 'POST',
-    headers: bunkrHeaders(env.BUNKR_TOKEN, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      name: cleanName,
-      description: cleanDesc,
-      // Bunkr API quirk: `download` controls "Enable Public Listing on bunkr-albums.io"
-      // and `public` controls "Enable public link" (/a/<identifier> accessibility).
-      download: Boolean(publicListing),
-      public: true,
-    }),
-  });
+  const res = await bunkrApiFetch(
+    '/albums',
+    {
+      method: 'POST',
+      headers: bunkrHeaders(env.BUNKR_TOKEN, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        name: cleanName,
+        description: cleanDesc,
+        // Bunkr API quirk: `download` controls "Enable Public Listing on bunkr-albums.io"
+        // and `public` controls "Enable public link" (/a/<identifier> accessibility).
+        download: Boolean(publicListing),
+        public: true,
+      }),
+    },
+    { attempts: 3, timeoutMs: 8000, retryStatuses: BUNKR_GATEWAY_RETRY_STATUSES },
+  );
   if (!res.ok) throw new Error(`Create album failed (HTTP ${res.status})`);
   const data = (await res.json()) as { success?: boolean; id?: number; description?: string };
   if (!data.success || !data.id) {
@@ -124,18 +170,22 @@ export async function bunkrCreateAlbum(
 
   // POST /api/albums ignores `download` and defaults Public Listing ON — immediately enforce
   // download=publicListing (OFF by default) and public=true (accessible /a/<id> link ON).
-  await fetch(`${BUNKR_API}/albums/edit`, {
-    method: 'POST',
-    headers: bunkrHeaders(env.BUNKR_TOKEN, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      id: data.id,
-      name: cleanName,
-      description: cleanDesc,
-      download: Boolean(publicListing),
-      public: true,
-      requestLink: false,
-    }),
-  }).catch(() => {});
+  await bunkrApiFetch(
+    '/albums/edit',
+    {
+      method: 'POST',
+      headers: bunkrHeaders(env.BUNKR_TOKEN, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        id: data.id,
+        name: cleanName,
+        description: cleanDesc,
+        download: Boolean(publicListing),
+        public: true,
+        requestLink: false,
+      }),
+    },
+    { attempts: 3, timeoutMs: 7000 },
+  ).catch(() => {});
 
   const albums = await bunkrListAlbums(env);
   const created = albums.find((a) => a.id === data.id);
@@ -158,9 +208,11 @@ export async function bunkrListUploads(env: Env, page = 0): Promise<{
   count: number;
   basedomain: string;
 }> {
-  const res = await fetch(`${BUNKR_API}/uploads/${Math.max(0, page)}`, {
-    headers: bunkrHeaders(env.BUNKR_TOKEN),
-  });
+  const res = await bunkrApiFetch(
+    `/uploads/${Math.max(0, page)}`,
+    { headers: bunkrHeaders(env.BUNKR_TOKEN) },
+    { attempts: 4, timeoutMs: 7500 },
+  );
   if (!res.ok) throw new Error(`Bunkr uploads HTTP ${res.status}`);
   const data = (await res.json()) as {
     success?: boolean;
@@ -209,11 +261,15 @@ export async function bunkrListUploads(env: Env, page = 0): Promise<{
 
 export async function bunkrDeleteFile(env: Env, fileId: number): Promise<void> {
   // lolisafe/bunkr uses POST /api/uploads/delete with {id} or DELETE /api/uploads/{id}
-  const res = await fetch(`${BUNKR_API}/uploads/delete`, {
-    method: 'POST',
-    headers: bunkrHeaders(env.BUNKR_TOKEN, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ id: fileId }),
-  });
+  const res = await bunkrApiFetch(
+    '/uploads/delete',
+    {
+      method: 'POST',
+      headers: bunkrHeaders(env.BUNKR_TOKEN, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ id: fileId }),
+    },
+    { attempts: 3, timeoutMs: 7000 },
+  );
   if (res.ok) {
     const j = (await res.json().catch(() => ({}))) as { success?: boolean; description?: string };
     if (j.success !== false) return;
@@ -291,7 +347,7 @@ export async function getBunkrHomeDomain(env?: Env): Promise<string> {
   if (Date.now() - cachedHomeDomainAt < 600_000) return cachedHomeDomain;
   if (env?.BUNKR_TOKEN) {
     try {
-      const r = await fetchTimed(`${BUNKR_API}/albums`, { headers: bunkrHeaders(env.BUNKR_TOKEN) }, 4500);
+      const r = await bunkrApiFetch('/albums', { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 2, timeoutMs: 4000 });
       if (r.ok) {
         const j = (await r.json()) as { homeDomain?: string };
         if (j.homeDomain && /^https?:\/\//i.test(j.homeDomain)) {

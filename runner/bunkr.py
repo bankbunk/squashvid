@@ -18,6 +18,7 @@ from crypto_util import log_info
 BUNKR_API_BASE = "https://dash.bunkr.cr/api"
 BUNKR_SAFE_MAX_BYTES = 1_950_000_000  # 50 MB buffer below 2000MB hard limit
 RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530}
+GATEWAY_RETRYABLE_HTTP_CODES = RETRYABLE_HTTP_CODES - {500}
 
 
 def _node_host(url: str) -> str:
@@ -110,13 +111,58 @@ class BunkrClient:
             h.update(extra)
         return h
 
+    def _api_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        attempts: int = 5,
+        retry_codes: set[int] | None = None,
+        timeout: int | float = 25,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Issue a dash.bunkr.cr/api request with automatic retry on transient 5xx/52x blips."""
+        codes = retry_codes if retry_codes is not None else RETRYABLE_HTTP_CODES
+        url = f"{BUNKR_API_BASE}/{path.lstrip('/')}"
+        headers = self._auth_headers(kwargs.pop("headers", None))
+        last_resp: requests.Response | None = None
+        last_exc: Exception | None = None
+        total = max(1, attempts)
+        for attempt in range(1, total + 1):
+            try:
+                resp = self.session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    timeout=timeout,
+                    **kwargs,
+                )
+                if resp.status_code == 200 or resp.status_code not in codes or attempt == total:
+                    return resp
+                last_resp = resp
+                log_info(
+                    f"[bunkr] {method} /api/{path.lstrip('/')} returned HTTP {resp.status_code} "
+                    f"— retrying ({attempt}/{total})...",
+                    flush=True,
+                )
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt == total:
+                    raise
+                log_info(
+                    f"[bunkr] {method} /api/{path.lstrip('/')} error ({exc.__class__.__name__}) "
+                    f"— retrying ({attempt}/{total})...",
+                    flush=True,
+                )
+            time.sleep(min(6.0, 1.0 * attempt))
+        if last_resp is not None:
+            return last_resp
+        assert last_exc is not None
+        raise last_exc
+
     def check_health(self) -> dict[str, Any]:
         """Verify Bunkr is online and read dynamic maxSize & chunkSize limits."""
-        resp = self.session.get(
-            f"{BUNKR_API_BASE}/check",
-            headers=self._auth_headers(),
-            timeout=25,
-        )
+        resp = self._api_request("GET", "check", attempts=6, timeout=20)
         if resp.status_code != 200:
             raise RuntimeError(f"Bunkr /api/check failed with HTTP {resp.status_code}")
         data = resp.json()
@@ -217,9 +263,11 @@ class BunkrClient:
             "download": bool(public),
             "public": True,
         }
-        resp = self.session.post(
-            f"{BUNKR_API_BASE}/albums",
-            headers=self._auth_headers(),
+        resp = self._api_request(
+            "POST",
+            "albums",
+            attempts=3,
+            retry_codes=GATEWAY_RETRYABLE_HTTP_CODES,
             json=payload,
             timeout=25,
         )
@@ -230,9 +278,10 @@ class BunkrClient:
             raise RuntimeError(data.get("description") or "Bunkr album creation rejected")
         if data.get("id"):
             try:
-                self.session.post(
-                    f"{BUNKR_API_BASE}/albums/edit",
-                    headers=self._auth_headers(),
+                self._api_request(
+                    "POST",
+                    "albums/edit",
+                    attempts=4,
                     json={
                         "id": data["id"],
                         "name": clean_name,

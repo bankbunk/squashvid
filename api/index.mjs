@@ -226,6 +226,8 @@ async function verifyWebhookRequest(request, secret) {
 
 // functions/_lib/bunkr.ts
 var BUNKR_API = "https://dash.bunkr.cr/api";
+var BUNKR_RETRY_STATUSES = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530]);
+var BUNKR_GATEWAY_RETRY_STATUSES = /* @__PURE__ */ new Set([408, 429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530]);
 function bunkrHeaders(token, extra) {
   return {
     token: token.trim(),
@@ -236,11 +238,44 @@ function bunkrHeaders(token, extra) {
     ...extra
   };
 }
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+async function bunkrApiFetch(path, init, opts = {}) {
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const timeoutMs = opts.timeoutMs ?? 7e3;
+  const retryStatuses = opts.retryStatuses ?? BUNKR_RETRY_STATUSES;
+  const url = `${BUNKR_API}${path.startsWith("/") ? path : `/${path}`}`;
+  let lastRes = null;
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...init, signal: ctrl.signal });
+      clearTimeout(timer);
+      if (res.ok || !retryStatuses.has(res.status) || i === attempts - 1) {
+        return res;
+      }
+      lastRes = res;
+      res.body?.cancel().catch(() => {
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (i === attempts - 1) break;
+    }
+    const backoff = Math.min(1600, 280 * Math.pow(2, i)) + Math.floor(Math.random() * 140);
+    await sleepMs(backoff);
+  }
+  if (lastRes) return lastRes;
+  throw lastErr instanceof Error ? lastErr : new Error("Bunkr API unreachable");
+}
 async function bunkrCheck(env) {
   try {
     const [checkRes, nodeRes] = await Promise.all([
-      fetch(`${BUNKR_API}/check`, { headers: bunkrHeaders(env.BUNKR_TOKEN) }),
-      fetch(`${BUNKR_API}/node`, { headers: bunkrHeaders(env.BUNKR_TOKEN) })
+      bunkrApiFetch("/check", { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 4, timeoutMs: 6500 }),
+      bunkrApiFetch("/node", { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 4, timeoutMs: 6500 })
     ]);
     if (!checkRes.ok) {
       return { ok: false, maintenance: false, maxSize: "2000MB", maxSizeMb: 2e3, defaultChunkMb: 25, maxChunkMb: 95, error: `HTTP ${checkRes.status}` };
@@ -278,7 +313,7 @@ async function bunkrCheck(env) {
   }
 }
 async function bunkrListAlbums(env) {
-  const res = await fetch(`${BUNKR_API}/albums`, { headers: bunkrHeaders(env.BUNKR_TOKEN) });
+  const res = await bunkrApiFetch("/albums", { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 4, timeoutMs: 7e3 });
   if (!res.ok) throw new Error(`Bunkr albums HTTP ${res.status}`);
   const data = await res.json();
   const domain = (data.homeDomain || "https://bunkr.cr").replace(/\/$/, "");
@@ -290,35 +325,43 @@ async function bunkrListAlbums(env) {
 async function bunkrCreateAlbum(env, name, description = "", publicListing = false) {
   const cleanName = name.trim().slice(0, 120);
   const cleanDesc = description.trim().slice(0, 300);
-  const res = await fetch(`${BUNKR_API}/albums`, {
-    method: "POST",
-    headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      name: cleanName,
-      description: cleanDesc,
-      // Bunkr API quirk: `download` controls "Enable Public Listing on bunkr-albums.io"
-      // and `public` controls "Enable public link" (/a/<identifier> accessibility).
-      download: Boolean(publicListing),
-      public: true
-    })
-  });
+  const res = await bunkrApiFetch(
+    "/albums",
+    {
+      method: "POST",
+      headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        name: cleanName,
+        description: cleanDesc,
+        // Bunkr API quirk: `download` controls "Enable Public Listing on bunkr-albums.io"
+        // and `public` controls "Enable public link" (/a/<identifier> accessibility).
+        download: Boolean(publicListing),
+        public: true
+      })
+    },
+    { attempts: 3, timeoutMs: 8e3, retryStatuses: BUNKR_GATEWAY_RETRY_STATUSES }
+  );
   if (!res.ok) throw new Error(`Create album failed (HTTP ${res.status})`);
   const data = await res.json();
   if (!data.success || !data.id) {
     throw new Error(data.description || "Bunkr rejected album creation");
   }
-  await fetch(`${BUNKR_API}/albums/edit`, {
-    method: "POST",
-    headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      id: data.id,
-      name: cleanName,
-      description: cleanDesc,
-      download: Boolean(publicListing),
-      public: true,
-      requestLink: false
-    })
-  }).catch(() => {
+  await bunkrApiFetch(
+    "/albums/edit",
+    {
+      method: "POST",
+      headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        id: data.id,
+        name: cleanName,
+        description: cleanDesc,
+        download: Boolean(publicListing),
+        public: true,
+        requestLink: false
+      })
+    },
+    { attempts: 3, timeoutMs: 7e3 }
+  ).catch(() => {
   });
   const albums = await bunkrListAlbums(env);
   const created = albums.find((a) => a.id === data.id);
@@ -336,9 +379,11 @@ async function bunkrCreateAlbum(env, name, description = "", publicListing = fal
   };
 }
 async function bunkrListUploads(env, page = 0) {
-  const res = await fetch(`${BUNKR_API}/uploads/${Math.max(0, page)}`, {
-    headers: bunkrHeaders(env.BUNKR_TOKEN)
-  });
+  const res = await bunkrApiFetch(
+    `/uploads/${Math.max(0, page)}`,
+    { headers: bunkrHeaders(env.BUNKR_TOKEN) },
+    { attempts: 4, timeoutMs: 7500 }
+  );
   if (!res.ok) throw new Error(`Bunkr uploads HTTP ${res.status}`);
   const data = await res.json();
   const base = (data.basedomain || "https://bunkr.cr").replace(/\/$/, "");
@@ -359,11 +404,15 @@ async function bunkrListUploads(env, page = 0) {
   return { files, count: Number(data.count || files.length), basedomain: base };
 }
 async function bunkrDeleteFile(env, fileId) {
-  const res = await fetch(`${BUNKR_API}/uploads/delete`, {
-    method: "POST",
-    headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
-    body: JSON.stringify({ id: fileId })
-  });
+  const res = await bunkrApiFetch(
+    "/uploads/delete",
+    {
+      method: "POST",
+      headers: bunkrHeaders(env.BUNKR_TOKEN, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ id: fileId })
+    },
+    { attempts: 3, timeoutMs: 7e3 }
+  );
   if (res.ok) {
     const j = await res.json().catch(() => ({}));
     if (j.success !== false) return;
@@ -419,7 +468,7 @@ async function getBunkrHomeDomain(env) {
   if (Date.now() - cachedHomeDomainAt < 6e5) return cachedHomeDomain;
   if (env?.BUNKR_TOKEN) {
     try {
-      const r = await fetchTimed(`${BUNKR_API}/albums`, { headers: bunkrHeaders(env.BUNKR_TOKEN) }, 4500);
+      const r = await bunkrApiFetch("/albums", { headers: bunkrHeaders(env.BUNKR_TOKEN) }, { attempts: 2, timeoutMs: 4e3 });
       if (r.ok) {
         const j = await r.json();
         if (j.homeDomain && /^https?:\/\//i.test(j.homeDomain)) {
@@ -2143,7 +2192,7 @@ function buildRunnerSeedboxPayload(env) {
 var cachedSid = null;
 var loginInFlight = /* @__PURE__ */ new Map();
 var SID_TTL_MS = 10 * 6e4;
-function sleepMs(ms) {
+function sleepMs2(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 function isRetryableStatus(status) {
@@ -2223,7 +2272,7 @@ async function loginQbt(cfg, timeoutMs, force = false) {
         lastErr = err instanceof Error && err.name === "AbortError" ? new Error("Seedbox login timed out") : err instanceof Error ? err : new Error("Seedbox login failed");
         if (!isRetryableError(err) || attempt >= 3) throw lastErr;
       }
-      await sleepMs(attempt === 1 ? 350 : 900);
+      await sleepMs2(attempt === 1 ? 350 : 900);
     }
     throw lastErr || new Error("Seedbox login failed");
   };
@@ -2257,14 +2306,14 @@ async function qbtFetch(cfg, path, init = {}, timeoutMs = 8e3, opts = {}) {
         res = await runOnce(cookie);
       }
       if (isRetryableStatus(res.status) && attempt < maxAttempts) {
-        await sleepMs(attempt === 1 ? 400 : 1e3);
+        await sleepMs2(attempt === 1 ? 400 : 1e3);
         continue;
       }
       return res;
     } catch (err) {
       lastErr = err;
       if (!isRetryableError(err) || attempt >= maxAttempts) throw err;
-      await sleepMs(attempt === 1 ? 400 : 1e3);
+      await sleepMs2(attempt === 1 ? 400 : 1e3);
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("Seedbox request failed");
@@ -3320,7 +3369,7 @@ async function stageTorrentOnSeedbox(env, params) {
         break;
       }
     }
-    await sleepMs(600);
+    await sleepMs2(600);
   }
   if (!addSucceeded) {
     throw lastAddErr || new Error("Seedbox rejected torrent");
