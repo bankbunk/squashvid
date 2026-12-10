@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import html as html_lib
+import http.client
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -14,6 +16,7 @@ import urllib.parse
 from typing import Any, Callable
 
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 
 from crypto_util import log_info
@@ -672,14 +675,28 @@ def _bunkr_candidate_hosts(orig_host: str) -> list[str]:
 
 def _bunkr_http_get(url: str, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, str, str]:
     hdrs = {"User-Agent": DEFAULT_UA, **(headers or {})}
-    try:
-        from curl_cffi import requests as cfreq
+    last_exc: Exception | None = None
+    for attempt in range(1, 3):
+        try:
+            try:
+                from curl_cffi import requests as cfreq
 
-        r = cfreq.get(url, headers=hdrs, impersonate="chrome", timeout=timeout, allow_redirects=True)
-        return int(r.status_code), r.text, str(r.url)
-    except Exception:
-        r2 = requests.get(url, headers=hdrs, timeout=timeout, allow_redirects=True)
-        return int(r2.status_code), r2.text, str(r2.url)
+                r = cfreq.get(url, headers=hdrs, impersonate="chrome", timeout=timeout, allow_redirects=True)
+                status, body, final_u = int(r.status_code), r.text, str(r.url)
+            except Exception:
+                r2 = requests.get(url, headers=hdrs, timeout=timeout, allow_redirects=True)
+                status, body, final_u = int(r2.status_code), r2.text, str(r2.url)
+            if status in (408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524) and attempt < 2:
+                time.sleep(1.5 * attempt)
+                continue
+            return status, body, final_u
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.5 * attempt)
+    if last_exc:
+        raise last_exc
+    return 0, "", url
 
 
 def _bunkr_sanitize_out_name(name: str | None) -> str | None:
@@ -787,43 +804,69 @@ def resolve_bunkr_file(url: str, bunkr_file_id: str | None = None) -> tuple[str,
     except Exception:
         pass
 
-    # Step 1: JSON metadata POST -> { mediafiles, path, original }
-    r_meta = requests.post(
-        f"https://{dl_host}{api_path}",
-        json={"id": str(fid)},
-        headers={
-            "Origin": f"https://{dl_host}",
-            "Referer": dl_page_url,
-            "User-Agent": DEFAULT_UA,
-            "Accept": "application/json",
-        },
-        timeout=25,
-    )
-    if r_meta.status_code != 200:
-        raise RuntimeError(f"Bunkr metadata API ({api_path}) failed with HTTP {r_meta.status_code}")
-    meta = r_meta.json()
+    # Step 1: JSON metadata POST -> { mediafiles, path, original } (with transient 5xx/timeout retries)
+    meta: dict[str, Any] | None = None
+    last_meta_err = ""
+    for attempt in range(1, 5):
+        try:
+            r_meta = requests.post(
+                f"https://{dl_host}{api_path}",
+                json={"id": str(fid)},
+                headers={
+                    "Origin": f"https://{dl_host}",
+                    "Referer": dl_page_url,
+                    "User-Agent": DEFAULT_UA,
+                    "Accept": "application/json",
+                },
+                timeout=(15, 25),
+            )
+            if r_meta.status_code == 200:
+                meta = r_meta.json()
+                break
+            last_meta_err = f"HTTP {r_meta.status_code}"
+            if r_meta.status_code in (404, 410):
+                break
+        except Exception as exc:
+            last_meta_err = str(exc)
+        if attempt < 4:
+            time.sleep(min(8.0, 1.5 * (2 ** (attempt - 1))))
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"Bunkr metadata API ({api_path}) failed ({last_meta_err})")
     mediafiles = str(meta.get("mediafiles") or "").strip().rstrip("/")
     media_path = str(meta.get("path") or "").strip()
     if not mediafiles or not media_path:
         raise RuntimeError(f"Bunkr metadata response missing CDN path for file #{fid}")
     orig_name = _bunkr_sanitize_out_name(str(meta.get("original") or "").strip()) or fallback_name
 
-    # Step 2: Sign CDN path -> { token, ex }
+    # Step 2: Sign CDN path -> { token, ex } (with transient 5xx/timeout retries)
     raw_cdn = f"{mediafiles}{media_path}"
     cdn_path = urllib.parse.unquote(urllib.parse.urlparse(raw_cdn).path)
-    r_sign = requests.get(
-        sign_url,
-        params={"path": cdn_path},
-        headers={
-            "Origin": f"https://{dl_host}",
-            "Referer": f"https://{dl_host}/",
-            "User-Agent": DEFAULT_UA,
-        },
-        timeout=20,
-    )
-    if r_sign.status_code != 200:
-        raise RuntimeError(f"Bunkr CDN sign API failed with HTTP {r_sign.status_code}")
-    sig = r_sign.json()
+    sig: dict[str, Any] | None = None
+    last_sign_err = ""
+    for attempt in range(1, 5):
+        try:
+            r_sign = requests.get(
+                sign_url,
+                params={"path": cdn_path},
+                headers={
+                    "Origin": f"https://{dl_host}",
+                    "Referer": f"https://{dl_host}/",
+                    "User-Agent": DEFAULT_UA,
+                },
+                timeout=(15, 20),
+            )
+            if r_sign.status_code == 200:
+                sig = r_sign.json()
+                break
+            last_sign_err = f"HTTP {r_sign.status_code}"
+            if r_sign.status_code in (404, 410):
+                break
+        except Exception as exc:
+            last_sign_err = str(exc)
+        if attempt < 4:
+            time.sleep(min(8.0, 1.5 * (2 ** (attempt - 1))))
+    if not isinstance(sig, dict):
+        raise RuntimeError(f"Bunkr CDN sign API failed ({last_sign_err})")
     token = sig.get("token")
     ex = sig.get("ex")
     if not token or ex is None:
@@ -925,6 +968,296 @@ def _resolve_bunkr(url: str) -> tuple[str, str]:
     return direct, ref
 
 
+_RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+_REFRESH_HTTP_CODES = {401, 403, 410}
+
+
+def _cleanup_aria2_partials(out_dir: str, pre_existing: set[str]) -> None:
+    """Remove non-contiguous partial files and .aria2 control sidecars left by a failed aria2c run."""
+    try:
+        entries = list(os.listdir(out_dir))
+    except OSError:
+        return
+    to_remove: set[str] = set()
+    for name in entries:
+        if name.endswith(".aria2"):
+            to_remove.add(name)
+            base_name = name[:-6]
+            if base_name:
+                to_remove.add(base_name)
+        elif name not in pre_existing:
+            to_remove.add(name)
+    for name in to_remove:
+        p = os.path.join(out_dir, name)
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _resolve_stream_filename(resp: requests.Response, out_name: str | None) -> str:
+    fname = out_name
+    if not fname:
+        cd = resp.headers.get("Content-Disposition", "")
+        m_utf = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I)
+        m_std = re.search(r'filename="?([^";]+)"?', cd, re.I)
+        if m_utf:
+            fname = urllib.parse.unquote(m_utf.group(1))
+        elif m_std:
+            fname = m_std.group(1).strip()
+        else:
+            path_part = urllib.parse.unquote(urllib.parse.urlparse(resp.url).path)
+            fname = os.path.basename(path_part) or "download.mp4"
+    fname = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", fname).strip().strip(".")
+    return fname or "download.mp4"
+
+
+def _parse_content_range(header_val: str) -> tuple[int | None, int | None]:
+    """Parse 'Content-Range: bytes START-END/TOTAL' -> (start, total). Also handles 'bytes */TOTAL'."""
+    m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", header_val.strip(), re.I)
+    if m:
+        tot = int(m.group(3)) if m.group(3).isdigit() else None
+        return int(m.group(1)), tot
+    m_star = re.match(r"bytes\s+\*/(\d+)", header_val.strip(), re.I)
+    if m_star:
+        return None, int(m_star.group(1))
+    return None, None
+
+
+def _stream_download_resumable(
+    url: str,
+    out_dir: str,
+    headers: dict[str, str],
+    out_name: str | None = None,
+    progress_cb: ProgressFn | None = None,
+    refresh_url_fn: Callable[[], tuple[str, dict[str, str]]] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    max_consecutive_failures: int = 8,
+    max_total_attempts: int = 32,
+) -> list[str]:
+    """Resilient HTTP downloader with byte-Range resume, stall watchdog, transient 5xx retry, and URL re-signing."""
+    cur_url = url
+    cur_headers = dict(headers)
+    dest: str | None = None
+    total = 0
+    done = 0
+    consecutive_failures = 0
+    total_attempts = 0
+    last_error = "Download failed"
+    t_overall = time.monotonic()
+    last_cb_t = 0.0
+
+    def _try_refresh(reason: str) -> bool:
+        nonlocal cur_url, cur_headers
+        if not refresh_url_fn:
+            return False
+        try:
+            new_url, extra_hdrs = refresh_url_fn()
+            if new_url:
+                cur_url = new_url
+                if extra_hdrs:
+                    cur_headers = {**cur_headers, **extra_hdrs}
+                log_info(f"[download] refreshed signed URL ({reason})", flush=True)
+                return True
+        except Exception as exc:
+            log_info(f"[download] URL refresh failed ({exc})", flush=True)
+        return False
+
+    while total_attempts < max_total_attempts:
+        if cancel_check:
+            cancel_check()
+        total_attempts += 1
+        req_headers = dict(cur_headers)
+        if dest and os.path.isfile(dest):
+            done = os.path.getsize(dest)
+        else:
+            done = 0
+        if done > 0:
+            req_headers["Range"] = f"bytes={done}-"
+
+        bytes_this_attempt = 0
+        resp: requests.Response | None = None
+        try:
+            resp = requests.get(
+                cur_url,
+                headers=req_headers,
+                stream=True,
+                allow_redirects=True,
+                timeout=(25, 45),
+            )
+            status = resp.status_code
+
+            if status == 416:
+                _, cr_total = _parse_content_range(resp.headers.get("Content-Range", ""))
+                resp.close()
+                if dest and done > 0 and ((cr_total and done >= cr_total) or (total > 0 and done >= total)):
+                    return [dest]
+                # Server rejected Range offset -> reset and restart from byte 0
+                if dest and os.path.isfile(dest):
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
+                done = 0
+                total = 0
+                continue
+
+            if status in _REFRESH_HTTP_CODES:
+                resp.close()
+                last_error = f"Download failed with HTTP {status}"
+                consecutive_failures += 1
+                if _try_refresh(f"HTTP {status}") and consecutive_failures <= max_consecutive_failures:
+                    time.sleep(min(8.0, 1.5 * consecutive_failures))
+                    continue
+                raise RuntimeError(last_error)
+
+            if status in _RETRYABLE_HTTP_CODES:
+                retry_after_raw = (resp.headers.get("Retry-After") or "").strip()
+                resp.close()
+                last_error = f"Download failed with HTTP {status}"
+                consecutive_failures += 1
+                if consecutive_failures > max_consecutive_failures:
+                    raise RuntimeError(last_error)
+                if consecutive_failures >= 2 and refresh_url_fn:
+                    _try_refresh(f"HTTP {status} x{consecutive_failures}")
+                wait_s = min(20.0, 2.0 * (1.6 ** (consecutive_failures - 1))) + random.uniform(0.2, 1.2)
+                if retry_after_raw.isdigit():
+                    wait_s = max(wait_s, min(30.0, float(retry_after_raw)))
+                log_info(
+                    f"[download] HTTP {status} (attempt {consecutive_failures}/{max_consecutive_failures}, "
+                    f"saved {done / 1_048_576:.1f} MB); retrying in {wait_s:.1f}s...",
+                    flush=True,
+                )
+                time.sleep(wait_s)
+                continue
+
+            if status >= 400:
+                resp.close()
+                raise RuntimeError(f"Download failed with HTTP {status}")
+
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                resp.close()
+                last_error = (
+                    "Server returned an HTML webpage instead of a media file "
+                    "(expired link, login wall, or try yt-dlp mode)."
+                )
+                consecutive_failures += 1
+                if _try_refresh("HTML response") and consecutive_failures <= 3:
+                    time.sleep(2.0 * consecutive_failures)
+                    continue
+                raise RuntimeError(last_error)
+
+            if not dest:
+                dest = os.path.join(out_dir, _resolve_stream_filename(resp, out_name))
+
+            if status == 206 and done > 0:
+                cr_start, cr_total = _parse_content_range(resp.headers.get("Content-Range", ""))
+                if cr_total and cr_total > 0:
+                    total = cr_total
+                elif resp.headers.get("Content-Length", "").isdigit():
+                    total = done + int(resp.headers["Content-Length"])
+                if cr_start is not None and cr_start != done:
+                    # Unexpected range start -> restart cleanly from 0
+                    done = 0
+                    open_mode = "wb"
+                else:
+                    open_mode = "ab"
+            else:
+                # 200 OK (full body)
+                done = 0
+                cl = resp.headers.get("Content-Length", "")
+                if cl.isdigit():
+                    total = int(cl)
+                open_mode = "wb"
+
+            stall_t0 = time.monotonic()
+            stall_bytes = 0
+            with open(dest, open_mode) as fh:
+                for chunk in resp.iter_content(chunk_size=256 * 1024):
+                    if cancel_check:
+                        cancel_check()
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    clen = len(chunk)
+                    done += clen
+                    bytes_this_attempt += clen
+                    stall_bytes += clen
+
+                    now = time.monotonic()
+                    if progress_cb and total > 0 and (now - last_cb_t >= 1.2 or done >= total):
+                        last_cb_t = now
+                        elapsed = max(0.1, now - t_overall)
+                        bps = done / elapsed
+                        mbps = bps / 1_000_000.0
+                        eta_s = int(max(0, total - done) / max(1.0, bps))
+                        progress_cb(min(100.0, (done / total) * 100.0), f"{mbps:.1f} MB/s", eta_s, None)
+
+                    # Stall watchdog: if throughput collapses (<16 KB/s over 40s), reconnect cleanly
+                    if now - stall_t0 >= 40.0:
+                        if stall_bytes < 640 * 1024:
+                            raise TimeoutError(
+                                f"Download stalled ({stall_bytes / 1024:.0f} KB in 40s); reconnecting"
+                            )
+                        stall_t0 = now
+                        stall_bytes = 0
+
+            resp.close()
+            resp = None
+
+            # Verify full byte count if Content-Length / Content-Range total is known
+            if total > 0 and done < total:
+                raise http.client.IncompleteRead(b"", total - done)
+
+            if dest and os.path.isfile(dest) and os.path.getsize(dest) > 0:
+                return [dest]
+            raise RuntimeError("Download produced an empty file")
+
+        except RuntimeError:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            raise
+        except (
+            requests.RequestException,
+            urllib3.exceptions.HTTPError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            last_error = str(exc) or exc.__class__.__name__
+            if bytes_this_attempt >= 2 * 1024 * 1024:
+                # Made real forward progress before drop -> reset consecutive failure streak!
+                consecutive_failures = 1
+            else:
+                consecutive_failures += 1
+            if consecutive_failures > max_consecutive_failures:
+                raise RuntimeError(
+                    f"Download interrupted after {consecutive_failures - 1} retries "
+                    f"({done / 1_048_576:.1f} MB saved): {last_error}"
+                ) from exc
+            if consecutive_failures >= 2 and refresh_url_fn:
+                _try_refresh(f"{exc.__class__.__name__} x{consecutive_failures}")
+            wait_s = min(18.0, 2.0 * (1.5 ** (consecutive_failures - 1))) + random.uniform(0.2, 1.0)
+            log_info(
+                f"[download] stream interrupted ({exc.__class__.__name__}, saved {done / 1_048_576:.1f} MB"
+                f"{f' / {total / 1_048_576:.1f} MB' if total > 0 else ''}); resuming in {wait_s:.1f}s...",
+                flush=True,
+            )
+            time.sleep(wait_s)
+
+    raise RuntimeError(f"Download exceeded max resume attempts ({last_error})")
+
+
 def _run_aria2_http(
     url: str,
     out_dir: str,
@@ -935,9 +1268,12 @@ def _run_aria2_http(
     max_conn: int = 16,
     conn_timeout: int = 60,
     max_tries: int = 5,
+    refresh_url_fn: Callable[[], tuple[str, dict[str, str]]] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[str]:
     _ensure_apt_tool("aria2c", "aria2")
     os.makedirs(out_dir, exist_ok=True)
+    pre_existing = set(os.listdir(out_dir))
     cmd = [
         "aria2c",
         "--dir", out_dir,
@@ -946,7 +1282,7 @@ def _run_aria2_http(
         "--min-split-size=2M",
         "--continue=true",
         f"--max-tries={max_tries}",
-        "--retry-wait=4",
+        "--retry-wait=3",
         f"--timeout={conn_timeout}",
         "--connect-timeout=20",
         "--content-disposition-default-utf8=true",
@@ -982,63 +1318,93 @@ def _run_aria2_http(
     )
     tail: list[str] = []
     assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.strip()
-        if not line:
-            continue
-        pct, speed, eta = _parse_aria2_line(line)
-        if pct is not None and progress_cb:
-            progress_cb(pct, speed, eta, None)
-        elif not line.startswith("[#"):
-            tail.append(line)
-            if len(tail) > 12:
-                tail.pop(0)
+    try:
+        for raw in proc.stdout:
+            if cancel_check:
+                cancel_check()
+            line = raw.strip()
+            if not line:
+                continue
+            pct, speed, eta = _parse_aria2_line(line)
+            if pct is not None and progress_cb:
+                progress_cb(pct, speed, eta, None)
+            elif not line.startswith("[#"):
+                tail.append(line)
+                if len(tail) > 12:
+                    tail.pop(0)
+    except BaseException:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise
 
     rc = proc.wait()
     files = _collect_files(out_dir)
     if rc == 0 and files:
         return files
 
-    # Fallback to streaming requests (handles servers rejecting range/aria2c)
-    log_info(f"[download] aria2c exited {rc}; attempting HTTP stream fallback...", flush=True)
-    resp = requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=(30, 180))
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Download failed with HTTP {resp.status_code}")
-    ctype = (resp.headers.get("Content-Type") or "").lower()
-    if "text/html" in ctype:
-        resp.close()
-        raise RuntimeError(
-            "Server returned an HTML webpage instead of a media file (expired link, login wall, or try yt-dlp mode)."
-        )
-    fname = out_name
-    if not fname:
-        cd = resp.headers.get("Content-Disposition", "")
-        m_utf = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I)
-        m_std = re.search(r'filename="?([^";]+)"?', cd, re.I)
-        if m_utf:
-            fname = urllib.parse.unquote(m_utf.group(1))
-        elif m_std:
-            fname = m_std.group(1).strip()
-        else:
-            path_part = urllib.parse.unquote(urllib.parse.urlparse(resp.url).path)
-            fname = os.path.basename(path_part) or "download.mp4"
-    fname = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", fname)
-    dest = os.path.join(out_dir, fname)
-    total = int(resp.headers.get("Content-Length") or 0)
-    done = 0
-    t0 = time.monotonic()
-    with open(dest, "wb") as fh:
-        for chunk in resp.iter_content(chunk_size=4 * 1024 * 1024):
-            if not chunk:
-                continue
-            fh.write(chunk)
-            done += len(chunk)
-            if progress_cb and total > 0:
-                elapsed = max(0.1, time.monotonic() - t0)
-                mbps = (done / 1_000_000) / elapsed
-                eta_s = int((total - done) / max(1, done / elapsed))
-                progress_cb((done / total) * 100.0, f"{mbps:.1f} MB/s", eta_s, None)
-    return [dest]
+    # Clean non-contiguous aria2c partial files (leaving earlier album/archive parts untouched!)
+    _cleanup_aria2_partials(out_dir, pre_existing)
+
+    # Refresh signed URL (e.g., Bunkr token) before handing off to resumable HTTP stream fallback
+    fb_url = url
+    fb_headers = dict(headers)
+    if refresh_url_fn:
+        try:
+            ref_u, ref_h = refresh_url_fn()
+            if ref_u:
+                fb_url = ref_u
+                fb_headers = {**fb_headers, **ref_h}
+        except Exception as exc:
+            log_info(f"[download] pre-fallback URL refresh skipped ({exc})", flush=True)
+
+    log_info(f"[download] aria2c exited {rc}; switching to resumable HTTP stream...", flush=True)
+    return _stream_download_resumable(
+        fb_url,
+        out_dir,
+        fb_headers,
+        out_name=out_name,
+        progress_cb=progress_cb,
+        refresh_url_fn=refresh_url_fn,
+        cancel_check=cancel_check,
+    )
+
+
+def _download_bunkr_file(
+    file_url: str,
+    raw_dir: str,
+    headers: dict[str, str],
+    bunkr_file_id: str | None = None,
+    out_name: str | None = None,
+    progress_cb: ProgressFn | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> list[str]:
+    """Download a Bunkr file gently (3 conns) with automatic token re-signing and byte-Range resume."""
+    direct, ref, orig_name = resolve_bunkr_file(file_url, bunkr_file_id=bunkr_file_id)
+    bk_headers = {**headers, "Referer": ref}
+    chosen_name = out_name or orig_name
+
+    def _refresh_bunkr() -> tuple[str, dict[str, str]]:
+        new_direct, new_ref, _ = resolve_bunkr_file(file_url, bunkr_file_id=bunkr_file_id)
+        return new_direct, {"Referer": new_ref}
+
+    return _run_aria2_http(
+        direct,
+        raw_dir,
+        bk_headers,
+        out_name=chosen_name,
+        progress_cb=progress_cb,
+        max_conn=3,
+        conn_timeout=35,
+        max_tries=3,
+        refresh_url_fn=_refresh_bunkr,
+        cancel_check=cancel_check,
+    )
 
 
 def _run_ytdlp(
@@ -1714,14 +2080,20 @@ def _download_single_part_url(
     cookies_file: str | None,
     hint_name: str | None = None,
     progress_cb: ProgressFn | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[str]:
     """Download one constituent URL of a multi-part split archive, preserving its exact volume filename."""
     clean_hint = os.path.basename(hint_name.replace("\\", "/")).strip() if hint_name else None
     ptype = detect_source_type(part_url)
     if ptype == "bunkr":
-        direct, ref, orig_name = resolve_bunkr_file(part_url)
-        bk_headers = {**headers, "Referer": ref}
-        return _run_aria2_http(direct, raw_dir, bk_headers, out_name=clean_hint or orig_name, progress_cb=progress_cb)
+        return _download_bunkr_file(
+            part_url,
+            raw_dir,
+            headers,
+            out_name=clean_hint,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
     if ptype == "pixeldrain":
         m_file = re.search(r"pixeldrain\.(?:com|net)/u/([A-Za-z0-9_-]+)", part_url)
         if m_file:
@@ -1733,17 +2105,17 @@ def _download_single_part_url(
             return _run_aria2_http(
                 f"https://pixeldrain.com/api/file/{fid}?download",
                 raw_dir, headers, out_name=out_nm, progress_cb=progress_cb,
-                max_conn=4, conn_timeout=20, max_tries=2,
+                max_conn=4, conn_timeout=20, max_tries=2, cancel_check=cancel_check,
             )
     if ptype == "dropbox":
-        return _run_aria2_http(_rewrite_dropbox(part_url), raw_dir, headers, out_name=clean_hint, cookies_file=cookies_file, progress_cb=progress_cb)
+        return _run_aria2_http(_rewrite_dropbox(part_url), raw_dir, headers, out_name=clean_hint, cookies_file=cookies_file, progress_cb=progress_cb, cancel_check=cancel_check)
     if ptype == "mediafire":
         direct = _resolve_mediafire(part_url)
-        return _run_aria2_http(direct, raw_dir, headers, out_name=clean_hint, progress_cb=progress_cb)
+        return _run_aria2_http(direct, raw_dir, headers, out_name=clean_hint, progress_cb=progress_cb, cancel_check=cancel_check)
     is_gf = _is_gofile_download_url(part_url)
     dl_headers = _apply_gofile_auth(part_url, headers, strict=is_gf)
     aria_kw = {"max_conn": 4, "conn_timeout": 30, "max_tries": 3} if is_gf else {}
-    return _run_aria2_http(part_url, raw_dir, dl_headers, out_name=clean_hint, cookies_file=cookies_file, progress_cb=progress_cb, **aria_kw)
+    return _run_aria2_http(part_url, raw_dir, dl_headers, out_name=clean_hint, cookies_file=cookies_file, progress_cb=progress_cb, cancel_check=cancel_check, **aria_kw)
 
 
 def download_source(
@@ -1768,13 +2140,18 @@ def download_source(
     cookies_file = _write_cookies_file(cookies_text, work_dir)
     headers = _http_headers(config, cookies_text)
 
+    cancel_fn = (
+        (lambda: webhook_client.check_cancelled())
+        if (webhook_client is not None and hasattr(webhook_client, "check_cancelled"))
+        else None
+    )
     downloaded: list[str] = []
     if source_urls and len(source_urls) > 1:
         total_p = len(source_urls)
         names_list = source_file_names or []
         for p_idx, p_url in enumerate(source_urls, start=1):
-            if webhook_client is not None and hasattr(webhook_client, "check_cancelled"):
-                webhook_client.check_cancelled()
+            if cancel_fn:
+                cancel_fn()
             hint_nm = (names_list[p_idx - 1] if p_idx - 1 < len(names_list) else "") or None
 
             def _mp_cb(pct: float, spd: str | None, eta: int | None, _: str | None, _i: int = p_idx) -> None:
@@ -1791,6 +2168,7 @@ def download_source(
                     cookies_file=cookies_file,
                     hint_name=hint_nm,
                     progress_cb=_mp_cb,
+                    cancel_check=cancel_fn,
                 )
             )
     elif source_type == "telegram":
@@ -1910,21 +2288,35 @@ def download_source(
             bk_items = resolve_bunkr_album(url, selected_files=selected_files)
             total_bk = len(bk_items)
             for idx_b, (f_url, f_id, f_hint_name) in enumerate(bk_items, start=1):
-                direct, ref, orig_name = resolve_bunkr_file(f_url, bunkr_file_id=f_id)
-                out_nm = orig_name or f_hint_name
-                bk_headers = {**headers, "Referer": ref}
+                if cancel_fn:
+                    cancel_fn()
 
                 def _bk_cb(pct: float, spd: str | None, eta: int | None, _: str | None, _i: int = idx_b) -> None:
                     if progress_cb:
                         overall = ((_i - 1) + pct / 100.0) / total_bk * 100.0
                         progress_cb(overall, spd, eta, f"Downloading Bunkr file {_i}/{total_bk} ({overall:.0f}%)")
 
-                downloaded.extend(_run_aria2_http(direct, raw_dir, bk_headers, out_name=out_nm, progress_cb=_bk_cb))
+                downloaded.extend(
+                    _download_bunkr_file(
+                        f_url,
+                        raw_dir,
+                        headers,
+                        bunkr_file_id=f_id,
+                        out_name=f_hint_name,
+                        progress_cb=_bk_cb,
+                        cancel_check=cancel_fn,
+                    )
+                )
         else:
             b_fid = str(config.get("bunkrFileId") or "").strip() or None
-            direct, ref, orig_name = resolve_bunkr_file(url, bunkr_file_id=b_fid)
-            bk_headers = {**headers, "Referer": ref}
-            downloaded = _run_aria2_http(direct, raw_dir, bk_headers, out_name=orig_name, progress_cb=progress_cb)
+            downloaded = _download_bunkr_file(
+                url,
+                raw_dir,
+                headers,
+                bunkr_file_id=b_fid,
+                progress_cb=progress_cb,
+                cancel_check=cancel_fn,
+            )
 
     elif source_type == "embed":
         downloaded = _download_embed_source(

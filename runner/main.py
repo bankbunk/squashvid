@@ -300,13 +300,6 @@ def run_inspect(job_id: str, client: WebhookClient) -> int:
             err = scrub_tracker_secrets(err)
         except Exception:
             pass
-        if seedbox_secrets:
-            try:
-                from seedbox_io import scrub_seedbox_secrets
-
-                err = scrub_seedbox_secrets(err, seedbox_secrets)
-            except Exception:
-                pass
         if is_public_repo():
             print(f"[inspect] failed ({exc.__class__.__name__}); details sent to dashboard.", flush=True)
         else:
