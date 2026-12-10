@@ -536,7 +536,12 @@ export function App() {
       j.config?.telegramRelay &&
       (j.config.telegramRelay.status === 'queued' || j.config.telegramRelay.status === 'running'),
   );
-  const hasLiveWork = stats.activeJobs > 0 || hasActiveRelay;
+  const hasActiveBunkrTransfer = jobs.some(
+    (j) =>
+      j.config?.bunkrTransfer &&
+      (j.config.bunkrTransfer.status === 'queued' || j.config.bunkrTransfer.status === 'running'),
+  );
+  const hasLiveWork = stats.activeJobs > 0 || hasActiveRelay || hasActiveBunkrTransfer;
 
   // Two-phase wake-up sync: fast D1 snapshot first so progress bars update immediately,
   // followed quietly by GitHub/Seedbox reconciliation when active jobs or relays exist.
@@ -921,6 +926,8 @@ export function App() {
       delete cleanCfg.telegramSentRecipients;
       delete cleanCfg.telegramDeliveredMsgs;
       delete cleanCfg.telegramRelay;
+      delete cleanCfg.bunkrTransfer;
+      delete cleanCfg.deferredRetry;
       delete cleanCfg.directRelay;
       delete cleanCfg.bunkrFileId;
       delete cleanCfg.skipEncodeRequested;
@@ -1209,6 +1216,7 @@ export function App() {
             onOpenSettings={() => setPage('settings')}
             runnerCores={runnerCores}
             isPrivateRepo={repoInfo?.isPrivate !== false}
+            privateFallbackAvailable={repoInfo?.privateFallbackAvailable ?? (repoInfo?.isPrivate !== false)}
             prefillUrl={prefillUrl}
             onPrefillConsumed={() => setPrefillUrl(null)}
             onDispatched={handleJobsDispatched}

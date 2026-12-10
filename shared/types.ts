@@ -219,6 +219,43 @@ export interface DeferredRetryState {
   cdnHost?: string | null;
 }
 
+export interface BunkrFallbackAsset {
+  assetId: number;
+  assetName: string;
+  displayName: string;
+  originalName?: string | null;
+  size: number;
+  partIndex: number;
+  partTotal: number;
+  inputSizeBytes?: number | null;
+  durationSec?: number | null;
+  skippedReencode?: number;
+  fallbackUrl?: string | null;
+  transferred?: boolean;
+}
+
+export interface BunkrTransferState {
+  status: 'waiting' | 'queued' | 'running' | 'completed' | 'failed';
+  repo: string;
+  releaseTag: string;
+  releaseId?: number | null;
+  assets: BunkrFallbackAsset[];
+  transferId?: string | null;
+  attempts: number;
+  maxAttempts: number;
+  nextCheckAt?: string | null;
+  stageLabel: string;
+  progressPct: number;
+  speedText?: string | null;
+  etaSec?: number | null;
+  ghRunId?: number | null;
+  ghRunUrl?: string | null;
+  error?: string | null;
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+}
+
 export interface EncoderConfig {
   // Video tab
   videoCodec: VideoCodec;
@@ -300,6 +337,7 @@ export interface EncoderConfig {
   telegramSentRecipients?: string[]; // Recipients who have already received all files of this job on Telegram
   telegramDeliveredMsgs?: TelegramDeliveredMessageRef[]; // Bot-owned chatId+messageIds for instant zero-runner copyMessages re-sends
   telegramRelay?: TelegramRelayState | null; // Live in-place Bunkr -> Telegram relay progress for completed jobs
+  bunkrTransfer?: BunkrTransferState | null; // Automatic private GitHub Release -> Bunkr transfer queue & progress
   directRelay?: boolean; // Direct passthrough send without FFmpeg encoding (e.g., Vault -> Telegram)
   bunkrFileId?: string; // Optional numeric Bunkr file ID (skips /f/<slug> lookup)
   sourceUrls?: string[]; // Ordered multi-volume split-archive part URLs handled together on 1 runner

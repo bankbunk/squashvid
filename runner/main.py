@@ -11,7 +11,10 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.parse
 from typing import Any
+
+import requests
 
 # Ensure sibling imports work regardless of CWD
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -240,33 +243,322 @@ def _build_disambiguated_names(paths: list[str], raw_root: str | None) -> dict[s
     return out
 
 
+def _resolve_fallback_github_target(preferred_repo: str | None = None) -> tuple[str, str] | None:
+    """Resolve a PRIVATE GitHub repo + token safe for temporary fallback Release storage."""
+    media_repo = (os.environ.get("MEDIA_GITHUB_REPO") or "").strip()
+    media_token = (os.environ.get("MEDIA_GITHUB_TOKEN") or "").strip()
+    main_repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    main_token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    want = (preferred_repo or "").strip()
+
+    if want:
+        if media_repo and want.lower() == media_repo.lower() and media_token:
+            return media_repo, media_token
+        if main_repo and want.lower() == main_repo.lower() and main_token and not is_public_repo():
+            return main_repo, main_token
+        if media_token:
+            return want, media_token
+        if main_token and not is_public_repo():
+            return want, main_token
+        return None
+
+    # Prefer dedicated private media cache repo (works even when the runner repo is public 4-core!)
+    if media_repo and media_token:
+        return media_repo, media_token
+    if main_repo and main_token and not is_public_repo():
+        return main_repo, main_token
+    return None
+
+
+def _gh_release_headers(token: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    h = {
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "squash-runner/1.0",
+    }
+    if extra:
+        h.update(extra)
+    return h
+
+
+def _sanitize_release_asset_name(display_name: str, prefix: str = "") -> str:
+    base = os.path.basename(display_name or "video.mp4").strip()
+    stem, ext = os.path.splitext(base)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-") or "video"
+    safe_ext = re.sub(r"[^A-Za-z0-9.]+", "", ext)[:12] or ".mp4"
+    pref = re.sub(r"[^A-Za-z0-9_-]+", "", prefix)
+    head = f"{pref}_" if pref else ""
+    max_stem = max(12, 110 - len(head) - len(safe_ext))
+    return f"{head}{safe_stem[:max_stem]}{safe_ext}"
+
+
+def _ensure_github_release(
+    repo: str,
+    token: str,
+    tag: str,
+    title: str,
+    job_id: str,
+) -> tuple[int, str]:
+    """Get or create a GitHub Release by tag via REST API; returns (release_id, upload_url_base)."""
+    base = f"https://api.github.com/repos/{repo}"
+    hdrs = _gh_release_headers(token)
+
+    def _extract(data: dict[str, Any]) -> tuple[int, str]:
+        rid = int(data["id"])
+        raw_up = str(data.get("upload_url") or "")
+        up_base = raw_up.split("{", 1)[0] or f"https://uploads.github.com/repos/{repo}/releases/{rid}/assets"
+        return rid, up_base
+
+    last_err = ""
+    for attempt in range(1, 5):
+        try:
+            r_get = requests.get(f"{base}/releases/tags/{urllib.parse.quote(tag, safe='')}", headers=hdrs, timeout=20)
+            if r_get.status_code == 200:
+                return _extract(r_get.json())
+            if r_get.status_code != 404:
+                last_err = f"GET tag HTTP {r_get.status_code}"
+                if r_get.status_code >= 500 or r_get.status_code in (408, 429):
+                    time.sleep(min(6.0, 1.2 * attempt))
+                    continue
+
+            r_post = requests.post(
+                f"{base}/releases",
+                headers=hdrs,
+                json={
+                    "tag_name": tag,
+                    "name": f"Fallback: {title[:90]}",
+                    "body": (
+                        f"Temporary private fallback for job {job_id} while Bunkr was unavailable. "
+                        "Auto-transfers to Bunkr and deletes itself once Bunkr recovers."
+                    ),
+                    "draft": False,
+                    "prerelease": False,
+                },
+                timeout=25,
+            )
+            if r_post.status_code in (200, 201):
+                return _extract(r_post.json())
+            if r_post.status_code == 422:
+                # Already exists race — re-fetch by tag
+                r_again = requests.get(
+                    f"{base}/releases/tags/{urllib.parse.quote(tag, safe='')}",
+                    headers=hdrs,
+                    timeout=20,
+                )
+                if r_again.status_code == 200:
+                    return _extract(r_again.json())
+            last_err = f"POST release HTTP {r_post.status_code}: {r_post.text[:180]}"
+        except requests.RequestException as exc:
+            last_err = str(exc)
+        time.sleep(min(8.0, 1.5 * attempt))
+    raise RuntimeError(f"Failed to prepare private GitHub Release ({last_err})")
+
+
 def _upload_to_github_release(
     file_paths: list[str],
     job_id: str,
     title: str,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Private-repo fallback: upload finished file(s) to a temporary GitHub Release."""
-    tag = f"fallback-{job_id}"
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
-    gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
-    env = {**os.environ, "GH_TOKEN": gh_token}
+    *,
+    display_names: list[str] | None = None,
+    idx_prefix: str = "",
+) -> tuple[str, str, int, list[dict[str, Any]]]:
+    """Private-repo fallback: stream finished file(s) to a temporary private GitHub Release."""
+    target = _resolve_fallback_github_target()
+    if not target:
+        raise RuntimeError("No private GitHub fallback repository is configured.")
+    repo, gh_token = target
+    mask_value(gh_token)
+    mask_value(repo)
 
-    subprocess.run(
-        [
-            "gh", "release", "create", tag,
-            "--title", f"Fallback: {title[:100]}",
-            "--notes", f"Temporary fallback delivery for job {job_id} (Bunkr unavailable). Delete from Squash UI after downloading.",
-        ],
-        env=env,
-        check=False,
-    )
+    tag = f"fallback-{job_id}"
+    release_id, upload_base = _ensure_github_release(repo, gh_token, tag, title, job_id)
     uploaded: list[dict[str, Any]] = []
-    for p in file_paths:
-        name = os.path.basename(p)
-        subprocess.run(["gh", "release", "upload", tag, p, "--clobber"], env=env, check=True)
-        dl_url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
-        uploaded.append({"url": dl_url, "name": name, "size": os.path.getsize(p)})
-    return tag, uploaded
+
+    for i, p in enumerate(file_paths):
+        f_size = os.path.getsize(p)
+        if f_size > 2_000_000_000:
+            raise RuntimeError(f"Fallback file exceeds GitHub Release 2 GB asset limit ({f_size} bytes).")
+        disp_name = (
+            display_names[i]
+            if (display_names and i < len(display_names) and display_names[i])
+            else os.path.basename(p)
+        )
+        base_asset = _sanitize_release_asset_name(disp_name, prefix=idx_prefix or f"f{i + 1}")
+        last_err = ""
+        asset_data: dict[str, Any] | None = None
+        for attempt in range(1, 5):
+            cand_name = (
+                base_asset
+                if attempt == 1
+                else f"{os.path.splitext(base_asset)[0]}_r{attempt}{os.path.splitext(base_asset)[1]}"
+            )
+            up_url = f"{upload_base}?name={urllib.parse.quote(cand_name, safe='')}"
+            try:
+                with open(p, "rb") as fh:
+                    resp = requests.post(
+                        up_url,
+                        headers=_gh_release_headers(
+                            gh_token,
+                            {
+                                "Content-Type": "application/octet-stream",
+                                "Content-Length": str(f_size),
+                            },
+                        ),
+                        data=fh,
+                        timeout=(30, 900),
+                    )
+                if resp.status_code in (200, 201):
+                    asset_data = resp.json()
+                    break
+                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                if resp.status_code in (422, 408, 429) or resp.status_code >= 500:
+                    time.sleep(min(8.0, 1.5 * attempt))
+                    continue
+                break
+            except requests.RequestException as exc:
+                last_err = str(exc)
+                time.sleep(min(8.0, 1.5 * attempt))
+        if not asset_data or not asset_data.get("id"):
+            raise RuntimeError(f"Private GitHub Release asset upload failed ({last_err})")
+        dl_url = str(asset_data.get("browser_download_url") or f"https://github.com/{repo}/releases/download/{tag}/{asset_data.get('name') or base_asset}")
+        uploaded.append({
+            "url": dl_url,
+            "name": disp_name,
+            "asset_id": int(asset_data["id"]),
+            "asset_name": str(asset_data.get("name") or base_asset),
+            "size": f_size,
+        })
+    return tag, repo, release_id, uploaded
+
+
+def _download_github_release_asset(
+    repo: str,
+    token: str,
+    asset_id: int,
+    dest_path: str,
+    progress_cb: Any = None,
+    cancel_check: Any = None,
+) -> int:
+    """Download a private GitHub Release asset safely via API redirect without leaking auth headers."""
+    api_url = f"https://api.github.com/repos/{repo}/releases/assets/{int(asset_id)}"
+    last_err = ""
+    for attempt in range(1, 5):
+        if cancel_check:
+            cancel_check()
+        try:
+            r_meta = requests.get(
+                api_url,
+                headers=_gh_release_headers(token, {"Accept": "application/octet-stream"}),
+                allow_redirects=False,
+                timeout=30,
+            )
+            if r_meta.status_code in (301, 302, 303, 307, 308) and r_meta.headers.get("Location"):
+                signed_url = r_meta.headers["Location"]
+                dl_resp = requests.get(signed_url, stream=True, timeout=(30, 120))
+            elif r_meta.status_code == 200:
+                dl_resp = r_meta
+            else:
+                last_err = f"Asset API HTTP {r_meta.status_code}"
+                if r_meta.status_code == 404:
+                    raise RuntimeError(f"GitHub Release asset {asset_id} not found (already deleted?)")
+                time.sleep(min(8.0, 1.5 * attempt))
+                continue
+
+            with dl_resp:
+                if dl_resp.status_code != 200:
+                    last_err = f"Asset stream HTTP {dl_resp.status_code}"
+                    time.sleep(min(8.0, 1.5 * attempt))
+                    continue
+                total = int(dl_resp.headers.get("Content-Length") or 0)
+                written = 0
+                t0 = time.monotonic()
+                last_cb = 0.0
+                with open(dest_path, "wb") as out_f:
+                    for chunk in dl_resp.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        if cancel_check:
+                            cancel_check()
+                        out_f.write(chunk)
+                        written += len(chunk)
+                        now = time.monotonic()
+                        if progress_cb and (now - last_cb >= 1.5 or (total > 0 and written >= total)):
+                            last_cb = now
+                            mbps = (written / max(0.2, now - t0)) / 1_000_000
+                            progress_cb(written, total, mbps)
+                if total > 0 and written < total:
+                    last_err = f"Incomplete download ({written}/{total} bytes)"
+                    time.sleep(min(8.0, 1.5 * attempt))
+                    continue
+                return written
+        except JobCancelledError:
+            raise
+        except requests.RequestException as exc:
+            last_err = str(exc)
+            time.sleep(min(8.0, 1.5 * attempt))
+    raise RuntimeError(f"Failed downloading fallback asset {asset_id}: {last_err}")
+
+
+def _delete_github_release_asset(repo: str, token: str, asset_id: int) -> bool:
+    url = f"https://api.github.com/repos/{repo}/releases/assets/{int(asset_id)}"
+    hdrs = _gh_release_headers(token)
+    for attempt in range(1, 4):
+        try:
+            r = requests.delete(url, headers=hdrs, timeout=20)
+            if r.status_code in (204, 404, 200):
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(1.0 * attempt)
+    return False
+
+
+def _delete_github_release_and_tag(
+    repo: str,
+    token: str,
+    tag: str,
+    release_id: int | None = None,
+) -> bool:
+    """Remove the temporary fallback Release AND its Git tag ref from GitHub."""
+    base = f"https://api.github.com/repos/{repo}"
+    hdrs = _gh_release_headers(token)
+    rid = release_id
+    if not rid:
+        try:
+            r_get = requests.get(f"{base}/releases/tags/{urllib.parse.quote(tag, safe='')}", headers=hdrs, timeout=20)
+            if r_get.status_code == 200:
+                rid = int(r_get.json().get("id") or 0) or None
+        except requests.RequestException:
+            rid = None
+
+    rel_ok = rid is None
+    if rid:
+        for attempt in range(1, 4):
+            try:
+                r_del = requests.delete(f"{base}/releases/{rid}", headers=hdrs, timeout=20)
+                if r_del.status_code in (204, 404, 200):
+                    rel_ok = True
+                    break
+            except requests.RequestException:
+                pass
+            time.sleep(1.2 * attempt)
+
+    tag_ok = False
+    for attempt in range(1, 4):
+        try:
+            r_ref = requests.delete(
+                f"{base}/git/refs/tags/{urllib.parse.quote(tag, safe='')}",
+                headers=hdrs,
+                timeout=20,
+            )
+            if r_ref.status_code in (204, 404, 422, 200):
+                tag_ok = True
+                break
+        except requests.RequestException:
+            pass
+        time.sleep(1.2 * attempt)
+    return rel_ok and tag_ok
 
 
 def run_inspect(job_id: str, client: WebhookClient) -> int:
@@ -535,6 +827,195 @@ def run_relay_to_telegram(
     return 0
 
 
+def run_transfer_fallback_to_bunkr(
+    job_id: str,
+    payload: dict[str, Any],
+    client: WebhookClient,
+    work_dir: str,
+    started_at: float,
+) -> int:
+    """Zero-reencode transfer: pull fallback asset(s) from private GitHub Release, upload to Bunkr, delete Release."""
+    bunkr_token = (os.environ.get("BUNKR_TOKEN") or "").strip()
+    if not bunkr_token:
+        raise RuntimeError("BUNKR_TOKEN secret is not configured in GitHub Actions.")
+    bunkr = BunkrClient(bunkr_token)
+
+    repo = str(payload.get("repo") or "").strip()
+    release_tag = str(payload.get("release_tag") or "").strip()
+    release_id_raw = payload.get("release_id")
+    release_id = int(release_id_raw) if isinstance(release_id_raw, (int, float)) and int(release_id_raw) > 0 else None
+    raw_assets = payload.get("assets") or []
+    assets: list[dict[str, Any]] = [a for a in raw_assets if isinstance(a, dict) and int(a.get("assetId") or 0) > 0]
+    if not release_tag or not assets:
+        raise RuntimeError("Fallback transfer payload has no release assets to move.")
+
+    target = _resolve_fallback_github_target(repo or None)
+    if not target:
+        raise RuntimeError("Private GitHub fallback token is missing in runner environment.")
+    target_repo, gh_token = target
+    mask_value(gh_token)
+    mask_value(target_repo)
+    mask_value(release_tag)
+
+    album_id: str | None = str(payload.get("album_id") or "").strip() or None
+    album_name: str | None = str(payload.get("album_name") or "").strip() or None
+    album_url: str | None = str(payload.get("album_url") or "").strip() or None
+    album_public: bool = bool(payload.get("album_public", False))
+    chunk_mb: int = int(payload.get("bunkr_chunk_mb") or 50)
+    custom_name: str = str(payload.get("custom_name") or "").strip()
+    job_title: str = str(payload.get("title") or "Video").strip()
+    mask_value(album_name)
+    mask_value(album_url)
+    mask_value(custom_name)
+    mask_value(job_title)
+    for a in assets:
+        mask_path(a.get("displayName"))
+        mask_path(a.get("assetName"))
+        mask_path(a.get("originalName"))
+
+    client.progress("preflight", "Checking Bunkr health & storage node...", 5.0, force=True)
+    bunkr.check_health()
+    bunkr.get_upload_node()
+
+    # Create deferred New Album now that Bunkr is online (if user chose New Album while Bunkr was down)
+    if not album_id and album_name:
+        try:
+            created = bunkr.create_album(album_name, public=album_public)
+            if created.get("id"):
+                album_id = str(created["id"])
+            if created.get("identifier"):
+                album_url = f"https://bunkr.cr/a/{created['identifier']}"
+                mask_value(album_url)
+        except Exception as alb_exc:
+            log_info(f"[bunkr-transfer] deferred album creation skipped ({alb_exc})")
+
+    total_assets = len(assets)
+    transferred: list[dict[str, Any]] = []
+    transfer_err: str | None = None
+
+    for i, item in enumerate(assets, start=1):
+        client.check_cancelled()
+        asset_id = int(item["assetId"])
+        disp_name = str(item.get("displayName") or item.get("assetName") or f"video_{i}.mp4")
+        if custom_name and total_assets == 1:
+            disp_name = _apply_live_custom_name(
+                disp_name,
+                custom_name,
+                i,
+                total_assets,
+                int(item.get("partIndex") or 1),
+                int(item.get("partTotal") or 1),
+            )
+        disp_name = sanitize_filename(disp_name)
+        mask_path(disp_name)
+
+        dl_dir = os.path.join(work_dir, f"tr_{i}")
+        os.makedirs(dl_dir, exist_ok=True)
+        local_path = os.path.join(dl_dir, _sanitize_release_asset_name(disp_name, prefix=f"t{i}"))
+
+        base_pct = 8.0 + ((i - 1) / total_assets) * 86.0
+        span_pct = 86.0 / total_assets
+        lbl_suf = f" {i}/{total_assets}" if total_assets > 1 else ""
+
+        def _dl_cb(done_b: int, tot_b: int, mbps: float) -> None:
+            frac = (done_b / tot_b) if tot_b > 0 else 0.0
+            eta_s = int((tot_b - done_b) / max(1.0, mbps * 1_000_000)) if (tot_b > 0 and mbps > 0.05) else None
+            client.progress(
+                "downloading",
+                f"Pulling from private cache{lbl_suf} ({frac * 100:.0f}%)",
+                base_pct + frac * (span_pct * 0.35),
+                speed_text=f"{mbps:.1f} MB/s" if mbps > 0 else None,
+                eta_sec=eta_s,
+            )
+
+        def _up_cb(done_b: int, tot_b: int, _c_idx: int, _c_tot: int, mbps: float) -> None:
+            frac = (done_b / tot_b) if tot_b > 0 else 0.0
+            eta_s = int((tot_b - done_b) / max(1.0, mbps * 1_000_000)) if (tot_b > 0 and mbps > 0.05) else None
+            client.progress(
+                "uploading",
+                f"Uploading to Bunkr{lbl_suf} ({frac * 100:.0f}%)",
+                base_pct + span_pct * (0.35 + frac * 0.65),
+                speed_text=f"{mbps:.1f} MB/s" if mbps > 0 else None,
+                eta_sec=eta_s,
+            )
+
+        try:
+            client.progress("downloading", f"Pulling from private cache{lbl_suf}...", base_pct, force=True)
+            written = _download_github_release_asset(
+                target_repo,
+                gh_token,
+                asset_id,
+                local_path,
+                progress_cb=_dl_cb,
+                cancel_check=client.check_cancelled,
+            )
+            client.progress("uploading", f"Uploading to Bunkr{lbl_suf}...", base_pct + span_pct * 0.35, force=True)
+            up_res = bunkr.upload_file(
+                local_path,
+                album_id=album_id,
+                chunk_mb=chunk_mb,
+                display_name=disp_name,
+                progress_cb=_up_cb,
+            )
+            mask_url(up_res.get("url"))
+            transferred.append({
+                "asset_id": asset_id,
+                "fallback_url": item.get("fallbackUrl"),
+                "file_name": up_res["name"],
+                "original_name": item.get("originalName") or disp_name,
+                "output_size_bytes": int(item.get("size") or written),
+                "input_size_bytes": item.get("inputSizeBytes"),
+                "duration_sec": item.get("durationSec"),
+                "url": up_res["url"],
+                "album_url": album_url,
+                "part_index": int(item.get("partIndex") or 1),
+                "part_total": int(item.get("partTotal") or 1),
+                "skipped_reencode": int(item.get("skippedReencode") or 0),
+            })
+            # If this is a multi-asset transfer, delete each confirmed asset right away so partial runs never duplicate
+            if total_assets > 1:
+                _delete_github_release_asset(target_repo, gh_token, asset_id)
+        except JobCancelledError:
+            raise
+        except Exception as exc:
+            transfer_err = str(exc).strip() or exc.__class__.__name__
+            break
+        finally:
+            shutil.rmtree(dl_dir, ignore_errors=True)
+
+    all_done = len(transferred) == total_assets and transfer_err is None
+    release_deleted = False
+    if all_done:
+        client.progress("uploading", "Removing temporary GitHub Release...", 97.0, force=True)
+        release_deleted = _delete_github_release_and_tag(target_repo, gh_token, release_tag, release_id)
+        client.complete({
+            "status": "completed",
+            "stage_label": f"Transferred {total_assets} file{'s' if total_assets != 1 else ''} to Bunkr",
+            "progress_pct": 100.0,
+            "transferred_files": transferred,
+            "release_deleted": release_deleted,
+            "album_id": album_id,
+            "album_name": album_name,
+            "album_url": album_url,
+            "gh_duration_sec": int(time.monotonic() - started_at),
+        })
+        return 0
+
+    client.complete({
+        "status": "failed",
+        "stage_label": "Bunkr transfer paused (will retry)",
+        "progress_pct": round((len(transferred) / max(1, total_assets)) * 100.0, 1),
+        "transferred_files": transferred,
+        "release_deleted": False,
+        "album_id": album_id,
+        "album_name": album_name,
+        "album_url": album_url,
+        "gh_duration_sec": int(time.monotonic() - started_at),
+        "error_message": (transfer_err or "Bunkr upload failed during fallback transfer")[:600],
+    })
+    return 1
+
+
 def run_compress(job_id: str, client: WebhookClient) -> int:
     started_at = time.monotonic()
     cores = os.cpu_count() or 2
@@ -556,6 +1037,8 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         payload = client.fetch_job_payload(kind="job")
         if payload.get("relay_mode"):
             return run_relay_to_telegram(job_id, payload, client, work_dir, started_at)
+        if payload.get("bunkr_transfer_mode"):
+            return run_transfer_fallback_to_bunkr(job_id, payload, client, work_dir, started_at)
         url = (payload.get("source_url") or "").strip()
         config: dict[str, Any] = payload.get("config") or {}
         cookies_text: str | None = payload.get("cookies")
@@ -638,10 +1121,10 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             print(f"[job] id={job_id} type={source_type} delivery={delivery} cores={cores}", flush=True)
 
         # 1. Pre-flight destination checks BEFORE spending time downloading & encoding
-        repo_is_private = not is_public_repo()
-        fallback_allowed = bool(config.get("fallbackToRelease", True)) and repo_is_private
-        if bool(config.get("fallbackToRelease", True)) and not repo_is_private:
-            log_info("[security] repo is public; GitHub Release fallback disabled automatically.")
+        fallback_target = _resolve_fallback_github_target()
+        fallback_allowed = bool(config.get("fallbackToRelease", True)) and (fallback_target is not None)
+        if bool(config.get("fallbackToRelease", True)) and fallback_target is None:
+            log_info("[security] repo is public and MEDIA_GITHUB_REPO is not set; GitHub Release fallback disabled.")
         if wants_telegram:
             check_telegram_upload_ready(tg_meta, telegram_recipients)
         if wants_bunkr:
@@ -774,6 +1257,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         used_destination = delivery
         telegram_delivered_count = 0
         release_tag: str | None = None
+        fallback_repo: str | None = None
+        fallback_release_id: int | None = None
+        fallback_assets: list[dict[str, Any]] = []
         custom_name = (config.get("customName") or "").strip()
         initial_custom_name = custom_name
         live_renamed_name: str | None = None
@@ -1021,6 +1507,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             nonlocal disk_cleaned, total_input_bytes, total_output_bytes, total_duration_sec
             nonlocal first_input_info, first_output_info, first_probe_est
             nonlocal used_destination, telegram_delivered_count, release_tag, album_id, album_name, album_url
+            nonlocal fallback_repo, fallback_release_id, bunkr_online, bunkr_max_bytes
             nonlocal delivery, wants_bunkr, wants_telegram, telegram_recipients
             nonlocal custom_name, job_title, live_renamed_name
             nonlocal global_item_counter
@@ -1604,6 +2091,17 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                     bunkr_file_url: str | None = None
 
                     if wants_bunkr:
+                        # If Bunkr failed preflight earlier, re-check once right before upload — it often recovers during long encodes!
+                        if not bunkr_online and bunkr is not None:
+                            try:
+                                bunkr.check_health()
+                                bunkr.get_upload_node()
+                                bunkr_max_bytes = bunkr.max_size_bytes
+                                bunkr_online = True
+                                log_info("[bunkr] recovered before upload — uploading directly to Bunkr!")
+                            except Exception:
+                                bunkr_online = False
+
                         if bunkr_online and bunkr is not None:
                             try:
                                 up_result = bunkr.upload_file(
@@ -1616,18 +2114,56 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                                 bunkr_file_url = up_result["url"]
                             except Exception as exc:
                                 if fallback_allowed:
-                                    warnings.append(f"Bunkr upload failed ({exc}); fell back to private GitHub Release.")
+                                    warnings.append(f"Bunkr upload failed ({exc}); saved to private GitHub Release for auto-transfer.")
                                     dest_used = "github_release"
                                     used_destination = "github_release"
-                                    release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
+                                    release_tag, fallback_repo, fallback_release_id, rel_items = _upload_to_github_release(
+                                        [up_path],
+                                        job_id,
+                                        job_title,
+                                        display_names=[up_name],
+                                        idx_prefix=f"i{idx:02d}_p{p_idx:02d}",
+                                    )
                                     up_result = rel_items[0]
+                                    fallback_assets.append({
+                                        "assetId": up_result["asset_id"],
+                                        "assetName": up_result["asset_name"],
+                                        "displayName": up_name,
+                                        "originalName": orig_name,
+                                        "size": up_size,
+                                        "partIndex": p_idx,
+                                        "partTotal": part_total,
+                                        "inputSizeBytes": in_size if p_idx == 1 else None,
+                                        "durationSec": round(item_dur, 2) if item_dur > 0 else None,
+                                        "skippedReencode": 1 if skipped_reencode else 0,
+                                        "fallbackUrl": up_result["url"],
+                                    })
                                 else:
                                     raise
                         else:
                             dest_used = "github_release"
                             used_destination = "github_release"
-                            release_tag, rel_items = _upload_to_github_release([up_path], job_id, job_title)
+                            release_tag, fallback_repo, fallback_release_id, rel_items = _upload_to_github_release(
+                                [up_path],
+                                job_id,
+                                job_title,
+                                display_names=[up_name],
+                                idx_prefix=f"i{idx:02d}_p{p_idx:02d}",
+                            )
                             up_result = rel_items[0]
+                            fallback_assets.append({
+                                "assetId": up_result["asset_id"],
+                                "assetName": up_result["asset_name"],
+                                "displayName": up_name,
+                                "originalName": orig_name,
+                                "size": up_size,
+                                "partIndex": p_idx,
+                                "partTotal": part_total,
+                                "inputSizeBytes": in_size if p_idx == 1 else None,
+                                "durationSec": round(item_dur, 2) if item_dur > 0 else None,
+                                "skippedReencode": 1 if skipped_reencode else 0,
+                                "fallbackUrl": up_result["url"],
+                            })
 
                         # Re-sync right after Bunkr upload so mid-upload "Send to Telegram" or live rename runs immediately off local disk!
                         _sync_live_destination(force=True)
@@ -2102,6 +2638,16 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             "telegram_delivered_msgs": telegram_delivered_msgs,
             "delivered_recipients": sorted(delivered_recipients_set),
             "release_tag": release_tag,
+            "fallback_release": (
+                {
+                    "repo": fallback_repo,
+                    "release_tag": release_tag,
+                    "release_id": fallback_release_id,
+                    "assets": fallback_assets,
+                }
+                if fallback_assets and release_tag
+                else None
+            ),
             "album_id": album_id,
             "album_name": album_name,
             "album_url": album_url,

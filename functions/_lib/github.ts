@@ -183,21 +183,108 @@ export async function deleteWorkflowRun(env: Env, runId: number): Promise<{ ok: 
   return { ok: res.status === 204 || res.status === 404 || res.ok, status: res.status };
 }
 
-export async function deleteReleaseByTag(env: Env, tag: string): Promise<void> {
-  const getRes = await fetch(`${repoBase(env)}/releases/tags/${encodeURIComponent(tag)}`, {
-    headers: ghHeaders(env),
-  });
-  if (getRes.ok) {
-    const rel = (await getRes.json()) as { id: number };
-    await fetch(`${repoBase(env)}/releases/${rel.id}`, {
-      method: 'DELETE',
-      headers: ghHeaders(env),
-    });
+function ghHeadersForToken(token: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token.trim()}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'squash-cf-pages/1.0',
+    'Content-Type': 'application/json',
+  };
+}
+
+function resolveReleaseRepoAuth(
+  env: Env,
+  targetRepo?: string | null,
+): Array<{ repo: string; token: string }> {
+  const mainRepo = `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`;
+  const mainToken = (env.GITHUB_TOKEN || '').trim();
+  const mediaRepo = (env.MEDIA_GITHUB_REPO || '').trim();
+  const mediaToken = (env.MEDIA_GITHUB_TOKEN || '').trim();
+  const desired = (targetRepo || '').trim();
+
+  const out: Array<{ repo: string; token: string }> = [];
+  const push = (repo: string, token: string) => {
+    if (!repo || !token) return;
+    if (!out.some((x) => x.repo.toLowerCase() === repo.toLowerCase())) {
+      out.push({ repo, token });
+    }
+  };
+
+  if (desired) {
+    if (mediaRepo && desired.toLowerCase() === mediaRepo.toLowerCase() && mediaToken) {
+      push(mediaRepo, mediaToken);
+    } else if (desired.toLowerCase() === mainRepo.toLowerCase() && mainToken) {
+      push(mainRepo, mainToken);
+    } else {
+      // Unknown custom repo — try mediaToken first, then mainToken
+      if (mediaToken) push(desired, mediaToken);
+      if (mainToken) push(desired, mainToken);
+    }
+    return out;
   }
-  await fetch(`${repoBase(env)}/git/refs/tags/${encodeURIComponent(tag)}`, {
-    method: 'DELETE',
-    headers: ghHeaders(env),
-  });
+
+  // No explicit targetRepo: check private media cache repo first, then main repo
+  if (mediaRepo && mediaToken) push(mediaRepo, mediaToken);
+  if (mainRepo && mainToken) push(mainRepo, mainToken);
+  return out;
+}
+
+export async function deleteReleaseAssetById(
+  env: Env,
+  assetId: number,
+  targetRepo?: string | null,
+): Promise<boolean> {
+  const targets = resolveReleaseRepoAuth(env, targetRepo);
+  for (const { repo, token } of targets) {
+    const res = await fetch(`https://api.github.com/repos/${repo}/releases/assets/${assetId}`, {
+      method: 'DELETE',
+      headers: ghHeadersForToken(token),
+    }).catch(() => null);
+    if (res && (res.status === 204 || res.status === 404 || res.ok)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function deleteReleaseByTag(
+  env: Env,
+  tag: string,
+  targetRepo?: string | null,
+): Promise<boolean> {
+  const cleanTag = String(tag || '').trim();
+  if (!cleanTag) return false;
+  const targets = resolveReleaseRepoAuth(env, targetRepo);
+  let deletedAny = false;
+  for (const { repo, token } of targets) {
+    const headers = ghHeadersForToken(token);
+    const base = `https://api.github.com/repos/${repo}`;
+    const getRes = await fetch(`${base}/releases/tags/${encodeURIComponent(cleanTag)}`, {
+      headers,
+    }).catch(() => null);
+    if (getRes?.ok) {
+      const rel = (await getRes.json().catch(() => null)) as { id?: number } | null;
+      if (rel?.id) {
+        const delRel = await fetch(`${base}/releases/${rel.id}`, {
+          method: 'DELETE',
+          headers,
+        }).catch(() => null);
+        if (delRel && (delRel.status === 204 || delRel.status === 404 || delRel.ok)) {
+          deletedAny = true;
+        }
+      }
+    }
+    const delRef = await fetch(`${base}/git/refs/tags/${encodeURIComponent(cleanTag)}`, {
+      method: 'DELETE',
+      headers,
+    }).catch(() => null);
+    if (delRef && (delRef.status === 204 || delRef.ok)) {
+      deletedAny = true;
+    }
+    if (deletedAny) return true;
+  }
+  return deletedAny;
 }
 
 export async function getRepoInfo(env: Env): Promise<{
@@ -205,9 +292,13 @@ export async function getRepoInfo(env: Env): Promise<{
   isPrivate: boolean;
   defaultBranch: string;
   runnerSpec: string;
+  privateFallbackAvailable: boolean;
+  fallbackRepo: string | null;
   ok: boolean;
   error?: string;
 }> {
+  const mediaRepo = (env.MEDIA_GITHUB_REPO || '').trim();
+  const hasMediaFallback = Boolean(mediaRepo && (env.MEDIA_GITHUB_TOKEN || '').trim());
   try {
     const res = await fetch(repoBase(env), { headers: ghHeaders(env) });
     if (!res.ok) {
@@ -216,16 +307,22 @@ export async function getRepoInfo(env: Env): Promise<{
         isPrivate: true,
         defaultBranch: env.GITHUB_BRANCH || 'main',
         runnerSpec: '2 vCPU · 8 GB RAM',
+        privateFallbackAvailable: hasMediaFallback,
+        fallbackRepo: hasMediaFallback ? mediaRepo : null,
         ok: false,
         error: `HTTP ${res.status}`,
       };
     }
     const r = (await res.json()) as { full_name: string; private: boolean; default_branch: string };
+    const isPrivate = Boolean(r.private);
+    const privateFallbackAvailable = hasMediaFallback || isPrivate;
     return {
       fullName: r.full_name,
-      isPrivate: Boolean(r.private),
+      isPrivate,
       defaultBranch: r.default_branch,
-      runnerSpec: r.private ? '2 vCPU · 8 GB RAM (Private)' : '4 vCPU · 16 GB RAM (Public)',
+      runnerSpec: isPrivate ? '2 vCPU · 8 GB RAM (Private)' : '4 vCPU · 16 GB RAM (Public)',
+      privateFallbackAvailable,
+      fallbackRepo: hasMediaFallback ? mediaRepo : isPrivate ? r.full_name : null,
       ok: true,
     };
   } catch (err) {
@@ -234,6 +331,8 @@ export async function getRepoInfo(env: Env): Promise<{
       isPrivate: true,
       defaultBranch: env.GITHUB_BRANCH || 'main',
       runnerSpec: '2 vCPU · 8 GB RAM',
+      privateFallbackAvailable: hasMediaFallback,
+      fallbackRepo: hasMediaFallback ? mediaRepo : null,
       ok: false,
       error: err instanceof Error ? err.message : 'GitHub unreachable',
     };

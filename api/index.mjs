@@ -1343,23 +1343,80 @@ async function deleteWorkflowRun(env, runId) {
   });
   return { ok: res.status === 204 || res.status === 404 || res.ok, status: res.status };
 }
-async function deleteReleaseByTag(env, tag) {
-  const getRes = await fetch(`${repoBase(env)}/releases/tags/${encodeURIComponent(tag)}`, {
-    headers: ghHeaders(env)
-  });
-  if (getRes.ok) {
-    const rel = await getRes.json();
-    await fetch(`${repoBase(env)}/releases/${rel.id}`, {
-      method: "DELETE",
-      headers: ghHeaders(env)
-    });
+function ghHeadersForToken(token) {
+  return {
+    Authorization: `Bearer ${token.trim()}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "squash-cf-pages/1.0",
+    "Content-Type": "application/json"
+  };
+}
+function resolveReleaseRepoAuth(env, targetRepo) {
+  const mainRepo = `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`;
+  const mainToken = (env.GITHUB_TOKEN || "").trim();
+  const mediaRepo = (env.MEDIA_GITHUB_REPO || "").trim();
+  const mediaToken = (env.MEDIA_GITHUB_TOKEN || "").trim();
+  const desired = (targetRepo || "").trim();
+  const out = [];
+  const push = (repo, token) => {
+    if (!repo || !token) return;
+    if (!out.some((x) => x.repo.toLowerCase() === repo.toLowerCase())) {
+      out.push({ repo, token });
+    }
+  };
+  if (desired) {
+    if (mediaRepo && desired.toLowerCase() === mediaRepo.toLowerCase() && mediaToken) {
+      push(mediaRepo, mediaToken);
+    } else if (desired.toLowerCase() === mainRepo.toLowerCase() && mainToken) {
+      push(mainRepo, mainToken);
+    } else {
+      if (mediaToken) push(desired, mediaToken);
+      if (mainToken) push(desired, mainToken);
+    }
+    return out;
   }
-  await fetch(`${repoBase(env)}/git/refs/tags/${encodeURIComponent(tag)}`, {
-    method: "DELETE",
-    headers: ghHeaders(env)
-  });
+  if (mediaRepo && mediaToken) push(mediaRepo, mediaToken);
+  if (mainRepo && mainToken) push(mainRepo, mainToken);
+  return out;
+}
+async function deleteReleaseByTag(env, tag, targetRepo) {
+  const cleanTag = String(tag || "").trim();
+  if (!cleanTag) return false;
+  const targets = resolveReleaseRepoAuth(env, targetRepo);
+  let deletedAny = false;
+  for (const { repo, token } of targets) {
+    const headers = ghHeadersForToken(token);
+    const base = `https://api.github.com/repos/${repo}`;
+    const getRes = await fetch(`${base}/releases/tags/${encodeURIComponent(cleanTag)}`, {
+      headers
+    }).catch(() => null);
+    if (getRes?.ok) {
+      const rel = await getRes.json().catch(() => null);
+      if (rel?.id) {
+        const delRel = await fetch(`${base}/releases/${rel.id}`, {
+          method: "DELETE",
+          headers
+        }).catch(() => null);
+        if (delRel && (delRel.status === 204 || delRel.status === 404 || delRel.ok)) {
+          deletedAny = true;
+        }
+      }
+    }
+    const delRef = await fetch(`${base}/git/refs/tags/${encodeURIComponent(cleanTag)}`, {
+      method: "DELETE",
+      headers
+    }).catch(() => null);
+    if (delRef && (delRef.status === 204 || delRef.ok)) {
+      deletedAny = true;
+    }
+    if (deletedAny) return true;
+  }
+  return deletedAny;
 }
 async function getRepoInfo(env) {
+  const mediaRepo = (env.MEDIA_GITHUB_REPO || "").trim();
+  const hasMediaFallback = Boolean(mediaRepo && (env.MEDIA_GITHUB_TOKEN || "").trim());
   try {
     const res = await fetch(repoBase(env), { headers: ghHeaders(env) });
     if (!res.ok) {
@@ -1368,16 +1425,22 @@ async function getRepoInfo(env) {
         isPrivate: true,
         defaultBranch: env.GITHUB_BRANCH || "main",
         runnerSpec: "2 vCPU \xB7 8 GB RAM",
+        privateFallbackAvailable: hasMediaFallback,
+        fallbackRepo: hasMediaFallback ? mediaRepo : null,
         ok: false,
         error: `HTTP ${res.status}`
       };
     }
     const r = await res.json();
+    const isPrivate = Boolean(r.private);
+    const privateFallbackAvailable = hasMediaFallback || isPrivate;
     return {
       fullName: r.full_name,
-      isPrivate: Boolean(r.private),
+      isPrivate,
       defaultBranch: r.default_branch,
-      runnerSpec: r.private ? "2 vCPU \xB7 8 GB RAM (Private)" : "4 vCPU \xB7 16 GB RAM (Public)",
+      runnerSpec: isPrivate ? "2 vCPU \xB7 8 GB RAM (Private)" : "4 vCPU \xB7 16 GB RAM (Public)",
+      privateFallbackAvailable,
+      fallbackRepo: hasMediaFallback ? mediaRepo : isPrivate ? r.full_name : null,
       ok: true
     };
   } catch (err) {
@@ -1386,6 +1449,8 @@ async function getRepoInfo(env) {
       isPrivate: true,
       defaultBranch: env.GITHUB_BRANCH || "main",
       runnerSpec: "2 vCPU \xB7 8 GB RAM",
+      privateFallbackAvailable: hasMediaFallback,
+      fallbackRepo: hasMediaFallback ? mediaRepo : null,
       ok: false,
       error: err instanceof Error ? err.message : "GitHub unreachable"
     };
@@ -8899,6 +8964,347 @@ async function triggerDeferredRetryNow(env, jobId) {
   }
 }
 
+// functions/_lib/bunkr-transfer.ts
+var MAX_BUNKR_TRANSFER_ATTEMPTS = 48;
+var POLL_COOLDOWN_MS2 = 25e3;
+var lastTransferPollMs = 0;
+function parseBunkrTransferParentId(id) {
+  const m = String(id || "").match(/^btr_([A-Za-z0-9_-]+)__[A-Za-z0-9_-]+$/);
+  return m ? m[1] : null;
+}
+function getTransferCheckIntervalMs(attempt) {
+  if (attempt <= 10) return 3 * 6e4;
+  if (attempt <= 24) return 10 * 6e4;
+  return 30 * 6e4;
+}
+function normalizeFallbackReleasePayload(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw;
+  const repo = String(o.repo || "").trim();
+  const releaseTag = String(o.release_tag || o.releaseTag || "").trim();
+  const ridNum = Number(o.release_id ?? o.releaseId ?? 0);
+  const releaseId = Number.isFinite(ridNum) && ridNum > 0 ? ridNum : null;
+  const rawAssets = Array.isArray(o.assets) ? o.assets : [];
+  const assets = [];
+  for (const item of rawAssets) {
+    if (!item || typeof item !== "object") continue;
+    const a = item;
+    const assetId = Number(a.assetId ?? a.asset_id ?? 0);
+    if (!Number.isFinite(assetId) || assetId <= 0) continue;
+    const displayName = String(a.displayName ?? a.display_name ?? a.assetName ?? "video.mp4").trim();
+    const assetName = String(a.assetName ?? a.asset_name ?? displayName).trim();
+    assets.push({
+      assetId,
+      assetName,
+      displayName,
+      originalName: a.originalName ? String(a.originalName) : null,
+      size: Math.max(0, Number(a.size || 0)),
+      partIndex: Math.max(1, Number(a.partIndex ?? a.part_index ?? 1)),
+      partTotal: Math.max(1, Number(a.partTotal ?? a.part_total ?? 1)),
+      inputSizeBytes: typeof a.inputSizeBytes === "number" ? a.inputSizeBytes : null,
+      durationSec: typeof a.durationSec === "number" ? a.durationSec : null,
+      skippedReencode: Number(a.skippedReencode ?? a.skipped_reencode ?? 0),
+      fallbackUrl: a.fallbackUrl ? String(a.fallbackUrl) : null,
+      transferred: Boolean(a.transferred)
+    });
+  }
+  if (!repo || !releaseTag || assets.length === 0) return null;
+  return { repo, releaseTag, releaseId, assets };
+}
+function createInitialBunkrTransferState(info, nowMs = Date.now()) {
+  const ts = new Date(nowMs).toISOString();
+  const nextAt = new Date(nowMs + 2 * 6e4).toISOString();
+  return {
+    status: "waiting",
+    repo: info.repo,
+    releaseTag: info.releaseTag,
+    releaseId: info.releaseId,
+    assets: info.assets,
+    transferId: null,
+    attempts: 0,
+    maxAttempts: MAX_BUNKR_TRANSFER_ATTEMPTS,
+    nextCheckAt: nextAt,
+    stageLabel: "Saved to private GitHub Release \xB7 waiting for Bunkr",
+    progressPct: 0,
+    speedText: null,
+    etaSec: null,
+    ghRunId: null,
+    ghRunUrl: null,
+    error: null,
+    startedAt: ts,
+    updatedAt: ts,
+    completedAt: null
+  };
+}
+async function dispatchBunkrTransferForJob(env, row, cfg, bt, opts = {}) {
+  const pendingAssets = (bt.assets || []).filter((a) => !a.transferred && a.assetId > 0);
+  const ts = nowIso();
+  if (pendingAssets.length === 0) {
+    if (bt.releaseTag) {
+      await deleteReleaseByTag(env, bt.releaseTag, bt.repo).catch(() => {
+      });
+    }
+    const doneCfg = {
+      ...cfg,
+      bunkrTransfer: {
+        ...bt,
+        status: "completed",
+        stageLabel: "Transferred to Bunkr",
+        progressPct: 100,
+        nextCheckAt: null,
+        error: null,
+        updatedAt: ts,
+        completedAt: ts
+      }
+    };
+    const hasTg = Array.isArray(cfg.telegramSentRecipients) && cfg.telegramSentRecipients.length > 0;
+    await env.DB.prepare(
+      `UPDATE jobs SET destination = ?, release_tag = NULL, config_json = ?, updated_at = ? WHERE id = ?`
+    ).bind(hasTg ? "both" : "bunkr", JSON.stringify(doneCfg), ts, row.id).run();
+    return { ok: true };
+  }
+  const transferId = `btr_${row.id}__${randomId("").slice(0, 8)}`;
+  const chunkMb = opts.bunkrChunkMb || (await getAppSettings(env)).bunkrChunkMb || 50;
+  const nextBt = {
+    ...bt,
+    status: "queued",
+    transferId,
+    nextCheckAt: null,
+    stageLabel: opts.manual ? "Starting Bunkr transfer..." : "Bunkr online \u2014 starting transfer...",
+    progressPct: 0,
+    speedText: null,
+    etaSec: null,
+    ghRunId: null,
+    ghRunUrl: null,
+    error: null,
+    updatedAt: ts
+  };
+  const nextCfg = { ...cfg, bunkrTransfer: nextBt };
+  const claim = await env.DB.prepare(
+    `UPDATE jobs
+     SET config_json = ?, updated_at = ?
+     WHERE id = ?
+       AND status = 'completed'
+       AND release_tag IS NOT NULL
+       AND INSTR(config_json, '"bunkrTransfer"') > 0
+       AND (INSTR(config_json, '"status":"waiting"') > 0 OR INSTR(config_json, '"status":"failed"') > 0)`
+  ).bind(JSON.stringify(nextCfg), ts, row.id).run();
+  if (Number(claim.meta?.changes || 0) === 0) {
+    return { ok: false, error: "Transfer already queued or running" };
+  }
+  const transferPayload = {
+    bunkr_transfer_mode: true,
+    parent_job_id: row.id,
+    title: row.title,
+    repo: bt.repo,
+    release_tag: bt.releaseTag,
+    release_id: bt.releaseId || null,
+    assets: pendingAssets,
+    album_id: row.album_id,
+    album_name: row.album_name,
+    album_url: row.album_url,
+    custom_name: cfg.customName || "",
+    bunkr_chunk_mb: chunkMb
+  };
+  const encPayload = await encryptPayloadAesGcm(transferPayload, env.PAYLOAD_SECRET);
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO job_payloads (id, kind, payload_enc, fetch_count, created_at)
+     VALUES (?, 'job', ?, 0, ?)`
+  ).bind(transferId, encPayload, ts).run();
+  try {
+    const dispatched = await dispatchCompressWorkflow(env, [transferId], 1);
+    if (dispatched.runId || dispatched.htmlUrl) {
+      nextBt.ghRunId = dispatched.runId;
+      nextBt.ghRunUrl = dispatched.htmlUrl;
+      await env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify({ ...cfg, bunkrTransfer: nextBt }), nowIso(), row.id).run().catch(() => {
+      });
+    }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : "GitHub Actions dispatch failed";
+    const rollbackBt = {
+      ...bt,
+      status: "waiting",
+      transferId: null,
+      nextCheckAt: new Date(Date.now() + 2 * 6e4).toISOString(),
+      stageLabel: "Transfer dispatch failed \u2014 retrying soon",
+      error: errMsg.slice(0, 300),
+      updatedAt: nowIso()
+    };
+    await env.DB.batch([
+      env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(
+        JSON.stringify({ ...cfg, bunkrTransfer: rollbackBt }),
+        nowIso(),
+        row.id
+      ),
+      env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(transferId)
+    ]);
+    return { ok: false, error: errMsg };
+  }
+  await logActivity(env, {
+    level: "info",
+    category: "job",
+    action: "bunkr.transfer_started",
+    message: `Started private Release \u2192 Bunkr transfer for "${row.title.slice(0, 75)}" (${pendingAssets.length} file${pendingAssets.length === 1 ? "" : "s"})`,
+    entityId: row.id
+  }).catch(() => {
+  });
+  return { ok: true, transferId };
+}
+async function reconcileStaleBunkrTransfers(env, nowMs = Date.now()) {
+  const { results } = await env.DB.prepare(
+    `SELECT id, title, config_json
+     FROM jobs
+     WHERE status = 'completed'
+       AND release_tag IS NOT NULL
+       AND INSTR(config_json, '"bunkrTransfer"') > 0
+       AND (INSTR(config_json, '"status":"queued"') > 0 OR INSTR(config_json, '"status":"running"') > 0)
+     ORDER BY updated_at ASC
+     LIMIT 20`
+  ).all();
+  if (!results?.length) return 0;
+  let resetCount = 0;
+  for (const row of results) {
+    const cfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+    const bt = cfg.bunkrTransfer;
+    if (!bt || bt.status !== "queued" && bt.status !== "running") continue;
+    const updMs = Date.parse(bt.updatedAt || bt.startedAt || "");
+    const ageMs = Number.isFinite(updMs) ? nowMs - updMs : 0;
+    if (ageMs < 9e4) continue;
+    let isDead = false;
+    let reason = "Transfer runner stopped unexpectedly \u2014 re-queued";
+    if (bt.ghRunId) {
+      const run = await getWorkflowRun(env, bt.ghRunId).catch(() => null);
+      if (run && run.status === "completed") {
+        isDead = true;
+        reason = `Transfer runner ended (${run.conclusion || "stopped"}) \u2014 re-queued`;
+      }
+    } else if (ageMs > 6 * 6e4) {
+      isDead = true;
+    }
+    if (isDead) {
+      const ts = nowIso();
+      const nextAttempt = bt.attempts + 1;
+      const exhausted = nextAttempt > bt.maxAttempts;
+      cfg.bunkrTransfer = {
+        ...bt,
+        status: exhausted ? "failed" : "waiting",
+        transferId: null,
+        attempts: nextAttempt,
+        nextCheckAt: exhausted ? null : new Date(nowMs + 2 * 6e4).toISOString(),
+        stageLabel: exhausted ? "Auto-transfer paused (click Transfer to Bunkr)" : reason,
+        speedText: null,
+        etaSec: null,
+        error: reason,
+        updatedAt: ts
+      };
+      await env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(cfg), ts, row.id).run();
+      if (bt.transferId) {
+        await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(bt.transferId).run().catch(() => {
+        });
+      }
+      resetCount++;
+    }
+  }
+  return resetCount;
+}
+async function checkPendingBunkrTransfers(env, opts = {}) {
+  const nowMs = Date.now();
+  if (!opts.force && nowMs - lastTransferPollMs < POLL_COOLDOWN_MS2) {
+    return { reconciled: 0, waiting: 0, bunkrOnline: null, dispatched: 0, stillDown: 0 };
+  }
+  lastTransferPollMs = nowMs;
+  const reconciled = await reconcileStaleBunkrTransfers(env, nowMs).catch(() => 0);
+  const { results } = await env.DB.prepare(
+    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at
+     FROM jobs
+     WHERE status = 'completed'
+       AND release_tag IS NOT NULL
+       AND INSTR(config_json, '"bunkrTransfer"') > 0
+       AND INSTR(config_json, '"status":"waiting"') > 0
+     ORDER BY updated_at ASC
+     LIMIT 12`
+  ).all();
+  const rows = results || [];
+  if (!rows.length) {
+    return { reconciled, waiting: 0, bunkrOnline: null, dispatched: 0, stillDown: 0 };
+  }
+  const due = [];
+  for (const row of rows) {
+    const cfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+    const bt = cfg.bunkrTransfer;
+    if (!bt || bt.status !== "waiting") continue;
+    const dueMs = Date.parse(bt.nextCheckAt || "");
+    if (Number.isFinite(dueMs) && nowMs < dueMs) continue;
+    due.push({ row, cfg, bt });
+  }
+  if (!due.length) {
+    return { reconciled, waiting: rows.length, bunkrOnline: null, dispatched: 0, stillDown: 0 };
+  }
+  const health = await bunkrCheck(env);
+  if (!health.ok) {
+    const ts = nowIso();
+    const errText = health.error || "Bunkr still unavailable";
+    for (const { row, cfg, bt } of due) {
+      const nextAttempt = bt.attempts + 1;
+      const exhausted = nextAttempt > bt.maxAttempts;
+      const intervalMs = getTransferCheckIntervalMs(nextAttempt);
+      const nextBt = {
+        ...bt,
+        status: exhausted ? "failed" : "waiting",
+        attempts: nextAttempt,
+        nextCheckAt: exhausted ? null : new Date(nowMs + intervalMs).toISOString(),
+        stageLabel: exhausted ? `Auto-checks paused after ${bt.maxAttempts} tries \u2014 file safe in private Release` : `Saved to private Release \xB7 Bunkr offline (${errText})`,
+        error: errText,
+        updatedAt: ts
+      };
+      await env.DB.prepare(
+        `UPDATE jobs SET config_json = ?, updated_at = ?
+         WHERE id = ? AND INSTR(config_json, '"status":"waiting"') > 0`
+      ).bind(JSON.stringify({ ...cfg, bunkrTransfer: nextBt }), ts, row.id).run().catch(() => {
+      });
+    }
+    return { reconciled, waiting: rows.length, bunkrOnline: false, dispatched: 0, stillDown: due.length };
+  }
+  const settings = await getAppSettings(env);
+  let dispatched = 0;
+  for (const { row, cfg, bt } of due.slice(0, 3)) {
+    const res = await dispatchBunkrTransferForJob(env, row, cfg, bt, {
+      manual: false,
+      bunkrChunkMb: settings.bunkrChunkMb
+    });
+    if (res.ok) dispatched++;
+  }
+  return { reconciled, waiting: rows.length, bunkrOnline: true, dispatched, stillDown: 0 };
+}
+async function triggerBunkrTransferNow(env, jobId) {
+  const row = await env.DB.prepare(
+    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at
+     FROM jobs WHERE id = ?`
+  ).bind(jobId).first();
+  if (!row || !row.release_tag) {
+    return { ok: false, error: "No pending GitHub Release fallback found on this job." };
+  }
+  const cfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+  const bt = cfg.bunkrTransfer;
+  if (!bt || !bt.assets?.length) {
+    return { ok: false, error: "This fallback release predates auto-transfer metadata \u2014 download it directly." };
+  }
+  if (bt.status === "queued" || bt.status === "running") {
+    return { ok: false, error: "Transfer to Bunkr is already in progress." };
+  }
+  if (bt.status === "completed") {
+    return { ok: false, error: "Already transferred to Bunkr." };
+  }
+  const health = await bunkrCheck(env);
+  if (!health.ok) {
+    return {
+      ok: false,
+      error: `Bunkr is still unavailable (${health.error || "offline"}) \u2014 file remains safe in private Release.`
+    };
+  }
+  return dispatchBunkrTransferForJob(env, row, cfg, bt, { manual: true });
+}
+
 // functions/api/[[route]].ts
 function parseRelayParentId(id) {
   const m = String(id || "").match(/^rel_([A-Za-z0-9_-]+)__[A-Za-z0-9_-]+$/);
@@ -9306,6 +9712,8 @@ async function reconcileActiveJobs(env, opts) {
     }
   }
   await reconcileStaleRelays(env, nowMs).catch(() => {
+  });
+  await reconcileStaleBunkrTransfers(env, nowMs).catch(() => {
   });
 }
 async function reconcileStaleRelays(env, nowMs = Date.now()) {
@@ -9816,6 +10224,7 @@ async function handleWebhook(ctx, path) {
   if (request.method === "GET" && mPayload) {
     const [, kind, id] = mPayload;
     const relayParent = kind === "job" ? parseRelayParentId(id) : null;
+    const btrParent = kind === "job" && !relayParent ? parseBunkrTransferParentId(id) : null;
     if (relayParent) {
       const pJob = await env.DB.prepare("SELECT config_json FROM jobs WHERE id = ?").bind(relayParent).first();
       const pCfg = safeJsonParse(pJob?.config_json, {});
@@ -9825,7 +10234,7 @@ async function handleWebhook(ctx, path) {
     }
     const row = await env.DB.prepare("SELECT payload_enc, fetch_count FROM job_payloads WHERE id = ? AND kind = ?").bind(id, kind).first();
     if (!row) {
-      if (kind === "job" && !relayParent) {
+      if (kind === "job" && !relayParent && !btrParent) {
         const jRow = await env.DB.prepare("SELECT status FROM jobs WHERE id = ?").bind(id).first();
         if (jRow?.status === "cancelled") {
           return json({ ok: true, cancelled: true });
@@ -9996,6 +10405,30 @@ async function handleWebhook(ctx, path) {
       await env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(pCfg), ts, relayParent).run();
       return json({ ok: true, cancelled: false });
     }
+    const btrParent = parseBunkrTransferParentId(jobId);
+    if (btrParent) {
+      const pRow = await env.DB.prepare("SELECT config_json FROM jobs WHERE id = ?").bind(btrParent).first();
+      if (!pRow) return json({ ok: true, cancelled: true });
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(pRow.config_json, {}) };
+      const curBt = pCfg.bunkrTransfer;
+      if (!curBt || curBt.transferId !== jobId) {
+        return json({ ok: true, cancelled: false });
+      }
+      const ts = nowIso();
+      pCfg.bunkrTransfer = {
+        ...curBt,
+        status: "running",
+        stageLabel: String(d.stage_label || curBt.stageLabel || "Transferring to Bunkr..."),
+        progressPct: typeof d.progress_pct === "number" ? d.progress_pct : curBt.progressPct,
+        speedText: d.speed_text === null ? null : d.speed_text !== void 0 ? String(d.speed_text) : curBt.speedText,
+        etaSec: d.eta_sec === null ? null : typeof d.eta_sec === "number" ? d.eta_sec : curBt.etaSec,
+        ghRunId: typeof d.gh_run_id === "number" ? d.gh_run_id : curBt.ghRunId,
+        ghRunUrl: typeof d.gh_run_url === "string" ? d.gh_run_url : curBt.ghRunUrl,
+        updatedAt: ts
+      };
+      await env.DB.prepare("UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(pCfg), ts, btrParent).run();
+      return json({ ok: true, cancelled: false });
+    }
     const sets = ["updated_at = ?"];
     const vals = [nowIso()];
     const add = (col, val) => {
@@ -10096,6 +10529,155 @@ async function handleWebhook(ctx, path) {
           action: status2 === "completed" ? "telegram.relay_completed" : "telegram.relay_failed",
           message: status2 === "completed" ? `Sent "${pRow.title.slice(0, 80)}" to ${deliveredRecs2.length} Telegram recipient(s)` : `Failed sending "${pRow.title.slice(0, 80)}" to Telegram: ${String(d.error_message || "error").slice(0, 160)}`,
           entityId: relayParent
+        }).catch(() => {
+        })
+      );
+      return json({ ok: true });
+    }
+    const btrParent = parseBunkrTransferParentId(jobId);
+    if (btrParent) {
+      const status2 = d.status === "completed" ? "completed" : "failed";
+      const ts2 = nowIso();
+      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
+      const pRow = await env.DB.prepare(
+        "SELECT id, title, destination, album_id, album_name, album_url, release_tag, config_json, warnings_json FROM jobs WHERE id = ?"
+      ).bind(btrParent).first();
+      if (!pRow) return json({ ok: true });
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(pRow.config_json, {}) };
+      const curBt = pCfg.bunkrTransfer;
+      const hasTg = Array.isArray(pCfg.telegramSentRecipients) && pCfg.telegramSentRecipients.length > 0 || pCfg.delivery === "both";
+      const fileDest = hasTg ? "both" : "bunkr";
+      const newAlbumId = d.album_id ? String(d.album_id) : pRow.album_id;
+      const newAlbumName = d.album_name ? String(d.album_name) : pRow.album_name;
+      const newAlbumUrl = d.album_url ? String(d.album_url) : pRow.album_url;
+      const transferredFiles = Array.isArray(d.transferred_files) ? d.transferred_files : [];
+      const transferredAssetIds = /* @__PURE__ */ new Set();
+      for (const tf of transferredFiles) {
+        const aid = Number(tf.asset_id || 0);
+        if (aid > 0) transferredAssetIds.add(aid);
+        const bunkrUrl = String(tf.url || "").trim();
+        if (!bunkrUrl) continue;
+        const fName = String(tf.file_name || "video.mp4");
+        const fAlbUrl = tf.album_url ? String(tf.album_url) : newAlbumUrl;
+        const fbUrl = tf.fallback_url ? String(tf.fallback_url) : "";
+        const pIdx = Number(tf.part_index || 1);
+        let updated = 0;
+        if (fbUrl) {
+          const r1 = await env.DB.prepare(
+            `UPDATE job_files
+             SET url = ?, file_name = ?, album_url = ?, destination = ?
+             WHERE job_id = ? AND destination = 'github_release' AND url = ?`
+          ).bind(bunkrUrl, fName, fAlbUrl, fileDest, btrParent, fbUrl).run();
+          updated = Number(r1.meta?.changes || 0);
+        }
+        if (updated === 0) {
+          const cand = await env.DB.prepare(
+            `SELECT id FROM job_files
+             WHERE job_id = ? AND destination = 'github_release'
+             ORDER BY CASE WHEN part_index = ? THEN 0 ELSE 1 END, id ASC
+             LIMIT 1`
+          ).bind(btrParent, pIdx).first();
+          if (cand?.id) {
+            await env.DB.prepare(
+              `UPDATE job_files
+               SET url = ?, file_name = ?, album_url = ?, destination = ?
+               WHERE id = ?`
+            ).bind(bunkrUrl, fName, fAlbUrl, fileDest, cand.id).run();
+          }
+        }
+      }
+      const nextAssets = (curBt?.assets || []).map(
+        (a) => transferredAssetIds.has(a.assetId) ? { ...a, transferred: true } : a
+      );
+      const remaining = nextAssets.filter((a) => !a.transferred);
+      if (status2 === "completed" && remaining.length === 0) {
+        const tagToDelete = curBt?.releaseTag || pRow.release_tag;
+        const repoToDelete = curBt?.repo || null;
+        if (d.release_deleted !== true && tagToDelete) {
+          ctx.waitUntil(deleteReleaseByTag(env, tagToDelete, repoToDelete).catch(() => {
+          }));
+        }
+        const prevWarnings = safeJsonParse(pRow.warnings_json, []);
+        const cleanedWarnings = prevWarnings.filter(
+          (w) => !/private github release|bunkr pre-flight failed|bunkr upload failed/i.test(String(w || ""))
+        );
+        if (curBt) {
+          pCfg.bunkrTransfer = {
+            ...curBt,
+            assets: nextAssets,
+            status: "completed",
+            transferId: null,
+            nextCheckAt: null,
+            stageLabel: "Transferred to Bunkr (temp Release removed)",
+            progressPct: 100,
+            speedText: null,
+            etaSec: null,
+            ghRunId: typeof d.gh_run_id === "number" ? d.gh_run_id : curBt.ghRunId,
+            ghRunUrl: typeof d.gh_run_url === "string" ? d.gh_run_url : curBt.ghRunUrl,
+            error: null,
+            updatedAt: ts2,
+            completedAt: ts2
+          };
+        }
+        await env.DB.prepare(
+          `UPDATE jobs
+           SET destination = ?, release_tag = NULL, album_id = ?, album_name = ?, album_url = ?,
+               warnings_json = ?, config_json = ?, updated_at = ?
+           WHERE id = ?`
+        ).bind(
+          fileDest,
+          newAlbumId,
+          newAlbumName,
+          newAlbumUrl,
+          JSON.stringify(cleanedWarnings),
+          JSON.stringify(pCfg),
+          ts2,
+          btrParent
+        ).run();
+        ctx.waitUntil(
+          logActivity(env, {
+            level: "ok",
+            category: "job",
+            action: "bunkr.fallback_transferred",
+            message: `Auto-transferred "${pRow.title.slice(0, 75)}" from private GitHub Release to Bunkr and deleted temporary release`,
+            entityId: btrParent
+          }).catch(() => {
+          })
+        );
+        return json({ ok: true });
+      }
+      const nextAttempt = (curBt?.attempts || 0) + 1;
+      const maxAtt = curBt?.maxAttempts || 48;
+      const exhausted = nextAttempt > maxAtt;
+      const errText = d.error_message ? String(d.error_message).slice(0, 500) : "Bunkr transfer paused";
+      if (curBt) {
+        pCfg.bunkrTransfer = {
+          ...curBt,
+          assets: nextAssets,
+          status: exhausted ? "failed" : "waiting",
+          transferId: null,
+          attempts: nextAttempt,
+          nextCheckAt: exhausted ? null : new Date(Date.now() + getTransferCheckIntervalMs(nextAttempt)).toISOString(),
+          stageLabel: exhausted ? `Auto-transfer paused after ${maxAtt} tries \u2014 click Transfer to Bunkr` : `Saved to private Release \xB7 retrying Bunkr (${remaining.length} file${remaining.length === 1 ? "" : "s"} left)`,
+          progressPct: Math.round((nextAssets.length - remaining.length) / Math.max(1, nextAssets.length) * 100),
+          speedText: null,
+          etaSec: null,
+          ghRunId: typeof d.gh_run_id === "number" ? d.gh_run_id : curBt.ghRunId,
+          ghRunUrl: typeof d.gh_run_url === "string" ? d.gh_run_url : curBt.ghRunUrl,
+          error: errText,
+          updatedAt: ts2
+        };
+      }
+      await env.DB.prepare(
+        `UPDATE jobs SET album_id = ?, album_name = ?, album_url = ?, config_json = ?, updated_at = ? WHERE id = ?`
+      ).bind(newAlbumId, newAlbumName, newAlbumUrl, JSON.stringify(pCfg), ts2, btrParent).run();
+      ctx.waitUntil(
+        logActivity(env, {
+          level: "warn",
+          category: "job",
+          action: "bunkr.transfer_retry",
+          message: `Bunkr transfer for "${pRow.title.slice(0, 75)}" deferred (${errText.slice(0, 120)})`,
+          entityId: btrParent
         }).catch(() => {
         })
       );
@@ -10260,7 +10842,8 @@ async function handleWebhook(ctx, path) {
     const deliveredRecs = mergeUniqueRecipientIds(
       Array.isArray(d.delivered_recipients) ? d.delivered_recipients : null
     );
-    if (status === "completed" && (deliveredMsgs.length > 0 || deliveredRecs.length > 0 || jobCfg.deferredRetry)) {
+    const fallbackRel = status === "completed" ? normalizeFallbackReleasePayload(d.fallback_release) : null;
+    if (status === "completed" && (deliveredMsgs.length > 0 || deliveredRecs.length > 0 || jobCfg.deferredRetry || fallbackRel)) {
       const mergedCfg = { ...jobCfg };
       delete mergedCfg.deferredRetry;
       if (deliveredMsgs.length > 0) {
@@ -10271,6 +10854,9 @@ async function handleWebhook(ctx, path) {
         if (d.telegram_delivered === true) {
           mergedCfg.telegramSentRecipients = mergeUniqueRecipientIds(jobCfg.telegramSentRecipients, deliveredRecs);
         }
+      }
+      if (fallbackRel) {
+        mergedCfg.bunkrTransfer = createInitialBunkrTransferState(fallbackRel);
       }
       await env.DB.prepare("UPDATE jobs SET config_json = ? WHERE id = ?").bind(JSON.stringify(mergedCfg), jobId).run();
     }
@@ -10687,6 +11273,13 @@ async function handleWebhook(ctx, path) {
       dispatched: 0,
       failed: 0
     }));
+    const bunkrTransfer = await checkPendingBunkrTransfers(env, { force: true, source: "cron" }).catch(() => ({
+      reconciled: 0,
+      waiting: 0,
+      bunkrOnline: null,
+      dispatched: 0,
+      stillDown: 0
+    }));
     await reconcileActiveJobs(env, { force: true }).catch(() => {
     });
     await maybeAutoPurgeOldRuns(env).catch(() => {
@@ -10723,6 +11316,7 @@ async function handleWebhook(ctx, path) {
       ok: true,
       seedbox,
       autoRetry,
+      bunkrTransfer,
       reconciled: true,
       cleanedPayloads,
       cleanedInspections
@@ -11397,6 +11991,8 @@ var onRequest = async (ctx) => {
         await checkDeferredSeedboxJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
         });
         await checkDeferredRetryJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
+        });
+        await checkPendingBunkrTransfers(env, { force: recParam === "force", source: "poll" }).catch(() => {
         });
       }
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
@@ -12551,6 +13147,12 @@ var onRequest = async (ctx) => {
       if (!res.ok) return errorJson(res.error || "Could not retry job now", 400);
       return withCookie(json({ ok: true, runId: res.runId ?? null }), slidingCookie);
     }
+    const mTransferBunkr = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/transfer-bunkr$/);
+    if (mTransferBunkr && request.method === "POST") {
+      const res = await triggerBunkrTransferNow(env, mTransferBunkr[1]);
+      if (!res.ok) return errorJson(res.error || "Could not start Bunkr transfer", 400);
+      return withCookie(json({ ok: true, transferId: res.transferId ?? null }), slidingCookie);
+    }
     const mRetry = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry$/);
     if (mRetry && request.method === "POST") {
       const orig = await env.DB.prepare("SELECT * FROM jobs WHERE id = ?").bind(mRetry[1]).first();
@@ -12563,6 +13165,7 @@ var onRequest = async (ctx) => {
       delete nextCfg.skipEncodeRecipients;
       delete nextCfg.seedboxDeferred;
       delete nextCfg.deferredRetry;
+      delete nextCfg.bunkrTransfer;
       const retryDelivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
       let validatedRetryRecs;
       if (retryDelivery === "telegram" || retryDelivery === "both") {
@@ -12738,19 +13341,26 @@ var onRequest = async (ctx) => {
     }
     const mDelRel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/release$/);
     if (mDelRel && request.method === "DELETE") {
-      const row = await env.DB.prepare("SELECT release_tag FROM jobs WHERE id = ?").bind(mDelRel[1]).first();
+      const row = await env.DB.prepare("SELECT release_tag, config_json FROM jobs WHERE id = ?").bind(mDelRel[1]).first();
       if (row?.release_tag) {
-        await deleteReleaseByTag(env, row.release_tag);
-        await env.DB.prepare("UPDATE jobs SET release_tag = NULL, updated_at = ? WHERE id = ?").bind(nowIso(), mDelRel[1]).run();
+        const cfg = safeJsonParse(row.config_json, {});
+        await deleteReleaseByTag(env, row.release_tag, cfg.bunkrTransfer?.repo || null);
+        if (cfg.bunkrTransfer) {
+          delete cfg.bunkrTransfer;
+          await env.DB.prepare("UPDATE jobs SET release_tag = NULL, config_json = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(cfg), nowIso(), mDelRel[1]).run();
+        } else {
+          await env.DB.prepare("UPDATE jobs SET release_tag = NULL, updated_at = ? WHERE id = ?").bind(nowIso(), mDelRel[1]).run();
+        }
       }
       return withCookie(json({ ok: true }), slidingCookie);
     }
     const mJob = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)$/);
     if (mJob && request.method === "DELETE") {
       if (url.searchParams.get("deleteRelease") === "1") {
-        const row = await env.DB.prepare("SELECT release_tag FROM jobs WHERE id = ?").bind(mJob[1]).first();
+        const row = await env.DB.prepare("SELECT release_tag, config_json FROM jobs WHERE id = ?").bind(mJob[1]).first();
         if (row?.release_tag) {
-          await deleteReleaseByTag(env, row.release_tag).catch(() => {
+          const cfg = safeJsonParse(row.config_json, {});
+          await deleteReleaseByTag(env, row.release_tag, cfg.bunkrTransfer?.repo || null).catch(() => {
           });
         }
       }
@@ -13432,7 +14042,7 @@ function createD1RestDatabase(cfg) {
 }
 
 // functions/_lib/vercel-entry.ts
-var SQUASH_BUILD_ID = true ? "784fc94b4a77" : "";
+var SQUASH_BUILD_ID = true ? "9aeb38a2d858" : "";
 var VERCEL_CTX_SYMBOL = Symbol.for("@vercel/request-context");
 function getVercelWaitUntil() {
   const holder = globalThis[VERCEL_CTX_SYMBOL];

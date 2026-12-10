@@ -141,6 +141,8 @@ export interface RepoInfo {
   isPrivate: boolean;
   defaultBranch: string;
   runnerSpec: string;
+  privateFallbackAvailable?: boolean;
+  fallbackRepo?: string | null;
   ok: boolean;
   error?: string;
 }
@@ -444,6 +446,10 @@ export const api = {
 
   retryJobNow: (id: string) =>
     req<{ ok: boolean; runId: number | null }>(`/api/jobs/${encodeURIComponent(id)}/retry-now`, {
+      method: 'POST',
+    }),
+  transferBunkrJob: (id: string) =>
+    req<{ ok: boolean; transferId: string | null }>(`/api/jobs/${encodeURIComponent(id)}/transfer-bunkr`, {
       method: 'POST',
     }),
   retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string; archivePassword?: string }) =>

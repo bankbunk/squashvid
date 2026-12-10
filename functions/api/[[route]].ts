@@ -101,6 +101,15 @@ import {
   triggerDeferredRetryNow,
 } from '../_lib/retry-watcher.ts';
 import {
+  checkPendingBunkrTransfers,
+  createInitialBunkrTransferState,
+  getTransferCheckIntervalMs,
+  normalizeFallbackReleasePayload,
+  parseBunkrTransferParentId,
+  reconcileStaleBunkrTransfers,
+  triggerBunkrTransferNow,
+} from '../_lib/bunkr-transfer.ts';
+import {
   BASE_ENCODER_CONFIG,
   BUILTIN_PRESETS,
   DEFAULT_APP_SETTINGS,
@@ -655,8 +664,9 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
     }
   }
 
-  // Also reconcile stale Bunkr->Telegram relay jobs whose parent job is already 'completed'
+  // Also reconcile stale Bunkr->Telegram relay jobs & Release->Bunkr transfer jobs
   await reconcileStaleRelays(env, nowMs).catch(() => {});
+  await reconcileStaleBunkrTransfers(env, nowMs).catch(() => {});
 }
 
 async function reconcileStaleRelays(env: Env, nowMs = Date.now()): Promise<number> {
@@ -1265,6 +1275,7 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
   if (request.method === 'GET' && mPayload) {
     const [, kind, id] = mPayload;
     const relayParent = kind === 'job' ? parseRelayParentId(id) : null;
+    const btrParent = kind === 'job' && !relayParent ? parseBunkrTransferParentId(id) : null;
     if (relayParent) {
       const pJob = await env.DB.prepare('SELECT config_json FROM jobs WHERE id = ?')
         .bind(relayParent)
@@ -1278,7 +1289,7 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       .bind(id, kind)
       .first<{ payload_enc: string; fetch_count: number }>();
     if (!row) {
-      if (kind === 'job' && !relayParent) {
+      if (kind === 'job' && !relayParent && !btrParent) {
         const jRow = await env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(id).first<{ status: string }>();
         if (jRow?.status === 'cancelled') {
           return json({ ok: true, cancelled: true });
@@ -1485,6 +1496,35 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       return json({ ok: true, cancelled: false });
     }
 
+    const btrParent = parseBunkrTransferParentId(jobId);
+    if (btrParent) {
+      const pRow = await env.DB.prepare('SELECT config_json FROM jobs WHERE id = ?')
+        .bind(btrParent)
+        .first<{ config_json: string }>();
+      if (!pRow) return json({ ok: true, cancelled: true });
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(pRow.config_json, {}) };
+      const curBt = pCfg.bunkrTransfer;
+      if (!curBt || curBt.transferId !== jobId) {
+        return json({ ok: true, cancelled: false });
+      }
+      const ts = nowIso();
+      pCfg.bunkrTransfer = {
+        ...curBt,
+        status: 'running',
+        stageLabel: String(d.stage_label || curBt.stageLabel || 'Transferring to Bunkr...'),
+        progressPct: typeof d.progress_pct === 'number' ? d.progress_pct : curBt.progressPct,
+        speedText: d.speed_text === null ? null : d.speed_text !== undefined ? String(d.speed_text) : curBt.speedText,
+        etaSec: d.eta_sec === null ? null : typeof d.eta_sec === 'number' ? d.eta_sec : curBt.etaSec,
+        ghRunId: typeof d.gh_run_id === 'number' ? d.gh_run_id : curBt.ghRunId,
+        ghRunUrl: typeof d.gh_run_url === 'string' ? d.gh_run_url : curBt.ghRunUrl,
+        updatedAt: ts,
+      };
+      await env.DB.prepare('UPDATE jobs SET config_json = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(pCfg), ts, btrParent)
+        .run();
+      return json({ ok: true, cancelled: false });
+    }
+
     const sets: string[] = ['updated_at = ?'];
     const vals: unknown[] = [nowIso()];
     const add = (col: string, val: unknown) => {
@@ -1603,6 +1643,196 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
               ? `Sent "${pRow.title.slice(0, 80)}" to ${deliveredRecs.length} Telegram recipient(s)`
               : `Failed sending "${pRow.title.slice(0, 80)}" to Telegram: ${String(d.error_message || 'error').slice(0, 160)}`,
           entityId: relayParent,
+        }).catch(() => {}),
+      );
+      return json({ ok: true });
+    }
+
+    const btrParent = parseBunkrTransferParentId(jobId);
+    if (btrParent) {
+      const status: 'completed' | 'failed' = d.status === 'completed' ? 'completed' : 'failed';
+      const ts = nowIso();
+      await env.DB.prepare('DELETE FROM job_payloads WHERE id = ?').bind(jobId).run();
+      const pRow = await env.DB.prepare(
+        'SELECT id, title, destination, album_id, album_name, album_url, release_tag, config_json, warnings_json FROM jobs WHERE id = ?',
+      )
+        .bind(btrParent)
+        .first<{
+          id: string;
+          title: string;
+          destination: string;
+          album_id: string | null;
+          album_name: string | null;
+          album_url: string | null;
+          release_tag: string | null;
+          config_json: string;
+          warnings_json: string | null;
+        }>();
+      if (!pRow) return json({ ok: true });
+
+      const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(pRow.config_json, {}) };
+      const curBt = pCfg.bunkrTransfer;
+      const hasTg =
+        (Array.isArray(pCfg.telegramSentRecipients) && pCfg.telegramSentRecipients.length > 0) ||
+        pCfg.delivery === 'both';
+      const fileDest: 'bunkr' | 'both' = hasTg ? 'both' : 'bunkr';
+
+      const newAlbumId = d.album_id ? String(d.album_id) : pRow.album_id;
+      const newAlbumName = d.album_name ? String(d.album_name) : pRow.album_name;
+      const newAlbumUrl = d.album_url ? String(d.album_url) : pRow.album_url;
+
+      const transferredFiles = Array.isArray(d.transferred_files)
+        ? (d.transferred_files as Array<Record<string, unknown>>)
+        : [];
+      const transferredAssetIds = new Set<number>();
+
+      for (const tf of transferredFiles) {
+        const aid = Number(tf.asset_id || 0);
+        if (aid > 0) transferredAssetIds.add(aid);
+        const bunkrUrl = String(tf.url || '').trim();
+        if (!bunkrUrl) continue;
+        const fName = String(tf.file_name || 'video.mp4');
+        const fAlbUrl = tf.album_url ? String(tf.album_url) : newAlbumUrl;
+        const fbUrl = tf.fallback_url ? String(tf.fallback_url) : '';
+        const pIdx = Number(tf.part_index || 1);
+
+        let updated = 0;
+        if (fbUrl) {
+          const r1 = await env.DB.prepare(
+            `UPDATE job_files
+             SET url = ?, file_name = ?, album_url = ?, destination = ?
+             WHERE job_id = ? AND destination = 'github_release' AND url = ?`,
+          )
+            .bind(bunkrUrl, fName, fAlbUrl, fileDest, btrParent, fbUrl)
+            .run();
+          updated = Number(r1.meta?.changes || 0);
+        }
+        if (updated === 0) {
+          const cand = await env.DB.prepare(
+            `SELECT id FROM job_files
+             WHERE job_id = ? AND destination = 'github_release'
+             ORDER BY CASE WHEN part_index = ? THEN 0 ELSE 1 END, id ASC
+             LIMIT 1`,
+          )
+            .bind(btrParent, pIdx)
+            .first<{ id: string }>();
+          if (cand?.id) {
+            await env.DB.prepare(
+              `UPDATE job_files
+               SET url = ?, file_name = ?, album_url = ?, destination = ?
+               WHERE id = ?`,
+            )
+              .bind(bunkrUrl, fName, fAlbUrl, fileDest, cand.id)
+              .run();
+          }
+        }
+      }
+
+      const nextAssets = (curBt?.assets || []).map((a) =>
+        transferredAssetIds.has(a.assetId) ? { ...a, transferred: true } : a,
+      );
+      const remaining = nextAssets.filter((a) => !a.transferred);
+
+      if (status === 'completed' && remaining.length === 0) {
+        const tagToDelete = curBt?.releaseTag || pRow.release_tag;
+        const repoToDelete = curBt?.repo || null;
+        if (d.release_deleted !== true && tagToDelete) {
+          ctx.waitUntil(deleteReleaseByTag(env, tagToDelete, repoToDelete).catch(() => {}));
+        }
+
+        const prevWarnings = safeJsonParse<string[]>(pRow.warnings_json, []);
+        const cleanedWarnings = prevWarnings.filter(
+          (w) =>
+            !/private github release|bunkr pre-flight failed|bunkr upload failed/i.test(String(w || '')),
+        );
+
+        if (curBt) {
+          pCfg.bunkrTransfer = {
+            ...curBt,
+            assets: nextAssets,
+            status: 'completed',
+            transferId: null,
+            nextCheckAt: null,
+            stageLabel: 'Transferred to Bunkr (temp Release removed)',
+            progressPct: 100,
+            speedText: null,
+            etaSec: null,
+            ghRunId: typeof d.gh_run_id === 'number' ? d.gh_run_id : curBt.ghRunId,
+            ghRunUrl: typeof d.gh_run_url === 'string' ? d.gh_run_url : curBt.ghRunUrl,
+            error: null,
+            updatedAt: ts,
+            completedAt: ts,
+          };
+        }
+
+        await env.DB.prepare(
+          `UPDATE jobs
+           SET destination = ?, release_tag = NULL, album_id = ?, album_name = ?, album_url = ?,
+               warnings_json = ?, config_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+          .bind(
+            fileDest,
+            newAlbumId,
+            newAlbumName,
+            newAlbumUrl,
+            JSON.stringify(cleanedWarnings),
+            JSON.stringify(pCfg),
+            ts,
+            btrParent,
+          )
+          .run();
+
+        ctx.waitUntil(
+          logActivity(env, {
+            level: 'ok',
+            category: 'job',
+            action: 'bunkr.fallback_transferred',
+            message: `Auto-transferred "${pRow.title.slice(0, 75)}" from private GitHub Release to Bunkr and deleted temporary release`,
+            entityId: btrParent,
+          }).catch(() => {}),
+        );
+        return json({ ok: true });
+      }
+
+      // Partial or failed transfer — keep Release intact and re-schedule auto-retry!
+      const nextAttempt = (curBt?.attempts || 0) + 1;
+      const maxAtt = curBt?.maxAttempts || 48;
+      const exhausted = nextAttempt > maxAtt;
+      const errText = d.error_message ? String(d.error_message).slice(0, 500) : 'Bunkr transfer paused';
+      if (curBt) {
+        pCfg.bunkrTransfer = {
+          ...curBt,
+          assets: nextAssets,
+          status: exhausted ? 'failed' : 'waiting',
+          transferId: null,
+          attempts: nextAttempt,
+          nextCheckAt: exhausted ? null : new Date(Date.now() + getTransferCheckIntervalMs(nextAttempt)).toISOString(),
+          stageLabel: exhausted
+            ? `Auto-transfer paused after ${maxAtt} tries — click Transfer to Bunkr`
+            : `Saved to private Release · retrying Bunkr (${remaining.length} file${remaining.length === 1 ? '' : 's'} left)`,
+          progressPct: Math.round(((nextAssets.length - remaining.length) / Math.max(1, nextAssets.length)) * 100),
+          speedText: null,
+          etaSec: null,
+          ghRunId: typeof d.gh_run_id === 'number' ? d.gh_run_id : curBt.ghRunId,
+          ghRunUrl: typeof d.gh_run_url === 'string' ? d.gh_run_url : curBt.ghRunUrl,
+          error: errText,
+          updatedAt: ts,
+        };
+      }
+      await env.DB.prepare(
+        `UPDATE jobs SET album_id = ?, album_name = ?, album_url = ?, config_json = ?, updated_at = ? WHERE id = ?`,
+      )
+        .bind(newAlbumId, newAlbumName, newAlbumUrl, JSON.stringify(pCfg), ts, btrParent)
+        .run();
+
+      ctx.waitUntil(
+        logActivity(env, {
+          level: 'warn',
+          category: 'job',
+          action: 'bunkr.transfer_retry',
+          message: `Bunkr transfer for "${pRow.title.slice(0, 75)}" deferred (${errText.slice(0, 120)})`,
+          entityId: btrParent,
         }).catch(() => {}),
       );
       return json({ ok: true });
@@ -1798,12 +2028,13 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
         config_json: string | null;
       }>();
     const jobCfg = safeJsonParse<Partial<EncoderConfig>>(jobRow?.config_json, {});
-    // Persist delivered Telegram message IDs & confirmed recipients so future re-sends use instant zero-runner copyMessages
+    // Persist delivered Telegram message IDs, confirmed recipients, & any private GitHub Release auto-transfer queue
     const deliveredMsgs = normalizeDeliveredMsgRefs(d.telegram_delivered_msgs);
     const deliveredRecs = mergeUniqueRecipientIds(
       Array.isArray(d.delivered_recipients) ? (d.delivered_recipients as string[]) : null,
     );
-    if (status === 'completed' && (deliveredMsgs.length > 0 || deliveredRecs.length > 0 || jobCfg.deferredRetry)) {
+    const fallbackRel = status === 'completed' ? normalizeFallbackReleasePayload(d.fallback_release) : null;
+    if (status === 'completed' && (deliveredMsgs.length > 0 || deliveredRecs.length > 0 || jobCfg.deferredRetry || fallbackRel)) {
       const mergedCfg: Partial<EncoderConfig> = { ...jobCfg };
       delete mergedCfg.deferredRetry;
       if (deliveredMsgs.length > 0) {
@@ -1814,6 +2045,9 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
         if (d.telegram_delivered === true) {
           mergedCfg.telegramSentRecipients = mergeUniqueRecipientIds(jobCfg.telegramSentRecipients, deliveredRecs);
         }
+      }
+      if (fallbackRel) {
+        mergedCfg.bunkrTransfer = createInitialBunkrTransferState(fallbackRel);
       }
       await env.DB.prepare('UPDATE jobs SET config_json = ? WHERE id = ?')
         .bind(JSON.stringify(mergedCfg), jobId)
@@ -2343,6 +2577,13 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       dispatched: 0,
       failed: 0,
     }));
+    const bunkrTransfer = await checkPendingBunkrTransfers(env, { force: true, source: 'cron' }).catch(() => ({
+      reconciled: 0,
+      waiting: 0,
+      bunkrOnline: null,
+      dispatched: 0,
+      stillDown: 0,
+    }));
     await reconcileActiveJobs(env, { force: true }).catch(() => {});
     await maybeAutoPurgeOldRuns(env).catch(() => {});
     await maybePurgeOldPreviews(env).catch(() => {});
@@ -2385,6 +2626,7 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
       ok: true,
       seedbox,
       autoRetry,
+      bunkrTransfer,
       reconciled: true,
       cleanedPayloads,
       cleanedInspections,
@@ -3180,6 +3422,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         // Sync live Seedbox progress & auto-dispatch any deferred Seedbox or offline-source retry jobs
         await checkDeferredSeedboxJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
         await checkDeferredRetryJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
+        await checkPendingBunkrTransfers(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
       }
       const statusFilter = (url.searchParams.get('status') || 'all').toLowerCase();
       const q = (url.searchParams.get('q') || '').trim().toLowerCase();
@@ -4665,6 +4908,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       return withCookie(json({ ok: true, runId: res.runId ?? null }), slidingCookie);
     }
 
+    const mTransferBunkr = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/transfer-bunkr$/);
+    if (mTransferBunkr && request.method === 'POST') {
+      const res = await triggerBunkrTransferNow(env, mTransferBunkr[1]);
+      if (!res.ok) return errorJson(res.error || 'Could not start Bunkr transfer', 400);
+      return withCookie(json({ ok: true, transferId: res.transferId ?? null }), slidingCookie);
+    }
+
     const mRetry = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry$/);
     if (mRetry && request.method === 'POST') {
       const orig = await env.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(mRetry[1]).first<Record<string, unknown>>();
@@ -4683,6 +4933,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       delete nextCfg.skipEncodeRecipients;
       delete nextCfg.seedboxDeferred;
       delete nextCfg.deferredRetry;
+      delete nextCfg.bunkrTransfer;
       const retryDelivery =
         nextCfg.delivery === 'telegram' || nextCfg.delivery === 'both'
           ? nextCfg.delivery
@@ -4892,14 +5143,22 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
     const mDelRel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/release$/);
     if (mDelRel && request.method === 'DELETE') {
-      const row = await env.DB.prepare('SELECT release_tag FROM jobs WHERE id = ?')
+      const row = await env.DB.prepare('SELECT release_tag, config_json FROM jobs WHERE id = ?')
         .bind(mDelRel[1])
-        .first<{ release_tag: string | null }>();
+        .first<{ release_tag: string | null; config_json: string | null }>();
       if (row?.release_tag) {
-        await deleteReleaseByTag(env, row.release_tag);
-        await env.DB.prepare('UPDATE jobs SET release_tag = NULL, updated_at = ? WHERE id = ?')
-          .bind(nowIso(), mDelRel[1])
-          .run();
+        const cfg = safeJsonParse<Partial<EncoderConfig>>(row.config_json, {});
+        await deleteReleaseByTag(env, row.release_tag, cfg.bunkrTransfer?.repo || null);
+        if (cfg.bunkrTransfer) {
+          delete cfg.bunkrTransfer;
+          await env.DB.prepare('UPDATE jobs SET release_tag = NULL, config_json = ?, updated_at = ? WHERE id = ?')
+            .bind(JSON.stringify(cfg), nowIso(), mDelRel[1])
+            .run();
+        } else {
+          await env.DB.prepare('UPDATE jobs SET release_tag = NULL, updated_at = ? WHERE id = ?')
+            .bind(nowIso(), mDelRel[1])
+            .run();
+        }
       }
       return withCookie(json({ ok: true }), slidingCookie);
     }
@@ -4907,11 +5166,12 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     const mJob = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)$/);
     if (mJob && request.method === 'DELETE') {
       if (url.searchParams.get('deleteRelease') === '1') {
-        const row = await env.DB.prepare('SELECT release_tag FROM jobs WHERE id = ?')
+        const row = await env.DB.prepare('SELECT release_tag, config_json FROM jobs WHERE id = ?')
           .bind(mJob[1])
-          .first<{ release_tag: string | null }>();
+          .first<{ release_tag: string | null; config_json: string | null }>();
         if (row?.release_tag) {
-          await deleteReleaseByTag(env, row.release_tag).catch(() => {});
+          const cfg = safeJsonParse<Partial<EncoderConfig>>(row.config_json, {});
+          await deleteReleaseByTag(env, row.release_tag, cfg.bunkrTransfer?.repo || null).catch(() => {});
         }
       }
       await ensurePreviewTable(env).catch(() => {});

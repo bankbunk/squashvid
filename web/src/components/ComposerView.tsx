@@ -181,6 +181,7 @@ interface ComposerViewProps {
   onOpenSettings?: () => void;
   runnerCores: number;
   isPrivateRepo?: boolean;
+  privateFallbackAvailable?: boolean;
   prefillUrl?: string | null;
   onPrefillConsumed?: () => void;
   onDispatched: (jobIds: string[]) => void;
@@ -206,6 +207,7 @@ export function ComposerView({
   onOpenSettings,
   runnerCores,
   isPrivateRepo = false,
+  privateFallbackAvailable = true,
   prefillUrl,
   onPrefillConsumed,
   onDispatched,
@@ -1678,9 +1680,11 @@ export function ComposerView({
           <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
           <span>
             <strong>Bunkr check warning:</strong> {bunkrHealth.error || 'Unavailable'}.{' '}
-            {state.config.fallbackToRelease
-              ? 'Private GitHub Release fallback is ON — finished encodes will still be saved safely.'
-              : 'Enable private GitHub Release fallback under Delivery if you want to dispatch anyway.'}
+            {!privateFallbackAvailable
+              ? 'No private fallback repo is configured — Bunkr uploads will fail if Bunkr stays offline.'
+              : state.config.fallbackToRelease
+                ? 'Private GitHub Release fallback is ON — finished encodes will be saved privately and auto-transferred to Bunkr once it recovers.'
+                : 'Enable private GitHub Release fallback under Delivery if you want to dispatch anyway.'}
           </span>
         </div>
       ) : null}

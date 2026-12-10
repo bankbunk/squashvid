@@ -20,6 +20,7 @@ import {
   SlidersHorizontal,
   Square,
   Trash2,
+  Upload,
   AlertTriangle,
   Sparkles,
   Clock,
@@ -478,6 +479,19 @@ export function JobsView({
       await onRefresh();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Retry failed', 'err');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleTransferToBunkr(jobId: string) {
+    setBusyId(jobId);
+    try {
+      await api.transferBunkrJob(jobId);
+      notify('Started transfer from private GitHub Release to Bunkr', 'ok');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not start Bunkr transfer', 'err');
     } finally {
       setBusyId(null);
     }
@@ -1006,6 +1020,13 @@ export function JobsView({
             const isSelected = active && selectedIds.has(job.id);
             const activeRelay = job.config?.telegramRelay || null;
             const relayBusy = Boolean(activeRelay && (activeRelay.status === 'queued' || activeRelay.status === 'running'));
+            const bunkrTransfer =
+              !active && job.status === 'completed' && job.release_tag && job.config?.bunkrTransfer && job.config.bunkrTransfer.status !== 'completed'
+                ? job.config.bunkrTransfer
+                : null;
+            const bunkrTransferRunning = Boolean(
+              bunkrTransfer && (bunkrTransfer.status === 'queued' || bunkrTransfer.status === 'running'),
+            );
             const canInstantJob = !active && job.status === 'completed' && canInstantCopyJobFiles(job);
             const canSendCompletedTg = !active && job.status === 'completed' && (allLinks.length > 0 || canInstantJob);
             const activeWantsTg =
@@ -1554,27 +1575,41 @@ export function JobsView({
                               </button>
                             </>
                           ) : job.status === 'completed' ? (
-                            allLinks.length === 1 ? (
-                              <a
-                                href={allLinks[0]}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="btn btn-xs btn-primary"
-                                title="Open video on Bunkr"
-                              >
-                                Open <ExternalLink size={10} />
-                              </a>
-                            ) : allLinks.length > 1 ? (
-                              <button
-                                type="button"
-                                className="btn btn-xs"
-                                onClick={() => void doCopy(`all-${job.id}`, allLinks.join('\n'), `Copied ${allLinks.length} links`)}
-                                title="Copy all output links"
-                              >
-                                {copiedKey === `all-${job.id}` ? <Check size={11} /> : <Copy size={11} />}
-                                Copy All ({allLinks.length})
-                              </button>
-                            ) : null
+                            <>
+                              {bunkrTransfer && !bunkrTransferRunning ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-xs btn-amber"
+                                  disabled={isBusy}
+                                  onClick={() => void handleTransferToBunkr(job.id)}
+                                  title="Transfer from private GitHub Release to Bunkr now and remove the temporary Release"
+                                >
+                                  {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Upload size={11} aria-hidden="true" />}
+                                  Transfer to Bunkr
+                                </button>
+                              ) : null}
+                              {allLinks.length === 1 ? (
+                                <a
+                                  href={allLinks[0]}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="btn btn-xs btn-primary"
+                                  title={job.destination === 'github_release' ? 'Open private GitHub Release asset' : 'Open video on Bunkr'}
+                                >
+                                  Open <ExternalLink size={10} />
+                                </a>
+                              ) : allLinks.length > 1 ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  onClick={() => void doCopy(`all-${job.id}`, allLinks.join('\n'), `Copied ${allLinks.length} links`)}
+                                  title="Copy all output links"
+                                >
+                                  {copiedKey === `all-${job.id}` ? <Check size={11} /> : <Copy size={11} />}
+                                  Copy All ({allLinks.length})
+                                </button>
+                              ) : null}
+                            </>
                           ) : (
                             <>
                               <button
@@ -1835,6 +1870,77 @@ export function JobsView({
                       ) : null}
                     </div>
                   </div>
+                  );
+                })() : null}
+
+                {/* Automatic Private GitHub Release -> Bunkr Transfer Banner */}
+                {bunkrTransfer ? (() => {
+                  const btRunning = bunkrTransfer.status === 'queued' || bunkrTransfer.status === 'running';
+                  const btRawLbl = (bunkrTransfer.stageLabel || 'Waiting for Bunkr…').trim();
+                  const btPctMatch = btRawLbl.match(/\s*\((\d+(?:\.\d+)?)%\)/);
+                  const btStagePct =
+                    bunkrTransfer.status === 'running'
+                      ? btPctMatch
+                        ? Math.max(0, Math.min(100, Number(btPctMatch[1])))
+                        : bunkrTransfer.progressPct > 0
+                          ? Math.min(100, bunkrTransfer.progressPct)
+                          : null
+                      : null;
+                  const btCleanLbl = btPctMatch
+                    ? btRawLbl.replace(btPctMatch[0], '').replace(/\s{2,}/g, ' ').trim()
+                    : btRawLbl;
+                  const btRemMs = bunkrTransfer.nextCheckAt ? Date.parse(bunkrTransfer.nextCheckAt) - Date.now() : NaN;
+                  const btNextTxt =
+                    bunkrTransfer.status === 'waiting' && Number.isFinite(btRemMs)
+                      ? btRemMs <= 15_000
+                        ? 'checking soon'
+                        : `next check in ${Math.ceil(btRemMs / 60_000)}m`
+                      : null;
+                  return (
+                    <div
+                      className={`relay-banner${bunkrTransfer.status === 'failed' ? ' is-failed' : ''}`}
+                      role={bunkrTransfer.status === 'failed' ? 'alert' : 'status'}
+                    >
+                      <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                        <div className="row-wrap mono" style={{ gap: 6, fontSize: 11.5, color: 'var(--text-2)' }}>
+                          {btRunning ? (
+                            <Loader2 size={12} className="spin" style={{ color: 'var(--cyan)' }} aria-hidden="true" />
+                          ) : bunkrTransfer.status === 'failed' ? (
+                            <AlertTriangle size={12} style={{ color: '#f87171' }} aria-hidden="true" />
+                          ) : (
+                            <Clock size={12} style={{ color: 'var(--amber)' }} aria-hidden="true" />
+                          )}
+                          {btStagePct !== null ? (
+                            <strong style={{ color: 'var(--cyan)' }}>{Math.round(btStagePct)}%</strong>
+                          ) : null}
+                          <span style={{ color: 'var(--text-1)', fontWeight: 500 }}>{btCleanLbl}</span>
+                          {btNextTxt ? <span>· {btNextTxt} · 0 runner min</span> : null}
+                          {btRunning && bunkrTransfer.speedText ? <span>· {bunkrTransfer.speedText}</span> : null}
+                          {btRunning && bunkrTransfer.etaSec && bunkrTransfer.etaSec > 0 ? (
+                            <span>· ETA {fmtDuration(bunkrTransfer.etaSec)}</span>
+                          ) : null}
+                        </div>
+                        <div className="row" style={{ gap: 5 }}>
+                          {btRunning && bunkrTransfer.ghRunUrl ? (
+                            <a href={bunkrTransfer.ghRunUrl} target="_blank" rel="noreferrer" className="btn btn-xs">
+                              Run <ExternalLink size={10} aria-hidden="true" />
+                            </a>
+                          ) : null}
+                        </div>
+                      </div>
+                      {btRunning ? (
+                        <progress
+                          className="relay-progress"
+                          max={100}
+                          value={btStagePct !== null ? Math.max(btStagePct > 0 ? 1 : 0, btStagePct) : undefined}
+                          aria-label={`Transferring ${job.title} to Bunkr`}
+                        />
+                      ) : bunkrTransfer.error && bunkrTransfer.status === 'failed' ? (
+                        <div className="mono" style={{ fontSize: 11, color: '#fca5a5', wordBreak: 'break-word' }}>
+                          {bunkrTransfer.error}
+                        </div>
+                      ) : null}
+                    </div>
                   );
                 })() : null}
 
