@@ -530,6 +530,9 @@ async function resolveBunkrFileMeta(rawUrl, env) {
   }
   let filename = fallbackName;
   let sizeBytes = fallbackSize;
+  let cdnHost;
+  let cdnStatus;
+  let cdnReachable;
   try {
     const rMeta = await fetchTimed(
       `https://${dlHost}${apiPath}`,
@@ -551,7 +554,9 @@ async function resolveBunkrFileMeta(rawUrl, env) {
       if (meta.mediafiles && meta.path) {
         try {
           const rawCdn = `${meta.mediafiles}${meta.path}`;
-          const cdnPath = decodeURIComponent(new URL(rawCdn).pathname);
+          const parsedCdn = new URL(rawCdn);
+          cdnHost = parsedCdn.hostname.toLowerCase();
+          const cdnPath = decodeURIComponent(parsedCdn.pathname);
           const rSign = await fetchTimed(
             `${signUrl}?path=${encodeURIComponent(cdnPath)}`,
             { headers: { Origin: `https://${dlHost}`, Referer: `https://${dlHost}/`, "User-Agent": BROWSER_UA } },
@@ -564,24 +569,31 @@ async function resolveBunkrFileMeta(rawUrl, env) {
               if (filename) signed.searchParams.set("n", filename);
               signed.searchParams.set("token", String(sig.token));
               signed.searchParams.set("ex", String(sig.ex));
-              const rProbe = await fetchTimed(
-                signed.toString(),
-                {
-                  method: "GET",
-                  headers: { Range: "bytes=0-0", Referer: `https://${dlHost}/`, "User-Agent": BROWSER_UA }
-                },
-                4e3
-              );
-              const cr = rProbe.headers.get("Content-Range") || "";
-              const mTot = cr.match(/\/(\d+)$/);
-              if (mTot) sizeBytes = Number(mTot[1]);
-              else {
-                const cl = rProbe.headers.get("Content-Length");
-                if (cl && /^\d+$/.test(cl) && Number(cl) > 1) sizeBytes = Number(cl);
-              }
               try {
-                await rProbe.body?.cancel();
+                const rProbe = await fetchTimed(
+                  signed.toString(),
+                  {
+                    method: "GET",
+                    headers: { Range: "bytes=0-0", Referer: `https://${dlHost}/`, "User-Agent": BROWSER_UA }
+                  },
+                  4500
+                );
+                cdnStatus = rProbe.status;
+                const ct = (rProbe.headers.get("Content-Type") || "").toLowerCase();
+                cdnReachable = (rProbe.status === 200 || rProbe.status === 206) && !ct.includes("text/html");
+                const cr = rProbe.headers.get("Content-Range") || "";
+                const mTot = cr.match(/\/(\d+)$/);
+                if (mTot) sizeBytes = Number(mTot[1]);
+                else {
+                  const cl = rProbe.headers.get("Content-Length");
+                  if (cl && /^\d+$/.test(cl) && Number(cl) > 1) sizeBytes = Number(cl);
+                }
+                try {
+                  await rProbe.body?.cancel();
+                } catch {
+                }
               } catch {
+                cdnReachable = false;
               }
             }
           }
@@ -598,7 +610,10 @@ async function resolveBunkrFileMeta(rawUrl, env) {
     filename: filename || `bunkr_${fileId}.mp4`,
     sizeBytes,
     canonicalUrl: workingUrl,
-    dlHost
+    dlHost,
+    cdnHost,
+    cdnStatus,
+    cdnReachable
   };
 }
 async function resolveBunkrAlbumMeta(rawUrl, env) {
@@ -3498,7 +3513,8 @@ async function cancelJobCleanly(env, jobId, source = "web") {
     };
   }
   const parsedCfg = safeJsonParse(row.config_json, {});
-  const isDeferredSeedbox = parsedCfg.seedboxDeferred === true && !row.gh_run_id;
+  const drObj = parsedCfg.deferredRetry;
+  const isDeferredSeedbox = (parsedCfg.seedboxDeferred === true || drObj?.active === true) && !row.gh_run_id;
   let runId = row.gh_run_id;
   let runUrl = row.gh_run_url;
   if (!runId && !isDeferredSeedbox && row.batch_id) {
@@ -8562,6 +8578,278 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
   };
 }
 
+// functions/_lib/retry-watcher.ts
+var MAX_DEFERRED_RETRIES = 15;
+var POLL_COOLDOWN_MS = 2e4;
+var lastPollCheckMs = 0;
+var ELIGIBLE_SOURCE_TYPES = /* @__PURE__ */ new Set([
+  "bunkr",
+  "direct",
+  "archive",
+  "gofile",
+  "pixeldrain",
+  "mediafire",
+  "dropbox",
+  "embed",
+  "ytdlp",
+  "hls",
+  "auto"
+]);
+var PERMANENT_ERROR_RE = /\b(404|410|not found|deleted|invalid password|wrong password|encrypted archive|html webpage|ffmpeg|encoder|corrupt|unsupported|quota|bunkr upload failed|telegram|cancelled|invalid url|zero files|no downloadable files)\b/i;
+var TRANSIENT_ERROR_RE = /(read timed out|connect\s*timeout|connection timed out|timeouterror|timed out|download stalled|download interrupted after|http\s*(408|425|429|500|502|503|504|520|521|522|523|524)\b|incompleteread|chunkedencodingerror|connectionerror|connection broken|connection reset|remote end closed|bunkr metadata api|bunkr cdn sign api|could not resolve bunkr file download page)/i;
+function getRetryIntervalMs(attemptNumber) {
+  if (attemptNumber <= 6) return 5 * 6e4;
+  if (attemptNumber <= 12) return 10 * 6e4;
+  return 15 * 6e4;
+}
+function formatWaitMin(ms) {
+  const m = Math.max(1, Math.round(ms / 6e4));
+  return `${m}m`;
+}
+function extractCdnHost(errorMsg) {
+  const m = errorMsg.match(/host=['"]([a-z0-9.-]+\.[a-z]{2,})['"]/i);
+  return m ? m[1].toLowerCase() : null;
+}
+function isTransientSourceFailure(sourceType, errorMsg, outputSizeBytes) {
+  const st = (sourceType || "auto").toLowerCase();
+  if (!ELIGIBLE_SOURCE_TYPES.has(st)) return false;
+  if (typeof outputSizeBytes === "number" && outputSizeBytes > 0) return false;
+  const err = (errorMsg || "").trim();
+  if (!err) return false;
+  if (PERMANENT_ERROR_RE.test(err)) return false;
+  return TRANSIENT_ERROR_RE.test(err);
+}
+function buildDeferredStageLabel(state) {
+  const hostNote = state.cdnHost ? ` (${state.cdnHost})` : "";
+  const waitMs = Math.max(6e4, Date.parse(state.nextCheckAt) - Date.now());
+  return `Source offline${hostNote} \xB7 auto-retry ${state.attempt}/${state.maxAttempts} \xB7 next in ${formatWaitMin(waitMs)}`;
+}
+async function probeDirectHttpReachable(rawUrl, referer) {
+  let host = "";
+  try {
+    host = new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return { status: "not_found" };
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 4500);
+  try {
+    const hdrs = {
+      Range: "bytes=0-0",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    };
+    if (referer) hdrs.Referer = referer;
+    const r = await fetch(rawUrl, { method: "GET", headers: hdrs, redirect: "follow", signal: ac.signal });
+    try {
+      await r.body?.cancel();
+    } catch {
+    }
+    if (r.status === 404 || r.status === 410) return { status: "not_found", httpStatus: r.status, host };
+    if (r.status === 408 || r.status === 429 || r.status >= 500) {
+      return { status: "transient", httpStatus: r.status, host };
+    }
+    return { status: "ok", httpStatus: r.status, host };
+  } catch {
+    return { status: "transient", host };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function checkDeferredRetryJobs(env, opts = {}) {
+  const nowMs = Date.now();
+  if (!opts.force && nowMs - lastPollCheckMs < POLL_COOLDOWN_MS) {
+    return { checked: 0, stillOffline: 0, dispatched: 0, failed: 0 };
+  }
+  lastPollCheckMs = nowMs;
+  const { results } = await env.DB.prepare(
+    `SELECT id, batch_id, title, source_url, source_type, config_json, updated_at
+     FROM jobs
+     WHERE status = 'queued'
+       AND gh_run_id IS NULL
+       AND INSTR(config_json, '"deferredRetry":{"active":true') > 0
+     ORDER BY updated_at ASC
+     LIMIT 20`
+  ).all();
+  const rows = results || [];
+  if (!rows.length) {
+    return { checked: 0, stillOffline: 0, dispatched: 0, failed: 0 };
+  }
+  let checked = 0;
+  let stillOffline = 0;
+  let dispatched = 0;
+  let failed = 0;
+  const maxProbesThisTick = 6;
+  for (const row of rows) {
+    if (checked >= maxProbesThisTick) break;
+    const cfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+    const dr = cfg.deferredRetry;
+    if (!dr || !dr.active) continue;
+    const dueMs = Date.parse(dr.nextCheckAt || "");
+    if (Number.isFinite(dueMs) && nowMs < dueMs) continue;
+    checked++;
+    const ts = nowIso();
+    const st = (row.source_type || "auto").toLowerCase();
+    const isBunkrFile = st === "bunkr" && !/\/a\/[A-Za-z0-9_-]+/i.test(row.source_url || "");
+    let probeOutcome = "ready";
+    let detectedHost = dr.cdnHost || null;
+    let probeErr = dr.lastError || "Source temporarily unreachable";
+    if (isBunkrFile) {
+      const bf = await resolveBunkrFileMeta(row.source_url, env).catch(() => null);
+      if (bf?.notFound) {
+        probeOutcome = "not_found";
+        probeErr = bf.error || "Bunkr file not found or deleted (HTTP 404)";
+      } else if (!bf || !bf.ok || bf.cdnReachable === false) {
+        probeOutcome = "offline";
+        if (bf?.cdnHost) detectedHost = bf.cdnHost;
+        probeErr = bf?.cdnStatus ? `Bunkr CDN ${detectedHost || ""} returned HTTP ${bf.cdnStatus}`.trim() : `Bunkr CDN ${detectedHost || ""} timed out`.trim();
+      } else {
+        probeOutcome = "ready";
+        if (bf.cdnHost) detectedHost = bf.cdnHost;
+      }
+    } else if ((st === "direct" || st === "archive") && /^https?:\/\//i.test(row.source_url || "") && (!Array.isArray(cfg.sourceUrls) || cfg.sourceUrls.length <= 1)) {
+      const pr = await probeDirectHttpReachable(row.source_url, cfg.referer || void 0);
+      if (pr.host) detectedHost = pr.host;
+      if (pr.status === "not_found") {
+        probeOutcome = "not_found";
+        probeErr = `Source file not found (HTTP ${pr.httpStatus || 404})`;
+      } else if (pr.status === "transient") {
+        probeOutcome = "offline";
+        probeErr = pr.httpStatus ? `Source ${detectedHost || ""} returned HTTP ${pr.httpStatus}`.trim() : `Source ${detectedHost || ""} timed out`.trim();
+      } else {
+        probeOutcome = "ready";
+      }
+    }
+    if (probeOutcome === "not_found") {
+      const cleanCfg = { ...cfg };
+      delete cleanCfg.deferredRetry;
+      await env.DB.prepare(
+        `UPDATE jobs
+         SET status = 'failed', stage_label = 'Failed', error_message = ?, config_json = ?, updated_at = ?, completed_at = ?
+         WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL`
+      ).bind(probeErr, JSON.stringify(cleanCfg), ts, ts, row.id).run();
+      await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(row.id).run();
+      failed++;
+      continue;
+    }
+    if (probeOutcome === "offline") {
+      const nextAttempt = dr.attempt + 1;
+      if (nextAttempt > dr.maxAttempts) {
+        const cleanCfg = { ...cfg };
+        delete cleanCfg.deferredRetry;
+        const finalErr = `Source stayed unreachable after ${dr.maxAttempts} auto-checks (~2h): ${probeErr}`;
+        await env.DB.prepare(
+          `UPDATE jobs
+           SET status = 'failed', stage_label = 'Failed', error_message = ?, config_json = ?, updated_at = ?, completed_at = ?
+           WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL`
+        ).bind(finalErr, JSON.stringify(cleanCfg), ts, ts, row.id).run();
+        await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(row.id).run();
+        await logActivity(env, {
+          level: "err",
+          category: "job",
+          action: "job.deferred_retry_exhausted",
+          message: `"${row.title.slice(0, 70)}" stayed unreachable after ${dr.maxAttempts} checks`,
+          entityId: row.id
+        }).catch(() => {
+        });
+        failed++;
+      } else {
+        const intervalMs = getRetryIntervalMs(nextAttempt);
+        const nextDr = {
+          ...dr,
+          active: true,
+          attempt: nextAttempt,
+          nextCheckAt: new Date(nowMs + intervalMs).toISOString(),
+          lastError: probeErr.slice(0, 300),
+          cdnHost: detectedHost
+        };
+        const nextCfg2 = { ...cfg, deferredRetry: nextDr };
+        await env.DB.prepare(
+          `UPDATE jobs
+           SET stage_label = ?, config_json = ?, updated_at = ?
+           WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL
+             AND INSTR(config_json, '"deferredRetry":{"active":true') > 0`
+        ).bind(buildDeferredStageLabel(nextDr), JSON.stringify(nextCfg2), ts, row.id).run();
+        stillOffline++;
+      }
+      continue;
+    }
+    const claimedDr = {
+      ...dr,
+      active: false,
+      cdnHost: detectedHost
+    };
+    const nextCfg = { ...cfg, deferredRetry: claimedDr };
+    const claimRes = await env.DB.prepare(
+      `UPDATE jobs
+       SET stage_label = ?, config_json = ?, updated_at = ?
+       WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL
+         AND INSTR(config_json, '"deferredRetry":{"active":true') > 0`
+    ).bind("Source back online \xB7 starting GitHub runner...", JSON.stringify(nextCfg), ts, row.id).run();
+    const changes = Number(claimRes.meta?.changes || 0);
+    if (changes !== 1) continue;
+    try {
+      const disp = await dispatchCompressWorkflow(env, [row.id], 1);
+      await saveDispatchedRunInfo(env, [row.id], disp);
+      dispatched++;
+      await logActivity(env, {
+        level: "ok",
+        category: "job",
+        action: "job.deferred_retry_dispatched",
+        message: `"${row.title.slice(0, 70)}" came back online \u2014 auto-started runner (check ${dr.attempt}/${dr.maxAttempts})`,
+        entityId: row.id,
+        details: { runId: disp.runId, attempt: dr.attempt, cdnHost: detectedHost }
+      }).catch(() => {
+      });
+    } catch {
+      const rollbackDr = {
+        ...dr,
+        active: true,
+        nextCheckAt: new Date(nowMs + 2 * 6e4).toISOString()
+      };
+      const rbCfg = { ...cfg, deferredRetry: rollbackDr };
+      await env.DB.prepare(
+        `UPDATE jobs SET stage_label = ?, config_json = ?, updated_at = ?
+         WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL`
+      ).bind("Source online \xB7 GitHub busy, retrying shortly...", JSON.stringify(rbCfg), nowIso(), row.id).run().catch(() => {
+      });
+    }
+  }
+  return { checked, stillOffline, dispatched, failed };
+}
+async function triggerDeferredRetryNow(env, jobId) {
+  const row = await env.DB.prepare(
+    `SELECT id, title, status, gh_run_id, config_json FROM jobs WHERE id = ?`
+  ).bind(jobId).first();
+  if (!row) return { ok: false, error: "Job not found" };
+  const cfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
+  if (row.status !== "queued" || row.gh_run_id || !cfg.deferredRetry?.active) {
+    return { ok: false, error: "Job is not waiting for auto-retry" };
+  }
+  const ts = nowIso();
+  const nextDr = { ...cfg.deferredRetry, active: false };
+  const nextCfg = { ...cfg, deferredRetry: nextDr };
+  const claim = await env.DB.prepare(
+    `UPDATE jobs
+     SET stage_label = 'Retrying now \xB7 starting GitHub runner...', config_json = ?, updated_at = ?
+     WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL
+       AND INSTR(config_json, '"deferredRetry":{"active":true') > 0`
+  ).bind(JSON.stringify(nextCfg), ts, jobId).run();
+  if (Number(claim.meta?.changes || 0) !== 1) {
+    return { ok: false, error: "Job was already dispatched" };
+  }
+  try {
+    const disp = await dispatchCompressWorkflow(env, [jobId], 1);
+    await saveDispatchedRunInfo(env, [jobId], disp);
+    return { ok: true, runId: disp.runId };
+  } catch (err) {
+    await env.DB.prepare(
+      `UPDATE jobs SET stage_label = ?, config_json = ?, updated_at = ? WHERE id = ? AND status = 'queued' AND gh_run_id IS NULL`
+    ).bind(buildDeferredStageLabel(cfg.deferredRetry), row.config_json, nowIso(), jobId).run().catch(() => {
+    });
+    return { ok: false, error: err instanceof Error ? err.message : "GitHub dispatch failed" };
+  }
+}
+
 // functions/api/[[route]].ts
 function parseRelayParentId(id) {
   const m = String(id || "").match(/^rel_([A-Za-z0-9_-]+)__[A-Za-z0-9_-]+$/);
@@ -8821,6 +9109,7 @@ async function reconcileActiveJobs(env, opts) {
      WHERE status NOT IN ('completed','failed','cancelled')
        AND updated_at < ?
        AND NOT (gh_run_id IS NULL AND INSTR(config_json, '"seedboxDeferred":true') > 0)
+       AND NOT (gh_run_id IS NULL AND INSTR(config_json, '"deferredRetry":{"active":true') > 0)
      ORDER BY created_at DESC LIMIT 250`
   ).bind(staleCutoff).all();
   if (!results?.length) return;
@@ -9766,6 +10055,66 @@ async function handleWebhook(ctx, path) {
     const status = d.status === "completed" ? "completed" : "failed";
     const ts = nowIso();
     const files = Array.isArray(d.files) ? d.files : [];
+    if (status === "failed") {
+      const errMsgRaw = d.error_message ? String(d.error_message).slice(0, 1e3) : "";
+      const preRow = await env.DB.prepare(
+        "SELECT id, status, title, source_url, source_type, config_json FROM jobs WHERE id = ?"
+      ).bind(jobId).first();
+      if (preRow && preRow.status !== "cancelled" && isTransientSourceFailure(
+        preRow.source_type,
+        errMsgRaw,
+        typeof d.output_size_bytes === "number" ? d.output_size_bytes : null
+      )) {
+        const preCfg = {
+          ...BASE_ENCODER_CONFIG,
+          ...safeJsonParse(preRow.config_json, {})
+        };
+        const prevDr = preCfg.deferredRetry;
+        const nextAttempt = (prevDr?.attempt || 0) + 1;
+        const maxAtt = prevDr?.maxAttempts || MAX_DEFERRED_RETRIES;
+        if (nextAttempt <= maxAtt) {
+          const intervalMs = getRetryIntervalMs(nextAttempt);
+          const nextDr = {
+            active: true,
+            attempt: nextAttempt,
+            maxAttempts: maxAtt,
+            nextCheckAt: new Date(Date.now() + intervalMs).toISOString(),
+            startedAt: prevDr?.startedAt || ts,
+            lastError: errMsgRaw.slice(0, 300),
+            cdnHost: extractCdnHost(errMsgRaw) || prevDr?.cdnHost || null
+          };
+          const nextCfg = { ...preCfg, deferredRetry: nextDr };
+          const deferStage = buildDeferredStageLabel(nextDr);
+          await env.DB.prepare(
+            `UPDATE jobs
+             SET status = 'queued',
+                 stage_label = ?,
+                 progress_pct = 0,
+                 speed_text = NULL,
+                 eta_sec = NULL,
+                 gh_run_id = NULL,
+                 gh_run_url = NULL,
+                 error_message = NULL,
+                 completed_at = NULL,
+                 config_json = ?,
+                 updated_at = ?
+             WHERE id = ? AND status != 'cancelled'`
+          ).bind(deferStage, JSON.stringify(nextCfg), ts, jobId).run();
+          ctx.waitUntil(
+            logActivity(env, {
+              level: "warn",
+              category: "job",
+              action: "job.deferred_retry",
+              message: `"${preRow.title.slice(0, 70)}" source offline \u2014 queued auto-retry ${nextAttempt}/${maxAtt} (0 runner minutes used)`,
+              entityId: jobId,
+              details: { attempt: nextAttempt, maxAttempts: maxAtt, cdnHost: nextDr.cdnHost, error: nextDr.lastError }
+            }).catch(() => {
+            })
+          );
+          return json({ ok: true, deferred: true, attempt: nextAttempt, nextCheckAt: nextDr.nextCheckAt });
+        }
+      }
+    }
     const albumSynced = d.album_synced === true;
     await env.DB.prepare(
       `UPDATE jobs SET
@@ -9862,8 +10211,9 @@ async function handleWebhook(ctx, path) {
     const deliveredRecs = mergeUniqueRecipientIds(
       Array.isArray(d.delivered_recipients) ? d.delivered_recipients : null
     );
-    if (status === "completed" && (deliveredMsgs.length > 0 || deliveredRecs.length > 0)) {
+    if (status === "completed" && (deliveredMsgs.length > 0 || deliveredRecs.length > 0 || jobCfg.deferredRetry)) {
       const mergedCfg = { ...jobCfg };
+      delete mergedCfg.deferredRetry;
       if (deliveredMsgs.length > 0) {
         mergedCfg.telegramDeliveredMsgs = mergeDeliveredMsgRefs(jobCfg.telegramDeliveredMsgs, deliveredMsgs);
       }
@@ -10282,6 +10632,12 @@ async function handleWebhook(ctx, path) {
   }
   if (request.method === "POST" && path === "/api/webhook/maintenance") {
     const seedbox = await checkDeferredSeedboxJobs(env, { force: true, source: "cron" });
+    const autoRetry = await checkDeferredRetryJobs(env, { force: true, source: "cron" }).catch(() => ({
+      checked: 0,
+      stillOffline: 0,
+      dispatched: 0,
+      failed: 0
+    }));
     await reconcileActiveJobs(env, { force: true }).catch(() => {
     });
     await maybeAutoPurgeOldRuns(env).catch(() => {
@@ -10317,6 +10673,7 @@ async function handleWebhook(ctx, path) {
     return json({
       ok: true,
       seedbox,
+      autoRetry,
       reconciled: true,
       cleanedPayloads,
       cleanedInspections
@@ -10989,6 +11346,8 @@ var onRequest = async (ctx) => {
           });
         }
         await checkDeferredSeedboxJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
+        });
+        await checkDeferredRetryJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
         });
       }
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
@@ -12137,6 +12496,12 @@ var onRequest = async (ctx) => {
         slidingCookie
       );
     }
+    const mRetryNow = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry-now$/);
+    if (mRetryNow && request.method === "POST") {
+      const res = await triggerDeferredRetryNow(env, mRetryNow[1]);
+      if (!res.ok) return errorJson(res.error || "Could not retry job now", 400);
+      return withCookie(json({ ok: true, runId: res.runId ?? null }), slidingCookie);
+    }
     const mRetry = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry$/);
     if (mRetry && request.method === "POST") {
       const orig = await env.DB.prepare("SELECT * FROM jobs WHERE id = ?").bind(mRetry[1]).first();
@@ -12148,6 +12513,7 @@ var onRequest = async (ctx) => {
       delete nextCfg.skipEncodeDelivery;
       delete nextCfg.skipEncodeRecipients;
       delete nextCfg.seedboxDeferred;
+      delete nextCfg.deferredRetry;
       const retryDelivery = nextCfg.delivery === "telegram" || nextCfg.delivery === "both" ? nextCfg.delivery : orig.destination === "telegram" || orig.destination === "both" ? orig.destination : "bunkr";
       let validatedRetryRecs;
       if (retryDelivery === "telegram" || retryDelivery === "both") {

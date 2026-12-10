@@ -80,7 +80,8 @@ export async function cancelJobCleanly(
   }
 
   const parsedCfg = safeJsonParse<Record<string, unknown>>(row.config_json, {});
-  const isDeferredSeedbox = parsedCfg.seedboxDeferred === true && !row.gh_run_id;
+  const drObj = parsedCfg.deferredRetry as { active?: boolean } | null | undefined;
+  const isDeferredSeedbox = (parsedCfg.seedboxDeferred === true || drObj?.active === true) && !row.gh_run_id;
 
   let runId = row.gh_run_id;
   let runUrl = row.gh_run_url;

@@ -419,6 +419,10 @@ export const api = {
   jobPreviewUrl: (id: string, size: 'thumb' | 'full' = 'thumb', fileIndex?: number) =>
     `/api/jobs/${encodeURIComponent(id)}/preview?size=${size}${fileIndex && fileIndex >= 1 ? `&idx=${fileIndex}` : ''}`,
 
+  retryJobNow: (id: string) =>
+    req<{ ok: boolean; runId: number | null }>(`/api/jobs/${encodeURIComponent(id)}/retry-now`, {
+      method: 'POST',
+    }),
   retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string; archivePassword?: string }) =>
     req<{ ok: boolean; jobId: string; deferred?: boolean }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
       method: 'POST',

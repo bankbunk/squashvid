@@ -92,6 +92,15 @@ import {
 } from '../_lib/seedbox.ts';
 import { checkDeferredSeedboxJobs } from '../_lib/seedbox-watcher.ts';
 import {
+  buildDeferredStageLabel,
+  checkDeferredRetryJobs,
+  extractCdnHost,
+  getRetryIntervalMs,
+  isTransientSourceFailure,
+  MAX_DEFERRED_RETRIES,
+  triggerDeferredRetryNow,
+} from '../_lib/retry-watcher.ts';
+import {
   BASE_ENCODER_CONFIG,
   BUILTIN_PRESETS,
   DEFAULT_APP_SETTINGS,
@@ -433,6 +442,7 @@ async function reconcileActiveJobs(env: Env, opts?: { force?: boolean }): Promis
      WHERE status NOT IN ('completed','failed','cancelled')
        AND updated_at < ?
        AND NOT (gh_run_id IS NULL AND INSTR(config_json, '"seedboxDeferred":true') > 0)
+       AND NOT (gh_run_id IS NULL AND INSTR(config_json, '"deferredRetry":{"active":true') > 0)
      ORDER BY created_at DESC LIMIT 250`,
   )
     .bind(staleCutoff)
@@ -1602,6 +1612,83 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     const ts = nowIso();
     const files = Array.isArray(d.files) ? (d.files as Array<Record<string, unknown>>) : [];
 
+    // Zero-runner auto-retry: if a download failed due to a transient upstream CDN outage (502/timeout/IncompleteRead),
+    // keep job_payloads intact, release the GitHub runner immediately, and let the 1-minute cron probe & resume!
+    if (status === 'failed') {
+      const errMsgRaw = d.error_message ? String(d.error_message).slice(0, 1000) : '';
+      const preRow = await env.DB.prepare(
+        'SELECT id, status, title, source_url, source_type, config_json FROM jobs WHERE id = ?',
+      )
+        .bind(jobId)
+        .first<{
+          id: string;
+          status: string;
+          title: string;
+          source_url: string;
+          source_type: string;
+          config_json: string;
+        }>();
+      if (
+        preRow &&
+        preRow.status !== 'cancelled' &&
+        isTransientSourceFailure(
+          preRow.source_type,
+          errMsgRaw,
+          typeof d.output_size_bytes === 'number' ? d.output_size_bytes : null,
+        )
+      ) {
+        const preCfg: EncoderConfig = {
+          ...BASE_ENCODER_CONFIG,
+          ...safeJsonParse<Partial<EncoderConfig>>(preRow.config_json, {}),
+        };
+        const prevDr = preCfg.deferredRetry;
+        const nextAttempt = (prevDr?.attempt || 0) + 1;
+        const maxAtt = prevDr?.maxAttempts || MAX_DEFERRED_RETRIES;
+        if (nextAttempt <= maxAtt) {
+          const intervalMs = getRetryIntervalMs(nextAttempt);
+          const nextDr = {
+            active: true,
+            attempt: nextAttempt,
+            maxAttempts: maxAtt,
+            nextCheckAt: new Date(Date.now() + intervalMs).toISOString(),
+            startedAt: prevDr?.startedAt || ts,
+            lastError: errMsgRaw.slice(0, 300),
+            cdnHost: extractCdnHost(errMsgRaw) || prevDr?.cdnHost || null,
+          };
+          const nextCfg: EncoderConfig = { ...preCfg, deferredRetry: nextDr };
+          const deferStage = buildDeferredStageLabel(nextDr);
+          await env.DB.prepare(
+            `UPDATE jobs
+             SET status = 'queued',
+                 stage_label = ?,
+                 progress_pct = 0,
+                 speed_text = NULL,
+                 eta_sec = NULL,
+                 gh_run_id = NULL,
+                 gh_run_url = NULL,
+                 error_message = NULL,
+                 completed_at = NULL,
+                 config_json = ?,
+                 updated_at = ?
+             WHERE id = ? AND status != 'cancelled'`,
+          )
+            .bind(deferStage, JSON.stringify(nextCfg), ts, jobId)
+            .run();
+          ctx.waitUntil(
+            logActivity(env, {
+              level: 'warn',
+              category: 'job',
+              action: 'job.deferred_retry',
+              message: `"${preRow.title.slice(0, 70)}" source offline — queued auto-retry ${nextAttempt}/${maxAtt} (0 runner minutes used)`,
+              entityId: jobId,
+              details: { attempt: nextAttempt, maxAttempts: maxAtt, cdnHost: nextDr.cdnHost, error: nextDr.lastError },
+            }).catch(() => {}),
+          );
+          return json({ ok: true, deferred: true, attempt: nextAttempt, nextCheckAt: nextDr.nextCheckAt });
+        }
+      }
+    }
+
     const albumSynced = d.album_synced === true;
     await env.DB.prepare(
       `UPDATE jobs SET
@@ -1716,8 +1803,9 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     const deliveredRecs = mergeUniqueRecipientIds(
       Array.isArray(d.delivered_recipients) ? (d.delivered_recipients as string[]) : null,
     );
-    if (status === 'completed' && (deliveredMsgs.length > 0 || deliveredRecs.length > 0)) {
+    if (status === 'completed' && (deliveredMsgs.length > 0 || deliveredRecs.length > 0 || jobCfg.deferredRetry)) {
       const mergedCfg: Partial<EncoderConfig> = { ...jobCfg };
+      delete mergedCfg.deferredRetry;
       if (deliveredMsgs.length > 0) {
         mergedCfg.telegramDeliveredMsgs = mergeDeliveredMsgRefs(jobCfg.telegramDeliveredMsgs, deliveredMsgs);
       }
@@ -2249,6 +2337,12 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
   // 3. Throttled housekeeping (expired previews, old workflow logs if autoPurgeLogs=on, stale inspections, orphaned job_payloads)
   if (request.method === 'POST' && path === '/api/webhook/maintenance') {
     const seedbox = await checkDeferredSeedboxJobs(env, { force: true, source: 'cron' });
+    const autoRetry = await checkDeferredRetryJobs(env, { force: true, source: 'cron' }).catch(() => ({
+      checked: 0,
+      stillOffline: 0,
+      dispatched: 0,
+      failed: 0,
+    }));
     await reconcileActiveJobs(env, { force: true }).catch(() => {});
     await maybeAutoPurgeOldRuns(env).catch(() => {});
     await maybePurgeOldPreviews(env).catch(() => {});
@@ -2290,6 +2384,7 @@ async function handleWebhook(ctx: AppContext, path: string): Promise<Response> {
     return json({
       ok: true,
       seedbox,
+      autoRetry,
       reconciled: true,
       cleanedPayloads,
       cleanedInspections,
@@ -3082,8 +3177,9 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           await reconcileActiveJobs(env, { force: recParam === 'force' }).catch(() => {});
           await maybeAutoPurgeOldRuns(env).catch(() => {});
         }
-        // Sync live Seedbox progress & auto-dispatch any deferred Seedbox jobs that just hit 100%
+        // Sync live Seedbox progress & auto-dispatch any deferred Seedbox or offline-source retry jobs
         await checkDeferredSeedboxJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
+        await checkDeferredRetryJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
       }
       const statusFilter = (url.searchParams.get('status') || 'all').toLowerCase();
       const q = (url.searchParams.get('q') || '').trim().toLowerCase();
@@ -4562,6 +4658,13 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       );
     }
 
+    const mRetryNow = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry-now$/);
+    if (mRetryNow && request.method === 'POST') {
+      const res = await triggerDeferredRetryNow(env, mRetryNow[1]);
+      if (!res.ok) return errorJson(res.error || 'Could not retry job now', 400);
+      return withCookie(json({ ok: true, runId: res.runId ?? null }), slidingCookie);
+    }
+
     const mRetry = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry$/);
     if (mRetry && request.method === 'POST') {
       const orig = await env.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(mRetry[1]).first<Record<string, unknown>>();
@@ -4579,6 +4682,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       delete nextCfg.skipEncodeDelivery;
       delete nextCfg.skipEncodeRecipients;
       delete nextCfg.seedboxDeferred;
+      delete nextCfg.deferredRetry;
       const retryDelivery =
         nextCfg.delivery === 'telegram' || nextCfg.delivery === 'both'
           ? nextCfg.delivery

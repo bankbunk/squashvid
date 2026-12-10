@@ -209,6 +209,16 @@ export interface TelegramDeliveredMessageRef {
   fileUrl?: string | null;
 }
 
+export interface DeferredRetryState {
+  active: boolean;
+  attempt: number;
+  maxAttempts: number;
+  nextCheckAt: string;
+  startedAt: string;
+  lastError: string;
+  cdnHost?: string | null;
+}
+
 export interface EncoderConfig {
   // Video tab
   videoCodec: VideoCodec;
@@ -279,6 +289,7 @@ export interface EncoderConfig {
   seedboxSelectedPaths?: string[]; // Exact relative paths in torrent for path-first matching
   seedboxDeferred?: boolean; // True while waiting on Seedbox to reach 100% before launching GitHub Actions
   seedboxDeferredMaxParallel?: number; // Preserved maxParallel cap for deferred Seedbox batch dispatch
+  deferredRetry?: DeferredRetryState | null; // Zero-runner background auto-retry when an upstream CDN node is temporarily offline
   seedboxPublicAutoUpload?: boolean; // Safe adaptive upload guard for Squash-owned public torrents while downloading
   seedboxInitialUpLimitBytes?: number; // Initial upload limit bytes set at staging
   skipEncodeRequested?: boolean; // Mid-job signal to abort FFmpeg and upload raw downloaded file directly

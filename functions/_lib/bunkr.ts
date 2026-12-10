@@ -336,6 +336,9 @@ export interface ResolvedBunkrFile {
   sizeBytes?: number | null;
   canonicalUrl?: string;
   dlHost?: string;
+  cdnHost?: string;
+  cdnStatus?: number;
+  cdnReachable?: boolean;
   error?: string;
 }
 
@@ -427,6 +430,9 @@ export async function resolveBunkrFileMeta(rawUrl: string, env?: Env): Promise<R
   // Call JSON metadata endpoint
   let filename = fallbackName;
   let sizeBytes = fallbackSize;
+  let cdnHost: string | undefined;
+  let cdnStatus: number | undefined;
+  let cdnReachable: boolean | undefined;
   try {
     const rMeta = await fetchTimed(
       `https://${dlHost}${apiPath}`,
@@ -449,7 +455,9 @@ export async function resolveBunkrFileMeta(rawUrl: string, env?: Env): Promise<R
         // Fetch exact byte size via signed Range 0-0 probe (fast, confirms CDN liveness)
         try {
           const rawCdn = `${meta.mediafiles}${meta.path}`;
-          const cdnPath = decodeURIComponent(new URL(rawCdn).pathname);
+          const parsedCdn = new URL(rawCdn);
+          cdnHost = parsedCdn.hostname.toLowerCase();
+          const cdnPath = decodeURIComponent(parsedCdn.pathname);
           const rSign = await fetchTimed(
             `${signUrl}?path=${encodeURIComponent(cdnPath)}`,
             { headers: { Origin: `https://${dlHost}`, Referer: `https://${dlHost}/`, 'User-Agent': BROWSER_UA } },
@@ -462,25 +470,32 @@ export async function resolveBunkrFileMeta(rawUrl: string, env?: Env): Promise<R
               if (filename) signed.searchParams.set('n', filename);
               signed.searchParams.set('token', String(sig.token));
               signed.searchParams.set('ex', String(sig.ex));
-              const rProbe = await fetchTimed(
-                signed.toString(),
-                {
-                  method: 'GET',
-                  headers: { Range: 'bytes=0-0', Referer: `https://${dlHost}/`, 'User-Agent': BROWSER_UA },
-                },
-                4000,
-              );
-              const cr = rProbe.headers.get('Content-Range') || '';
-              const mTot = cr.match(/\/(\d+)$/);
-              if (mTot) sizeBytes = Number(mTot[1]);
-              else {
-                const cl = rProbe.headers.get('Content-Length');
-                if (cl && /^\d+$/.test(cl) && Number(cl) > 1) sizeBytes = Number(cl);
-              }
               try {
-                await rProbe.body?.cancel();
+                const rProbe = await fetchTimed(
+                  signed.toString(),
+                  {
+                    method: 'GET',
+                    headers: { Range: 'bytes=0-0', Referer: `https://${dlHost}/`, 'User-Agent': BROWSER_UA },
+                  },
+                  4500,
+                );
+                cdnStatus = rProbe.status;
+                const ct = (rProbe.headers.get('Content-Type') || '').toLowerCase();
+                cdnReachable = (rProbe.status === 200 || rProbe.status === 206) && !ct.includes('text/html');
+                const cr = rProbe.headers.get('Content-Range') || '';
+                const mTot = cr.match(/\/(\d+)$/);
+                if (mTot) sizeBytes = Number(mTot[1]);
+                else {
+                  const cl = rProbe.headers.get('Content-Length');
+                  if (cl && /^\d+$/.test(cl) && Number(cl) > 1) sizeBytes = Number(cl);
+                }
+                try {
+                  await rProbe.body?.cancel();
+                } catch {
+                  /* ignore */
+                }
               } catch {
-                /* ignore */
+                cdnReachable = false;
               }
             }
           }
@@ -501,6 +516,9 @@ export async function resolveBunkrFileMeta(rawUrl: string, env?: Env): Promise<R
     sizeBytes,
     canonicalUrl: workingUrl,
     dlHost,
+    cdnHost,
+    cdnStatus,
+    cdnReachable,
   };
 }
 

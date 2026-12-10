@@ -470,6 +470,19 @@ export function JobsView({
     }
   }
 
+  async function handleRetryNow(jobId: string) {
+    setBusyId(jobId);
+    try {
+      await api.retryJobNow(jobId);
+      notify('Retrying job now — starting GitHub runner', 'ok');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Retry failed', 'err');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleRetry(job: JobRecord, recipientIds?: string[]) {
     const wantsTg =
       job.destination === 'telegram' ||
@@ -1051,8 +1064,14 @@ export function JobsView({
             const copyableSource = Boolean(job.source_url && /^(https?:|magnet:)/i.test(job.source_url));
             const showSourceLine = hasHttpSource && job.status !== 'completed';
             const isSeedboxStage = /^Giga-Rapid:/i.test(job.stage_label || '');
+            const deferredRetry = active && !job.gh_run_id && job.config?.deferredRetry?.active ? job.config.deferredRetry : null;
+            const deferredWaitMin = deferredRetry
+              ? Math.max(1, Math.ceil((Date.parse(deferredRetry.nextCheckAt) - Date.now()) / 60_000))
+              : 0;
             const stageProg = resolveStageProgress(job, pipeline.activeKey, fileCount);
-            const stageText = stageProg.cleanLabel || (job.stage_label || '');
+            const stageText = deferredRetry
+              ? `Source offline${deferredRetry.cdnHost ? ` (${deferredRetry.cdnHost})` : ''} · check ${deferredRetry.attempt}/${deferredRetry.maxAttempts} · next in ${deferredWaitMin}m · 0 runner min`
+              : stageProg.cleanLabel || (job.stage_label || '');
             const speedText = (job.speed_text || '').replace(isSeedboxStage ? /\s*·\s*Giga-Rapid\s*$/i : /$^/, '');
             const etaClock =
               job.eta_sec && job.eta_sec > 0
@@ -1404,6 +1423,14 @@ export function JobsView({
                               Runner auto-starts at 100%
                             </span>
                           ) : null}
+                          {deferredRetry ? (
+                            <span
+                              className="badge amber"
+                              title={`Auto-checking source without using GitHub Actions runners (${deferredRetry.attempt}/${deferredRetry.maxAttempts}, next check in ~${deferredWaitMin}m). Last error: ${deferredRetry.lastError}`}
+                            >
+                              <Clock size={10} /> auto-retry {deferredRetry.attempt}/{deferredRetry.maxAttempts}
+                            </span>
+                          ) : null}
                           {typeof job.output_info?.torrentUploadedBytes === 'number' && job.output_info.torrentUploadedBytes > 0 ? (() => {
                             const upB = job.output_info.torrentUploadedBytes;
                             const ratio = typeof job.output_info.torrentRatio === 'number' ? job.output_info.torrentRatio : 0;
@@ -1489,15 +1516,29 @@ export function JobsView({
                           ) : null}
 
                           {active ? (
-                            <button
-                              type="button"
-                              className="btn btn-xs btn-danger"
-                              disabled={isBusy}
-                              onClick={() => void handleCancel(job.id)}
-                            >
-                              {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Square size={10} aria-hidden="true" />}
-                              Cancel
-                            </button>
+                            <>
+                              {deferredRetry ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-xs btn-amber"
+                                  disabled={isBusy}
+                                  onClick={() => void handleRetryNow(job.id)}
+                                  title="Skip countdown and dispatch a GitHub runner immediately"
+                                >
+                                  {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <RotateCcw size={11} aria-hidden="true" />}
+                                  Retry Now
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-danger"
+                                disabled={isBusy}
+                                onClick={() => void handleCancel(job.id)}
+                              >
+                                {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Square size={10} aria-hidden="true" />}
+                                Cancel
+                              </button>
+                            </>
                           ) : job.status === 'completed' ? (
                             allLinks.length === 1 ? (
                               <a
