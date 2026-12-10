@@ -33,7 +33,7 @@ interface LightboxPrefs {
 }
 
 const PREFS_KEY = 'squash_lightbox_prefs_v1';
-const DEFAULT_PREFS: LightboxPrefs = { hoverMode: 'inplace', hoverScale: 1.2 };
+const DEFAULT_PREFS: LightboxPrefs = { hoverMode: 'inplace', hoverScale: 1.3 };
 
 function loadLightboxPrefs(): LightboxPrefs {
   if (typeof window === 'undefined') return DEFAULT_PREFS;
@@ -44,7 +44,7 @@ function loadLightboxPrefs(): LightboxPrefs {
     const hoverMode: HoverMode = parsed.hoverMode === 'click' ? 'click' : 'inplace';
     const scaleNum = Number(parsed.hoverScale);
     const hoverScale =
-      Number.isFinite(scaleNum) && scaleNum >= 1.0 && scaleNum <= 1.6
+      Number.isFinite(scaleNum) && scaleNum >= 1.0 && scaleNum <= 1.8
         ? Math.round(scaleNum * 20) / 20
         : DEFAULT_PREFS.hoverScale;
     return { hoverMode, hoverScale };
@@ -785,7 +785,7 @@ export function PreviewLightbox({
                       <input
                         type="range"
                         min={100}
-                        max={160}
+                        max={180}
                         step={5}
                         disabled={prefs.hoverMode === 'click'}
                         value={Math.round(prefs.hoverScale * 100)}
