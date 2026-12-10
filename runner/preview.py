@@ -421,70 +421,170 @@ def _encode_tiled_image(
     return None
 
 
-def _get_or_create_monthly_release_upload_url(repo: str, token: str, tag: str) -> str | None:
-    cache_key = f"{repo}::{tag}"
-    if cache_key in _RELEASE_UPLOAD_URL_CACHE:
-        return _RELEASE_UPLOAD_URL_CACHE[cache_key]
-
-    headers = {
+def _gh_release_headers(token: str) -> dict[str, str]:
+    return {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "Squash-Runner",
     }
-    base = f"https://api.github.com/repos/{repo}/releases"
-    r = requests.get(f"{base}/tags/{tag}", headers=headers, timeout=15)
-    if r.status_code == 200:
-        up = str(r.json().get("upload_url") or "").split("{", 1)[0]
-        if up:
-            _RELEASE_UPLOAD_URL_CACHE[cache_key] = up
-            return up
 
-    if r.status_code == 404:
-        cr = requests.post(
-            base,
-            headers=headers,
-            json={"tag_name": tag, "name": tag, "body": "Automated preview cache", "draft": False, "prerelease": False},
-            timeout=20,
-        )
-        if cr.status_code in (200, 201):
-            up = str(cr.json().get("upload_url") or "").split("{", 1)[0]
-            if up:
-                _RELEASE_UPLOAD_URL_CACHE[cache_key] = up
-                return up
-        # Parallel runners hitting 404 simultaneously on month rollover get 422 already_exists -> re-GET
-        if cr.status_code == 422:
-            r2 = requests.get(f"{base}/tags/{tag}", headers=headers, timeout=15)
-            if r2.status_code == 200:
-                up = str(r2.json().get("upload_url") or "").split("{", 1)[0]
+
+def _release_is_near_cap(repo: str, token: str, release_data: dict[str, Any]) -> bool:
+    """GitHub Releases caps at 1,000 assets per release; roll over cleanly past 950."""
+    assets = release_data.get("assets") or []
+    if len(assets) >= 950:
+        return True
+    # GitHub may truncate embedded assets at 100 — check page 950 (per_page=1) only once >=100 exist
+    if len(assets) >= 100 and release_data.get("id"):
+        try:
+            r = requests.get(
+                f"https://api.github.com/repos/{repo}/releases/{release_data['id']}/assets",
+                headers=_gh_release_headers(token),
+                params={"per_page": 1, "page": 950},
+                timeout=10,
+            )
+            if r.status_code == 200 and isinstance(r.json(), list) and len(r.json()) > 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _get_or_create_monthly_release_upload_url(
+    repo: str,
+    token: str,
+    base_tag: str,
+    min_part: int = 1,
+) -> tuple[str, str] | None:
+    """Return (tag, upload_url_base) for base_tag (rolling to -2, -3... if near GitHub's 1,000-asset cap)."""
+    headers = _gh_release_headers(token)
+    base = f"https://api.github.com/repos/{repo}/releases"
+
+    for part in range(max(1, min_part), 10):
+        tag = base_tag if part == 1 else f"{base_tag}-{part}"
+        cache_key = f"{repo}::{tag}"
+        if cache_key in _RELEASE_UPLOAD_URL_CACHE:
+            return tag, _RELEASE_UPLOAD_URL_CACHE[cache_key]
+
+        for attempt in range(1, 4):
+            try:
+                r = requests.get(f"{base}/tags/{tag}", headers=headers, timeout=15)
+            except requests.RequestException:
+                time.sleep(1.0 * attempt)
+                continue
+
+            if r.status_code == 200:
+                rel = r.json()
+                if _release_is_near_cap(repo, token, rel):
+                    break  # Roll over to next part
+                up = str(rel.get("upload_url") or "").split("{", 1)[0]
                 if up:
                     _RELEASE_UPLOAD_URL_CACHE[cache_key] = up
-                    return up
+                    return tag, up
+                return None
+
+            if r.status_code == 404:
+                try:
+                    cr = requests.post(
+                        base,
+                        headers=headers,
+                        json={
+                            "tag_name": tag,
+                            "name": tag,
+                            "body": "Automated preview cache",
+                            "draft": False,
+                            "prerelease": False,
+                        },
+                        timeout=20,
+                    )
+                except requests.RequestException:
+                    time.sleep(1.0 * attempt)
+                    continue
+
+                if cr.status_code in (200, 201):
+                    up = str(cr.json().get("upload_url") or "").split("{", 1)[0]
+                    if up:
+                        _RELEASE_UPLOAD_URL_CACHE[cache_key] = up
+                        return tag, up
+                # Parallel runners hitting 404 simultaneously on month rollover get 422 already_exists -> re-GET
+                if cr.status_code == 422:
+                    try:
+                        r2 = requests.get(f"{base}/tags/{tag}", headers=headers, timeout=15)
+                        if r2.status_code == 200:
+                            up = str(r2.json().get("upload_url") or "").split("{", 1)[0]
+                            if up:
+                                _RELEASE_UPLOAD_URL_CACHE[cache_key] = up
+                                return tag, up
+                    except requests.RequestException:
+                        pass
+                if cr.status_code >= 500 or cr.status_code == 429:
+                    time.sleep(1.2 * attempt)
+                    continue
+                return None
+
+            if r.status_code >= 500 or r.status_code == 429:
+                time.sleep(1.2 * attempt)
+                continue
+            return None
     return None
 
 
-def _upload_single_release_asset(upload_base: str, token: str, filename: str, data: bytes, mime: str) -> str | None:
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "Content-Type": mime,
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "Squash-Runner",
-    }
+def _delete_release_asset_best_effort(repo: str, token: str, asset_id: str) -> None:
+    if not asset_id:
+        return
+    try:
+        requests.delete(
+            f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}",
+            headers=_gh_release_headers(token),
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def _upload_single_release_asset(
+    upload_base: str,
+    token: str,
+    filename: str,
+    data: bytes,
+    mime: str,
+) -> tuple[str | None, bool]:
+    """Upload one release asset with retry + filename rotation. Returns (asset_id, release_full)."""
+    headers = {**_gh_release_headers(token), "Content-Type": mime}
+    stem, ext = os.path.splitext(filename)
     name = filename
-    for attempt in range(1, 3):
+    for attempt in range(1, 5):
         qs = urllib.parse.urlencode({"name": name})
-        r = requests.post(f"{upload_base}?{qs}", headers=headers, data=data, timeout=35)
+        try:
+            r = requests.post(f"{upload_base}?{qs}", headers=headers, data=data, timeout=35)
+        except requests.RequestException:
+            # Rotate name in case GitHub created a partial 'starter' asset before dropping the socket
+            name = f"{stem}_{secrets.token_hex(3)}{ext}"
+            time.sleep(min(4.0, 1.0 * (2 ** (attempt - 1))))
+            continue
+
         if r.status_code in (200, 201):
             aid = r.json().get("id")
             if aid:
-                return str(aid)
+                return str(aid), False
+
         if r.status_code == 422:
-            stem, ext = os.path.splitext(filename)
+            body_lc = (r.text or "").lower()
+            if "limit" in body_lc or "maximum" in body_lc or "1000" in body_lc:
+                return None, True
             name = f"{stem}_{secrets.token_hex(3)}{ext}"
+            time.sleep(0.5)
             continue
-        time.sleep(1.0 * attempt)
-    return None
+
+        if r.status_code >= 500 or r.status_code == 429:
+            # Rotate name so retries never collide with a half-created 'starter' asset from a 500
+            name = f"{stem}_{secrets.token_hex(3)}{ext}"
+            time.sleep(min(4.0, 1.0 * (2 ** (attempt - 1))))
+            continue
+
+        return None, False
+    return None, False
 
 
 def _upload_preview_assets_to_github(
@@ -501,23 +601,38 @@ def _upload_preview_assets_to_github(
     mask_value(token)
     mask_value(repo)
     try:
-        tag = f"previews-{datetime.now(timezone.utc).strftime('%Y-%m')}"
-        upload_base = _get_or_create_monthly_release_upload_url(repo, token, tag)
-        if not upload_base:
-            return None
+        base_tag = f"previews-{datetime.now(timezone.utc).strftime('%Y-%m')}"
         ext = ".webp" if mime == "image/webp" else ".jpg"
         prefix = f"{job_id or secrets.token_hex(4)}"
         if file_index is not None and file_index >= 1:
             prefix = f"{prefix}_f{int(file_index)}"
-        nonce = secrets.token_hex(3)
-        thumb_name = f"{prefix}_{nonce}_t{ext}"
-        full_name = f"{prefix}_{nonce}_f{ext}"
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_thumb = pool.submit(_upload_single_release_asset, upload_base, token, thumb_name, thumb_bytes, mime)
-            f_full = pool.submit(_upload_single_release_asset, upload_base, token, full_name, full_bytes, mime)
-            t_id = f_thumb.result()
-            f_id = f_full.result()
-        if t_id and f_id:
+
+        for min_part in range(1, 4):
+            rel_info = _get_or_create_monthly_release_upload_url(repo, token, base_tag, min_part=min_part)
+            if not rel_info:
+                return None
+            tag, upload_base = rel_info
+            nonce = secrets.token_hex(3)
+            thumb_name = f"{prefix}_{nonce}_t{ext}"
+            full_name = f"{prefix}_{nonce}_f{ext}"
+
+            # Sequential upload avoids concurrent write contention on the same Release
+            t_id, t_full = _upload_single_release_asset(upload_base, token, thumb_name, thumb_bytes, mime)
+            if t_full:
+                _RELEASE_UPLOAD_URL_CACHE.pop(f"{repo}::{tag}", None)
+                continue
+            if not t_id:
+                return None
+
+            f_id, f_full = _upload_single_release_asset(upload_base, token, full_name, full_bytes, mime)
+            if f_full:
+                _delete_release_asset_best_effort(repo, token, t_id)
+                _RELEASE_UPLOAD_URL_CACHE.pop(f"{repo}::{tag}", None)
+                continue
+            if not f_id:
+                _delete_release_asset_best_effort(repo, token, t_id)
+                return None
+
             return t_id, f_id
     except Exception as exc:
         log_info(f"[preview] GitHub media upload failed ({exc}); falling back to D1")

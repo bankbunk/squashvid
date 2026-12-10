@@ -186,6 +186,21 @@ function sniffImageMime(bytes, fallback = 'image/webp') {
   return fallback;
 }
 
+async function fetchWithRetry(url, init, attempts = 2) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const resp = await fetch(url, init);
+      if (resp.status < 500 || i === attempts - 1) return resp;
+    } catch (err) {
+      lastErr = err;
+      if (i === attempts - 1) throw err;
+    }
+    await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+  }
+  throw lastErr || new Error('Fetch failed');
+}
+
 async function handleMediaAssetRequest(request, env, ctx, assetId) {
   const url = new URL(request.url);
   const exp = (url.searchParams.get('exp') || '').trim();
@@ -222,16 +237,21 @@ async function handleMediaAssetRequest(request, env, ctx, assetId) {
     });
   }
 
-  const apiResp = await fetch(`https://api.github.com/repos/${repo}/releases/assets/${assetId}`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/octet-stream',
-      'User-Agent': 'Squash-Edge',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
-    redirect: 'manual',
-  });
+  let apiResp;
+  try {
+    apiResp = await fetchWithRetry(`https://api.github.com/repos/${repo}/releases/assets/${assetId}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/octet-stream',
+        'User-Agent': 'Squash-Edge',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      redirect: 'manual',
+    }, 2);
+  } catch {
+    return new Response('Upstream unavailable', { status: 502, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   let blobResp = apiResp;
   if (apiResp.status >= 300 && apiResp.status < 400) {
@@ -240,11 +260,15 @@ async function handleMediaAssetRequest(request, env, ctx, assetId) {
       return new Response('Upstream redirect missing Location', { status: 502, headers: { 'Cache-Control': 'no-store' } });
     }
     // Strip Authorization header before fetching Azure Blob (objects.githubusercontent.com rejects Bearer auth)
-    blobResp = await fetch(loc, {
-      method: 'GET',
-      headers: { 'User-Agent': 'Squash-Edge' },
-      redirect: 'follow',
-    });
+    try {
+      blobResp = await fetchWithRetry(loc, {
+        method: 'GET',
+        headers: { 'User-Agent': 'Squash-Edge' },
+        redirect: 'follow',
+      }, 2);
+    } catch {
+      return new Response('Upstream blob unavailable', { status: 502, headers: { 'Cache-Control': 'no-store' } });
+    }
   }
 
   if (!blobResp.ok) {
