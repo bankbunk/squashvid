@@ -1388,7 +1388,7 @@ def download_source(
             def _cb(pct: float, spd: str | None, eta: int | None, _: str | None) -> None:
                 if progress_cb:
                     overall = ((idx - 1) + pct / 100.0) / total_n * 100.0
-                    progress_cb(overall, spd, eta, f"Downloading file {idx}/{total_n}")
+                    progress_cb(overall, spd, eta, f"Downloading file {idx}/{total_n} ({overall:.0f}%)")
             downloaded.extend(_run_aria2_http(link, raw_dir, gf_headers, out_name=name, progress_cb=_cb))
 
     elif source_type == "gdrive":
@@ -1428,7 +1428,7 @@ def download_source(
                 def _bk_cb(pct: float, spd: str | None, eta: int | None, _: str | None, _i: int = idx_b) -> None:
                     if progress_cb:
                         overall = ((_i - 1) + pct / 100.0) / total_bk * 100.0
-                        progress_cb(overall, spd, eta, f"Downloading Bunkr file {_i}/{total_bk}")
+                        progress_cb(overall, spd, eta, f"Downloading Bunkr file {_i}/{total_bk} ({overall:.0f}%)")
 
                 downloaded.extend(_run_aria2_http(direct, raw_dir, bk_headers, out_name=out_nm, progress_cb=_bk_cb))
         else:

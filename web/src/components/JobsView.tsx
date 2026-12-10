@@ -40,19 +40,116 @@ import {
 } from './TelegramRecipientModal.tsx';
 import { PreviewLightbox } from './PreviewLightbox.tsx';
 
-const STAGES: Array<{ key: string; label: string; statuses: JobStatus[] }> = [
-  { key: 'queue', label: 'Queue', statuses: ['queued'] },
-  { key: 'check', label: 'Check', statuses: ['preflight', 'cleanup'] },
-  { key: 'fetch', label: 'Fetch', statuses: ['downloading'] },
-  { key: 'probe', label: 'Probe', statuses: ['probing'] },
-  { key: 'encode', label: 'Encode', statuses: ['encoding', 'splitting'] },
-  { key: 'upload', label: 'Upload', statuses: ['uploading'] },
-];
+type StageKey = 'seedbox' | 'queue' | 'check' | 'fetch' | 'probe' | 'encode' | 'upload';
 
-function stageIndex(status: JobStatus): number {
-  if (status === 'completed') return STAGES.length;
-  const idx = STAGES.findIndex((s) => s.statuses.includes(status));
-  return idx === -1 ? 0 : idx;
+interface StageDef {
+  key: StageKey;
+  label: string;
+}
+
+function getJobPipeline(job: JobRecord): {
+  stages: StageDef[];
+  activeIdx: number;
+  activeKey: StageKey;
+  partialEncode: boolean;
+} {
+  const isSeedboxJob =
+    job.config?.torrentEngine === 'seedbox' &&
+    (job.source_type === 'torrent' || job.source_type === 'magnet');
+  const inEncodePhase =
+    job.status === 'probing' || job.status === 'encoding' || job.status === 'splitting';
+  const isNoEncode =
+    !inEncodePhase &&
+    Boolean(
+      job.config?.torrentNoCompress ||
+        job.config?.directRelay ||
+        job.config?.skipEncodeRequested ||
+        job.preset_id === 'direct-send',
+    );
+
+  const stages: StageDef[] = [];
+  if (isSeedboxJob) stages.push({ key: 'seedbox', label: 'Seedbox' });
+  stages.push({ key: 'queue', label: 'Queue' });
+  stages.push({ key: 'check', label: 'Check' });
+  stages.push({ key: 'fetch', label: 'Fetch' });
+  if (!isNoEncode) {
+    stages.push({ key: 'probe', label: 'Probe' });
+    stages.push({ key: 'encode', label: 'Encode' });
+  }
+  stages.push({ key: 'upload', label: 'Upload' });
+
+  if (job.status === 'completed') {
+    return { stages, activeIdx: stages.length, activeKey: 'upload', partialEncode: false };
+  }
+
+  const lbl = job.stage_label || '';
+  const isPreRunnerSeedboxDl =
+    isSeedboxJob &&
+    job.status === 'downloading' &&
+    (!job.gh_run_id || Boolean(job.config?.seedboxDeferred)) &&
+    !/Pulling from/i.test(lbl);
+
+  let activeKey: StageKey = 'queue';
+  if (isPreRunnerSeedboxDl) activeKey = 'seedbox';
+  else if (job.status === 'queued') activeKey = 'queue';
+  else if (job.status === 'preflight' || job.status === 'cleanup') activeKey = 'check';
+  else if (job.status === 'downloading') activeKey = 'fetch';
+  else if (job.status === 'probing') activeKey = 'probe';
+  else if (job.status === 'encoding' || job.status === 'splitting') activeKey = 'encode';
+  else if (job.status === 'uploading') activeKey = 'upload';
+
+  const activeIdx = Math.max(0, stages.findIndex((s) => s.key === activeKey));
+  const fileCount = Math.max(1, job.total_files_count || 1);
+  const curFile = Math.max(1, job.current_file_index || 1);
+  const partialEncode = activeKey === 'upload' && !isNoEncode && fileCount > 1 && curFile < fileCount;
+  return { stages, activeIdx, activeKey, partialEncode };
+}
+
+function resolveStageProgress(
+  job: JobRecord,
+  activeKey: StageKey,
+  fileCount: number,
+): { pct: number | null; pctLabel: string | null; cleanLabel: string } {
+  let raw = (job.stage_label || '').trim();
+  if (fileCount <= 1) {
+    raw = raw.replace(/\s+1\/1\b/g, '');
+  }
+
+  // Indeterminate / waiting / fast stages never display a fake composite percentage
+  if (activeKey === 'queue' || activeKey === 'check' || activeKey === 'probe' || job.status === 'splitting') {
+    return { pct: null, pctLabel: null, cleanLabel: raw };
+  }
+
+  let pct: number | null = null;
+  let hasDecimal = false;
+  let clean = raw;
+
+  const mParen = raw.match(/\s*\((\d+(?:\.\d+)?)%\)/);
+  if (mParen) {
+    pct = Math.max(0, Math.min(100, Number(mParen[1])));
+    hasDecimal = mParen[1].includes('.');
+    clean = raw.replace(mParen[0], '').replace(/\s{2,}/g, ' ').trim();
+  } else {
+    const mInline = raw.match(/\b(Downloading|Stalled at|at)\s+(\d+(?:\.\d+)?)%/i);
+    if (mInline) {
+      pct = Math.max(0, Math.min(100, Number(mInline[2])));
+      hasDecimal = mInline[2].includes('.');
+      const kwLow = mInline[1].toLowerCase();
+      const repl = kwLow === 'stalled at' ? 'Stalled' : kwLow === 'at' ? '' : mInline[1];
+      clean = raw.replace(mInline[0], repl).replace(/\s{2,}/g, ' ').trim();
+    } else if (activeKey === 'upload') {
+      const mChunk = raw.match(/chunk\s+(\d+)\/(\d+)/i);
+      if (mChunk) {
+        const curC = Number(mChunk[1]);
+        const totC = Math.max(1, Number(mChunk[2]));
+        pct = Math.max(0, Math.min(99, Math.round(((curC - 0.5) / totC) * 100)));
+      }
+    }
+  }
+
+  clean = clean.replace(/\s*[·\-–]\s*$/, '').trim();
+  const pctLabel = pct !== null ? `${hasDecimal ? pct.toFixed(1) : Math.round(pct)}%` : null;
+  return { pct, pctLabel, cleanLabel: clean };
 }
 
 function isActiveStatus(s: JobStatus): boolean {
@@ -863,7 +960,7 @@ export function JobsView({
             const isJustAdded = Boolean(justAddedIds && justAddedIds.has(job.id));
             const isAnimatedEnter = isJustAdded && idx < MAX_STAGGER_NEW_CARDS;
             const active = isActiveStatus(job.status);
-            const curStage = stageIndex(job.status);
+            const pipeline = getJobPipeline(job);
             const isBusy = busyId === job.id;
             const savedBytes =
               job.input_size_bytes && job.output_size_bytes
@@ -949,7 +1046,8 @@ export function JobsView({
             ].filter(Boolean);
             const showSourceLine = /^https?:\/\//i.test(job.source_url || '');
             const isSeedboxStage = /^Giga-Rapid:/i.test(job.stage_label || '');
-            const stageText = fileCount > 1 ? job.stage_label || '' : (job.stage_label || '').replace(/\s+1\/1\b/g, '');
+            const stageProg = resolveStageProgress(job, pipeline.activeKey, fileCount);
+            const stageText = stageProg.cleanLabel || (job.stage_label || '');
             const speedText = (job.speed_text || '').replace(isSeedboxStage ? /\s*·\s*Giga-Rapid\s*$/i : /$^/, '');
             const etaClock =
               job.eta_sec && job.eta_sec > 0
@@ -1378,25 +1476,65 @@ export function JobsView({
                 {/* Live Active Pipeline Progress */}
                 {active ? (
                   <div className="stack-sm">
-                    <div className="stage-steps">
-                      {STAGES.map((st, idx) => (
-                        <div key={st.key} className="stage-step">
-                          <div className={`stage-seg ${idx < curStage ? 'done' : idx === curStage ? 'active' : ''}`} />
-                          <span className={`stage-lbl ${idx < curStage ? 'done' : idx === curStage ? 'active' : ''}`}>
-                            {st.label}
-                          </span>
-                        </div>
-                      ))}
+                    <div
+                      className="stage-steps"
+                      style={{ '--stage-cols': pipeline.stages.length } as CSSProperties}
+                    >
+                      {pipeline.stages.map((st, idx) => {
+                        const isActiveSeg = idx === pipeline.activeIdx;
+                        const isPartialSeg = pipeline.partialEncode && st.key === 'encode';
+                        const isDoneSeg = idx < pipeline.activeIdx && !isPartialSeg;
+                        const segState = isDoneSeg
+                          ? 'done'
+                          : isPartialSeg
+                            ? 'partial'
+                            : isActiveSeg
+                              ? stageProg.pct !== null
+                                ? 'active is-det'
+                                : 'active is-indet'
+                              : '';
+                        return (
+                          <div key={st.key} className="stage-step">
+                            <div className={`stage-seg ${segState}`.trim()}>
+                              {isActiveSeg && stageProg.pct !== null ? (
+                                <span
+                                  className="stage-seg-fill"
+                                  style={{ width: `${Math.max(stageProg.pct > 0 ? 4 : 0, stageProg.pct)}%` }}
+                                />
+                              ) : null}
+                            </div>
+                            <span
+                              className={`stage-lbl ${isDoneSeg ? 'done' : isActiveSeg || isPartialSeg ? 'active' : ''}`.trim()}
+                            >
+                              {st.label}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
-                    <div className={wakingSync ? 'bar-track job-live-syncing' : 'bar-track'}>
-                      <div className="bar-fill cyan" style={{ width: `${Math.max(2, job.progress_pct)}%` }} />
-                    </div>
+                    <progress
+                      className={`stage-progress${wakingSync ? ' job-live-syncing' : ''}`}
+                      max={100}
+                      value={stageProg.pct !== null ? Math.max(stageProg.pct > 0 ? 1 : 0, stageProg.pct) : undefined}
+                      aria-label={
+                        stageProg.pctLabel
+                          ? `${stageText || pipeline.stages[pipeline.activeIdx]?.label || 'Job'} — ${stageProg.pctLabel}`
+                          : stageText || pipeline.stages[pipeline.activeIdx]?.label || 'Job in progress'
+                      }
+                    />
                     <div
                       className={wakingSync ? 'row-between mono job-live-syncing' : 'row-between mono'}
                       style={{ fontSize: 11.5, color: 'var(--text-2)', flexWrap: 'wrap', gap: 8 }}
                     >
                       <span>
-                        <strong style={{ color: 'var(--cyan)' }}>{job.progress_pct.toFixed(1)}%</strong> · {stageText}
+                        {stageProg.pctLabel ? (
+                          <>
+                            <strong style={{ color: 'var(--cyan)' }}>{stageProg.pctLabel}</strong>
+                            {stageText ? ` · ${stageText}` : ''}
+                          </>
+                        ) : (
+                          stageText
+                        )}
                         {wakingSync ? (
                           <span style={{ color: 'var(--cyan)', marginLeft: 8 }}>· syncing…</span>
                         ) : staleMin >= 3 ? (
@@ -1526,6 +1664,15 @@ export function JobsView({
                         ? `${relNames.length} users`
                         : 'Telegram';
                   const isRunning = activeRelay.status === 'queued' || activeRelay.status === 'running';
+                  const relRawLbl = (activeRelay.stageLabel || 'Sending to Telegram…').trim();
+                  const relPctMatch = relRawLbl.match(/\s*\((\d+(?:\.\d+)?)%\)/);
+                  const relStagePct =
+                    activeRelay.status === 'running' && relPctMatch
+                      ? Math.max(0, Math.min(100, Number(relPctMatch[1])))
+                      : null;
+                  const relCleanLbl = relPctMatch
+                    ? relRawLbl.replace(relPctMatch[0], '').replace(/\s{2,}/g, ' ').trim()
+                    : relRawLbl;
                   return (
                     <div
                       className={`relay-banner${activeRelay.status === 'failed' ? ' is-failed' : activeRelay.status === 'completed' ? ' is-done' : ''}`}
@@ -1540,13 +1687,13 @@ export function JobsView({
                           ) : (
                             <AlertTriangle size={12} style={{ color: '#f87171' }} aria-hidden="true" />
                           )}
+                          {relStagePct !== null ? (
+                            <strong style={{ color: 'var(--cyan)' }}>{Math.round(relStagePct)}%</strong>
+                          ) : null}
                           <span style={{ color: 'var(--text-1)', fontWeight: 500 }}>
-                            {activeRelay.stageLabel || 'Sending to Telegram…'}
+                            {relCleanLbl}
                           </span>
                           <span title={relNames.join(', ')}>→ {relTargetTxt}</span>
-                          {activeRelay.status === 'running' && activeRelay.progressPct > 0 ? (
-                            <span style={{ color: 'var(--cyan)' }}>{activeRelay.progressPct.toFixed(0)}%</span>
-                          ) : null}
                           {isRunning && activeRelay.speedText ? <span>· {activeRelay.speedText}</span> : null}
                           {isRunning && activeRelay.etaSec && activeRelay.etaSec > 0 ? (
                             <span>· ETA {fmtDuration(activeRelay.etaSec)}</span>
@@ -1583,7 +1730,7 @@ export function JobsView({
                         <progress
                           className="relay-progress"
                           max={100}
-                          value={activeRelay.status === 'running' && activeRelay.progressPct > 0 ? Math.min(100, activeRelay.progressPct) : undefined}
+                          value={relStagePct !== null ? Math.max(relStagePct > 0 ? 1 : 0, relStagePct) : undefined}
                           aria-label={`Sending ${job.title} to Telegram`}
                         />
                       ) : activeRelay.error ? (

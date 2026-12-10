@@ -1813,15 +1813,28 @@ async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgIn
     const sorted = [...active].sort((a, b) => stageRank(b) - stageRank(a) || Number(b.progress_pct || 0) - Number(a.progress_pct || 0));
     const shown = sorted.slice(0, 8);
     for (const j of shown) {
-      const pct = Number(j.progress_pct || 0);
+      const st = String(j.status || '');
       const lbl = String(j.stage_label || '');
-      const shortStage = lbl.toLowerCase().includes('waiting') ? 'waiting slot' : String(j.status);
+      const isQuantStage = st === 'downloading' || st === 'encoding' || st === 'uploading';
+      const mStagePct = isQuantStage
+        ? lbl.match(/\((\d+(?:\.\d+)?)%\)/) || lbl.match(/(?:Downloading|Stalled at|at)\s+(\d+(?:\.\d+)?)%/i)
+        : null;
+      const stagePct = mStagePct ? Math.max(0, Math.min(100, Number(mStagePct[1]))) : null;
+      const shortStage = lbl.toLowerCase().includes('waiting')
+        ? 'waiting slot'
+        : st === 'downloading' && /^[^:]+:\s*(Downloading|Fetching|Checking|Stalled|Waiting|Connecting)/i.test(lbl) && !/Pulling from/i.test(lbl)
+          ? 'seedbox'
+          : st;
       const spd = j.speed_text ? ` · ${j.speed_text}` : '';
       const eta = j.eta_sec ? ` · ETA ${fmtDur(Number(j.eta_sec))}` : '';
       const alb = j.album_name ? ` · 📁 ${escHtml(trunc(String(j.album_name), 18))}` : '';
+      const barPart =
+        stagePct !== null
+          ? `<code>[${fmtBar(stagePct)}] ${stagePct.toFixed(0)}%</code> `
+          : '<code>[··········]</code> ';
       lines.push(
         `• <b>${escHtml(trunc(String(j.title), 34))}</b>\n` +
-          `  <code>[${fmtBar(pct)}] ${pct.toFixed(0)}%</code> ${escHtml(shortStage)}${escHtml(spd)}${escHtml(eta)}${alb}`,
+          `  ${barPart}${escHtml(shortStage)}${escHtml(spd)}${escHtml(eta)}${alb}`,
       );
       const jid = String(j.id);
       if (kb.length < 3) {

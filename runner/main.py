@@ -1358,7 +1358,7 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
                             client.progress(
                                 "encoding",
-                                f"Encoding {idx}/{total_items} ({pct:.0f}%)",
+                                f"Encoding {idx}/{total_items} ({pct:.1f}%)",
                                 overall,
                                 speed_text=eff_spd or None,
                                 eta_sec=eta,
@@ -1542,10 +1542,15 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                         frac = done_b / max(1, tot_b)
                         pct = up_base_pct + frac * (item_span * 0.19 / part_total)
                         eta_s = int((tot_b - done_b) / max(1.0, mbps * 1_000_000)) if mbps > 0.05 else None
-                        chunk_txt = f"chunk {c_idx}/{c_tot}" if c_tot > 1 else "uploading"
+                        up_pct = min(100.0, max(0.0, frac * 100.0))
+                        up_lbl = (
+                            f"Uploading to Bunkr {idx}/{total_items} · chunk {c_idx}/{c_tot} ({up_pct:.0f}%)"
+                            if c_tot > 1
+                            else f"Uploading to Bunkr {idx}/{total_items} ({up_pct:.0f}%)"
+                        )
                         client.progress(
                             "uploading",
-                            f"Uploading {idx}/{total_items} ({chunk_txt})",
+                            up_lbl,
                             pct,
                             speed_text=f"{mbps:.1f} MB/s",
                             eta_sec=eta_s,

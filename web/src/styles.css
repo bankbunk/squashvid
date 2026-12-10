@@ -214,14 +214,25 @@ input[type='checkbox'][switch]:focus-visible{outline:2px solid var(--accent-brig
 .bar-fill.cyan{background:var(--cyan)}
 .bar-fill.amber{background:var(--amber)}
 .bar-fill.rose{background:var(--rose)}
-.stage-steps{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}
-.stage-step{display:flex;flex-direction:column;gap:3px}
-.stage-seg{height:3px;background:#1f2532;border-radius:1px}
+.stage-steps{display:grid;grid-template-columns:repeat(var(--stage-cols,6),minmax(0,1fr));gap:4px}
+.stage-step{display:flex;flex-direction:column;gap:3px;min-width:0}
+.stage-seg{position:relative;height:3px;background:#1f2532;border-radius:1px;overflow:hidden;container-type:inline-size}
 .stage-seg.done{background:var(--accent)}
-.stage-seg.active{background:var(--cyan);animation:pulse-opacity 1.1s ease-in-out infinite}
-.stage-lbl{font-family:var(--font-mono);font-size:9.5px;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-3)}
+.stage-seg.partial{background:repeating-linear-gradient(90deg,var(--accent) 0 6px,rgba(56,189,248,0.5) 6px 10px)}
+.stage-seg.active.is-det{background:#1f2532}
+.stage-seg-fill{display:block;height:100%;background:var(--cyan);transition:width 260ms linear}
+.stage-seg.active.is-indet{background:#1f2532}
+.stage-seg.active.is-indet::after{content:"";display:block;height:100%;inline-size:40%;margin-right:auto;background:var(--cyan);animation:stage-indet var(--stage-indet-dur,1.5s) infinite linear}
+.stage-lbl{font-family:var(--font-mono);font-size:9.5px;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .stage-lbl.done{color:var(--accent-bright)}
 .stage-lbl.active{color:var(--cyan)}
+progress.stage-progress{appearance:none;border:0 solid;overflow:clip;container-type:inline-size;display:block;width:100%;height:5px;border-radius:1px;background:#1b202b;--stage-indet-dur:1.5s}
+progress.stage-progress::-webkit-progress-bar{background:transparent}
+progress.stage-progress::-webkit-progress-value{background:var(--cyan);border-radius:1px;transition:inline-size 260ms linear;animation:var(--stage-anim,revert-rule)}
+progress.stage-progress::-moz-progress-bar{background:var(--cyan);border-radius:1px;transition:inline-size 260ms linear;animation:var(--stage-anim,revert-rule)}
+progress.stage-progress:indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite linear}
+progress.stage-progress:dir(rtl):indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite linear reverse}
+@keyframes stage-indet{from,to{inline-size:28%;margin-right:auto}from{translate:-100%}to{translate:100cqi}}
 .job-card{background:var(--bg-panel);border:1px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;display:flex;flex-direction:column;gap:10px;transition:border-color var(--t-fast)}
 .job-card:hover{border-color:var(--border-strong)}
 .job-card.is-active{border-left:3px solid var(--cyan)}
@@ -470,9 +481,10 @@ progress.relay-progress:dir(rtl):indeterminate{--relay-anim:relay-indet var(--re
 }
 @media (prefers-reduced-motion: reduce){
   *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}
-  progress.relay-progress{--relay-indet-dur:10s}
-  progress.relay-progress:indeterminate::-webkit-progress-value{animation-duration:10s !important}
-  progress.relay-progress:indeterminate::-moz-progress-bar{animation-duration:10s !important}
+  progress.relay-progress,progress.stage-progress{--relay-indet-dur:10s;--stage-indet-dur:10s}
+  progress.relay-progress:indeterminate::-webkit-progress-value,progress.stage-progress:indeterminate::-webkit-progress-value{animation-duration:10s !important}
+  progress.relay-progress:indeterminate::-moz-progress-bar,progress.stage-progress:indeterminate::-moz-progress-bar{animation-duration:10s !important}
+  .stage-seg.active.is-indet::after{animation-duration:10s !important}
   .skel::after{animation:none}
   .toast{transform:none}
   .void-splash{transition-duration:120ms !important}
