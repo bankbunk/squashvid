@@ -1116,6 +1116,7 @@ export function JobsView({
                         height={117}
                         loading="lazy"
                         decoding="async"
+                        draggable={false}
                         className={`job-thumb-img ${thumbLoaded ? 'is-loaded' : ''}`}
                         onLoad={() =>
                           setLoadedPreviews((prev) => {
@@ -1134,9 +1135,6 @@ export function JobsView({
                           })
                         }
                       />
-                      <span className="job-thumb-badge mono" aria-hidden="true">
-                        <Expand size={10} /> {previewCount > 1 ? `${frameCnt}f · ${previewCount}` : `${frameCnt}f`}
-                      </span>
                     </button>
                     );
                   })() : null}
@@ -1625,9 +1623,9 @@ export function JobsView({
                                         className="btn btn-xs"
                                         style={{ padding: '1px 6px', height: 20, fontSize: 10.5 }}
                                         onClick={() => setPreviewState({ job, fileIndex: fNum })}
-                                        title={`Inspect 12-frame preview for ${fname}`}
+                                        title={`Inspect preview for ${fname}`}
                                       >
-                                        <Expand size={9} /> 12f
+                                        <Expand size={9} /> Preview
                                       </button>
                                     ) : null}
                                   </div>
@@ -1811,9 +1809,9 @@ export function JobsView({
                                   type="button"
                                   className="btn btn-xs"
                                   onClick={() => setPreviewState({ job, fileIndex: matchedPrev.fileIndex })}
-                                  title={`Inspect 12-frame preview for ${f.file_name}`}
+                                  title={`Inspect ${matchedPrev.frames || job.preview_frames || 16}-frame preview for ${f.file_name}`}
                                 >
-                                  <Expand size={10} aria-hidden="true" /> 12f
+                                  <Expand size={10} aria-hidden="true" /> Preview
                                 </button>
                               ) : null}
                               {job.status === 'completed' &&
