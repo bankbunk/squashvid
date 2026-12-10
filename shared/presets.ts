@@ -1,4 +1,5 @@
 import type { AppSettings, ComposerSavedState, EncoderConfig, InspectedFileItem, PresetDefinition, TorrentPackMode } from './types.ts';
+import { groupSplitArchiveItems, type SplitArchiveKind } from './split-archives.ts';
 
 export const BASE_ENCODER_CONFIG: EncoderConfig = {
   videoCodec: 'libsvtav1',
@@ -290,6 +291,14 @@ export interface PackedRunnerGroup {
   files: InspectedFileItem[];
   totalBytes: number | null;
   groupedSmallCount: number;
+  splitArchive?: {
+    key: string;
+    kind: SplitArchiveKind;
+    formatLabel: string;
+    displayName: string;
+    complete: boolean;
+    warning: string | null;
+  };
 }
 
 const AUTO_STREAMING_MAX_VIDEO_BYTES = 3.5 * 1024 ** 3; // 3.5 GB combined video cap for auto 1-Streaming
@@ -381,17 +390,50 @@ export function packFilesIntoRunners(
     };
   }
 
+  // Detect multi-volume split archives inside selected files so all parts ALWAYS stay pinned to 1 runner!
+  const splitRes = groupSplitArchiveItems(
+    selected,
+    (f) => f.path || f.relPath || f.name,
+    (f) => f.sizeBytes,
+  );
+  const splitDedicatedGroups: PackedRunnerGroup[] = [];
+  const standaloneSelected: InspectedFileItem[] = [];
+  if (splitRes.groups.length > 0) {
+    const handledSplit = new Set<InspectedFileItem>();
+    for (const sg of splitRes.groups) {
+      for (const sf of sg.items) handledSplit.add(sf);
+      splitDedicatedGroups.push({
+        files: sg.items,
+        totalBytes: sg.totalBytes,
+        groupedSmallCount: 0,
+        splitArchive: {
+          key: sg.key,
+          kind: sg.kind,
+          formatLabel: sg.formatLabel,
+          displayName: sg.displayName,
+          complete: sg.complete,
+          warning: sg.warning,
+        },
+      });
+    }
+    for (const f of selected) {
+      if (!handledSplit.has(f)) standaloneSelected.push(f);
+    }
+  } else {
+    standaloneSelected.push(...selected);
+  }
+
   // 2. Balanced Batches (smart time + size chunking; inside each runner files stream wave-by-wave if needed)
   if (mode === 'balanced') {
     const maxBatchBytes = packAllZip ? 12 * 1024 ** 3 : (noCompress ? 24 * 1024 ** 3 : 6 * 1024 ** 3);
     const maxBigVideos = packAllZip ? 999 : (noCompress ? 12 : 2);
     const maxFilesPerRunner = packAllZip ? 400 : (noCompress ? 80 : 20);
-    const groups: PackedRunnerGroup[] = [];
+    const groups: PackedRunnerGroup[] = [...splitDedicatedGroups];
     let cur: InspectedFileItem[] = [];
     let curBytes = 0;
     let curBigVids = 0;
 
-    for (const f of selected) {
+    for (const f of standaloneSelected) {
       const sz = f.sizeBytes || 0;
       const isBigVid = f.isVideo && sz >= smallThresholdBytes;
       if (
@@ -418,7 +460,7 @@ export function packFilesIntoRunners(
   // 3. Max Parallel (1 dedicated runner per large file; small <200 MB files grouped together)
   const big: InspectedFileItem[] = [];
   const small: InspectedFileItem[] = [];
-  for (const f of selected) {
+  for (const f of standaloneSelected) {
     if (typeof f.sizeBytes === 'number' && f.sizeBytes > 0 && f.sizeBytes < smallThresholdBytes) {
       small.push(f);
     } else {
@@ -426,11 +468,14 @@ export function packFilesIntoRunners(
     }
   }
 
-  const groups: PackedRunnerGroup[] = big.map((f) => ({
-    files: [f],
-    totalBytes: f.sizeBytes ?? null,
-    groupedSmallCount: 0,
-  }));
+  const groups: PackedRunnerGroup[] = [
+    ...splitDedicatedGroups,
+    ...big.map((f) => ({
+      files: [f],
+      totalBytes: f.sizeBytes ?? null,
+      groupedSmallCount: 0,
+    })),
+  ];
 
   let smallGroupedTotal = 0;
 
@@ -438,6 +483,7 @@ export function packFilesIntoRunners(
     let bestIdx = -1;
     let bestSize = Infinity;
     for (let i = 0; i < groups.length; i++) {
+      if (groups[i].splitArchive) continue;
       const sz = groups[i].totalBytes;
       if (typeof sz === 'number' && sz > 0 && sz <= LONE_SMALL_MERGE_MAX_BIG && sz < bestSize) {
         bestSize = sz;

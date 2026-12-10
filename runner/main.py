@@ -31,6 +31,7 @@ from downloader import (
     resolve_bunkr_file,
     resolve_torrent_metadata,
     set_extra_gofile_tokens,
+    unpack_downloaded_files,
 )
 from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
 from preview import generate_video_collage
@@ -605,6 +606,16 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
         for _gt in extra_gf_tokens:
             mask_value(_gt)
         set_extra_gofile_tokens(extra_gf_tokens)
+        raw_src_urls = payload.get("source_urls") or config.get("sourceUrls")
+        source_urls = [str(u).strip() for u in raw_src_urls if str(u or "").strip()] if isinstance(raw_src_urls, list) else []
+        raw_src_names = payload.get("source_file_names") or config.get("sourceFileNames")
+        source_file_names = [str(n).strip() for n in raw_src_names] if isinstance(raw_src_names, list) else []
+        archive_password = str(payload.get("archive_password") or "").strip() or None
+        for _su in source_urls:
+            mask_url(_su)
+        for _sn in source_file_names:
+            mask_path(_sn)
+        mask_value(archive_password)
         get_telegram_env()  # masks TG_API_ID, TG_API_HASH, TG_BOT_TOKEN, TG_OWNER_ID
         mask_url(url)
         mask_value(cookies_text)
@@ -733,7 +744,13 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             disk_probe_bytes = 12 * 1024 ** 3
         else:
             disk_probe_bytes = est_input_bytes
-        is_arc = source_type == "archive" or pack_all_zip or is_archive_file(url.split("?")[0])
+        is_arc = (
+            source_type == "archive"
+            or len(source_urls) > 1
+            or pack_all_zip
+            or is_archive_file(url.split("?")[0])
+            or any(is_archive_file(fn) for fn in source_file_names)
+        )
         audio_only = (config.get("videoCodec") == "none" or no_compress) and not pack_all_zip
 
         def _on_cleanup(msg: str) -> None:
@@ -904,6 +921,19 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
             files_batch = non_empty
             if not files_batch:
                 return []
+
+            # Unpack archives inside Seedbox / streaming torrent waves when compressing
+            if not no_compress and config.get("unpackArchives", True) and any(is_archive_file(f) for f in files_batch):
+                client.progress("probing", "Extracting archive...", 31.0, force=True)
+                keep_orig = bool(runtime_ctx.get("torrent_seeding_session") is not None)
+                files_batch = unpack_downloaded_files(
+                    files_batch,
+                    bundle_dir,
+                    password=archive_password,
+                    delete_sources=not keep_orig,
+                )
+                if not files_batch:
+                    return []
 
             # Direct Leech "Pack ALL as split .zip": preserve complete folder tree (e.g. DVD5 DISC1/DISC2)
             if pack_all_zip and len(files_batch) > 1:
@@ -1999,6 +2029,9 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
                 tg_meta=tg_meta,
                 webhook_client=client,
                 runtime_ctx=runtime_ctx,
+                source_urls=source_urls if len(source_urls) > 1 else None,
+                source_file_names=source_file_names if len(source_urls) > 1 else None,
+                archive_password=archive_password,
             )
 
             single_bundle_dir = os.path.join(work_dir, "bundle_single")

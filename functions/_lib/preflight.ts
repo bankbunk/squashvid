@@ -1,6 +1,7 @@
 import type { Env } from './env.ts';
 import type { InspectedFileItem, PreflightItemResult, SourceType } from '../../shared/types.ts';
 import { ARCHIVE_EXTENSIONS, VIDEO_EXTENSIONS } from '../../shared/presets.ts';
+import { isSplitArchivePartName } from '../../shared/split-archives.ts';
 import { classifyTorrentTrackers, computeTorrentInfoHash, extractMagnetTrackers, parseTorrentBytes } from '../../shared/bencode.ts';
 import { isAllowedHttpUrl, nowIso, randomId } from './env.ts';
 import { sha256Hex, toBase64 } from './crypto.ts';
@@ -666,7 +667,7 @@ export async function runPreflightForUrl(
       const bf = await resolveBunkrFileMeta(trimmed, env);
       if (bf.ok) {
         const fname = bf.filename || filenameFromUrl(trimmed);
-        const isArc = ARCHIVE_EXTENSIONS.has(getExt(fname));
+        const isArc = ARCHIVE_EXTENSIONS.has(getExt(fname)) || isSplitArchivePartName(fname);
         const df = diskFlags(bf.sizeBytes, isArc);
         return {
           url: rawUrl,
@@ -786,7 +787,7 @@ export async function runPreflightForUrl(
 
     const ctype = (resp.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
     const fname = parseContentDisposition(resp.headers.get('Content-Disposition')) || filenameFromUrl(resp.url || trimmed);
-    const isArc = sourceType === 'archive' || ARCHIVE_EXTENSIONS.has(getExt(fname));
+    const isArc = sourceType === 'archive' || ARCHIVE_EXTENSIONS.has(getExt(fname)) || isSplitArchivePartName(fname);
     const finalType: SourceType = isArc ? 'archive' : sourceType;
 
     if (resp.status === 404 || resp.status === 410) {
@@ -802,7 +803,7 @@ export async function runPreflightForUrl(
         const cfHead = await callEdgeWorkerProbe(env, trimmed, 'head');
         if (cfHead?.ok && cfHead.contentType && !cfHead.contentType.includes('text/html')) {
           const cfName = parseContentDisposition(cfHead.contentDisposition || null) || filenameFromUrl(cfHead.finalUrl || trimmed);
-          const cfArc = sourceType === 'archive' || ARCHIVE_EXTENSIONS.has(getExt(cfName));
+          const cfArc = sourceType === 'archive' || ARCHIVE_EXTENSIONS.has(getExt(cfName)) || isSplitArchivePartName(cfName);
           const cfType: SourceType = cfArc ? 'archive' : sourceType;
           const df = diskFlags(cfHead.sizeBytes, cfArc);
           return {

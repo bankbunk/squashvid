@@ -966,7 +966,7 @@ export function EncoderTabs({
 
             <div className="divider" />
 
-            <div className="form-grid-2">
+            <div className="form-grid-3">
               <div className="field">
                 <label htmlFor={`${baseId}-ref`} className="field-label">Custom Referer Header</label>
                 <input
@@ -987,6 +987,24 @@ export function EncoderTabs({
                   placeholder="Default Chrome UA"
                   value={config.userAgent}
                   onChange={(e) => onChange({ userAgent: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor={`${baseId}-arcpw`} className="field-label">
+                  Archive Password
+                  <span className="field-hint">Encrypted · .rar / .zip / .7z</span>
+                </label>
+                <input
+                  id={`${baseId}-arcpw`}
+                  type="password"
+                  className="input mono"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder="Optional"
+                  value={config.archivePassword || ''}
+                  onChange={(e) => onChange({ archivePassword: e.target.value })}
                 />
               </div>
             </div>

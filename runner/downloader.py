@@ -58,11 +58,138 @@ def is_video_file(path: str) -> bool:
     return os.path.splitext(path)[1].lower() in VIDEO_EXTS
 
 
+ARCHIVE_CLUTTER_EXTS = {
+    ".txt", ".nfo", ".url", ".htm", ".html", ".jpg", ".jpeg", ".png", ".webp",
+    ".gif", ".bmp", ".sfv", ".md5", ".sha1", ".sha256", ".lnk", ".ini", ".diz",
+}
+
+SPLIT_VIDEO_EXTS = {
+    "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mpg", "mpeg", "wmv", "flv",
+}
+
+
+def _parse_split_volume(path: str) -> dict[str, Any] | None:
+    """Detect unambiguous multi-volume archive / split-video naming (mirrors shared/split-archives.ts)."""
+    norm = os.path.abspath(path)
+    parent = os.path.dirname(norm).lower()
+    base = os.path.basename(norm)
+    if not base:
+        return None
+
+    m_rp = re.match(r"^(.+)\.part(\d+)\.rar$", base, re.I)
+    if m_rp:
+        n = int(m_rp.group(2))
+        if 1 <= n <= 999:
+            stem = m_rp.group(1).strip()
+            return {
+                "kind": "rar_part",
+                "group_key": f"rar_part::{parent}/{stem.lower()}",
+                "stem": stem,
+                "part_num": n,
+                "is_head": n == 1,
+                "inner_ext": "rar",
+            }
+
+    m_ro = re.match(r"^(.+)\.r(\d{2,3})$", base, re.I)
+    if m_ro:
+        idx = int(m_ro.group(2))
+        if 0 <= idx <= 999:
+            stem = m_ro.group(1).strip()
+            return {
+                "kind": "rar_old",
+                "group_key": f"rar_old::{parent}/{stem.lower()}",
+                "stem": stem,
+                "part_num": idx + 2,
+                "is_head": False,
+                "inner_ext": "rar",
+            }
+
+    m_rh = re.match(r"^(.+)\.rar$", base, re.I)
+    if m_rh:
+        stem = m_rh.group(1).strip()
+        return {
+            "kind": "rar_head_candidate",
+            "group_key": f"rar_old::{parent}/{stem.lower()}",
+            "stem": stem,
+            "part_num": 1,
+            "is_head": True,
+            "inner_ext": "rar",
+        }
+
+    m_zs = re.match(r"^(.+)\.z(\d{2,3})$", base, re.I)
+    if m_zs:
+        n = int(m_zs.group(2))
+        if 1 <= n <= 999:
+            stem = m_zs.group(1).strip()
+            return {
+                "kind": "zip_split",
+                "group_key": f"zip_split::{parent}/{stem.lower()}",
+                "stem": stem,
+                "part_num": n,
+                "is_head": False,
+                "inner_ext": "zip",
+            }
+
+    m_zh = re.match(r"^(.+)\.zip$", base, re.I)
+    if m_zh:
+        stem = m_zh.group(1).strip()
+        return {
+            "kind": "zip_head_candidate",
+            "group_key": f"zip_split::{parent}/{stem.lower()}",
+            "stem": stem,
+            "part_num": 100_000,
+            "is_head": True,
+            "inner_ext": "zip",
+        }
+
+    m_en = re.match(
+        r"^(.+)\.(zip|7z|rar|tar|gz|xz|bz2|mp4|mkv|mov|avi|webm|m4v|ts|m2ts|mpg|mpeg|wmv|flv)\.(\d{3})$",
+        base,
+        re.I,
+    )
+    if m_en:
+        n = int(m_en.group(3))
+        if 1 <= n <= 999:
+            stem = m_en.group(1).strip()
+            ext_low = m_en.group(2).lower()
+            return {
+                "kind": "ext_num",
+                "group_key": f"ext_num::{parent}/{stem.lower()}.{ext_low}",
+                "stem": stem,
+                "part_num": n,
+                "is_head": n == 1,
+                "inner_ext": ext_low,
+            }
+
+    m_pn = re.match(r"^(.+)\.(\d{3})$", base, re.I)
+    if m_pn:
+        n = int(m_pn.group(2))
+        if 1 <= n <= 999:
+            stem = m_pn.group(1).strip()
+            return {
+                "kind": "plain_num",
+                "group_key": f"plain_num::{parent}/{stem.lower()}",
+                "stem": stem,
+                "part_num": n,
+                "is_head": n == 1,
+                "inner_ext": "",
+            }
+
+    return None
+
+
+def is_split_archive_part(path: str) -> bool:
+    tok = _parse_split_volume(path)
+    return bool(tok and tok["kind"] not in ("rar_head_candidate", "zip_head_candidate"))
+
+
 def is_archive_file(path: str) -> bool:
     lower = path.lower()
     if lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2")):
         return True
-    return os.path.splitext(lower)[1] in ARCHIVE_EXTS
+    if os.path.splitext(lower)[1] in ARCHIVE_EXTS:
+        return True
+    return is_split_archive_part(path)
 
 
 def detect_source_type(url: str, override: str = "auto") -> str:
@@ -1186,24 +1313,313 @@ def _download_torrent(
     return files
 
 
-def unpack_archive_file(archive_path: str, extract_dir: str) -> list[str]:
-    """Extract .zip/.7z/.rar/.tar.* and delete the archive immediately to free SSD."""
+def _try_ensure_apt_tool(binary: str, package: str) -> bool:
+    if shutil.which(binary):
+        return True
+    try:
+        _ensure_apt_tool(binary, package)
+        return bool(shutil.which(binary))
+    except Exception:
+        return False
+
+
+def _filter_extracted_files(files: list[str]) -> list[str]:
+    """Drop macOS metadata and tiny clutter (.txt/.nfo/.jpg/.url) when real video(s) were extracted."""
+    cleaned = [
+        f for f in files
+        if "__macosx" not in f.replace("\\", "/").lower().split("/")
+        and os.path.basename(f).lower() not in (".ds_store", "thumbs.db", "desktop.ini")
+        and not os.path.basename(f).startswith("._")
+    ]
+    vids = [f for f in cleaned if is_video_file(f)]
+    if vids:
+        kept = [
+            f for f in cleaned
+            if is_video_file(f) or os.path.splitext(f)[1].lower() not in ARCHIVE_CLUTTER_EXTS
+        ]
+        # If the only non-clutter files left are videos (or small subtitles/etc.), prefer keeping videos clean
+        return vids if len(kept) == len(vids) else kept
+    return cleaned or files
+
+
+def _check_archive_error(stderr_text: str, stdout_text: str = "") -> str:
+    combined = f"{stderr_text}\n{stdout_text}".lower()
+    if any(k in combined for k in ("incorrect password", "wrong password", "encrypted", "password is required", "bad password")):
+        return "Archive is password-protected — retry with an Archive Password in Encoding Preset → Customize → Delivery."
+    if any(k in combined for k in ("cannot find volume", "next volume", "missing volume", "unexpected end of archive")):
+        return "Split archive is incomplete or missing a volume part — ensure all parts are included."
+    tail = (stderr_text or stdout_text).strip()[-280:]
+    return f"Archive extraction failed: {tail or 'unknown extractor error'}"
+
+
+def _extract_rar_entry(entry_path: str, extract_dir: str, password: str | None = None) -> list[str]:
+    """Extract .rar / .part1.rar / .r00 (including RAR5) using unrar -> unar -> 7z."""
+    os.makedirs(extract_dir, exist_ok=True)
+    pw = (password or "").strip()
+
+    if _try_ensure_apt_tool("unrar", "unrar"):
+        cmd = ["unrar", "x", "-y", "-o+", f"-p{pw}" if pw else "-p-", entry_path, extract_dir + os.sep]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        out_files = _collect_files(extract_dir)
+        if res.returncode == 0 and out_files:
+            return out_files
+        err_msg = _check_archive_error(res.stderr, res.stdout)
+        if "password-protected" in err_msg or "missing a volume" in err_msg:
+            raise RuntimeError(err_msg)
+        log_info(f"[archive] unrar returned {res.returncode}; trying fallback extractor...", flush=True)
+
+    if _try_ensure_apt_tool("unar", "unar"):
+        cmd = ["unar", "-force-overwrite", "-no-directory", "-output-directory", extract_dir]
+        if pw:
+            cmd.extend(["-password", pw])
+        else:
+            cmd.extend(["-password", ""])
+        cmd.append(entry_path)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        out_files = _collect_files(extract_dir)
+        if res.returncode == 0 and out_files:
+            return out_files
+        err_msg = _check_archive_error(res.stderr, res.stdout)
+        if "password-protected" in err_msg or "missing a volume" in err_msg:
+            raise RuntimeError(err_msg)
+
+    _ensure_apt_tool("7z", "p7zip-full")
+    cmd = ["7z", "x", "-y", f"-p{pw}", f"-o{extract_dir}", entry_path]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    out_files = _collect_files(extract_dir)
+    if res.returncode == 0 and out_files:
+        return out_files
+    raise RuntimeError(_check_archive_error(res.stderr, res.stdout))
+
+
+def _extract_7z_or_zip_entry(
+    entry_path: str,
+    extract_dir: str,
+    password: str | None = None,
+    is_split_zip: bool = False,
+) -> list[str]:
+    """Extract .zip/.z01/.7z/.zip.001/.7z.001/.tar.* with split-zip fallback."""
     _ensure_apt_tool("7z", "p7zip-full")
     os.makedirs(extract_dir, exist_ok=True)
+    pw = (password or "").strip()
+
     res = subprocess.run(
-        ["7z", "x", "-y", f"-o{extract_dir}", archive_path],
-        stdout=subprocess.DEVNULL,
+        ["7z", "x", "-y", f"-p{pw}", f"-o{extract_dir}", entry_path],
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         errors="replace",
     )
-    if res.returncode != 0:
-        raise RuntimeError(f"Archive extraction failed: {res.stderr[-250:]}")
-    try:
-        os.remove(archive_path)
-    except OSError:
-        pass
-    return _collect_files(extract_dir)
+    out_files = _collect_files(extract_dir)
+    if res.returncode == 0 and out_files:
+        return out_files
+    err_msg = _check_archive_error(res.stderr, res.stdout)
+    if "password-protected" in err_msg:
+        raise RuntimeError(err_msg)
+
+    # Fallback for WinZip/Info-ZIP .z01 + .zip splits that p7zip occasionally rejects
+    if is_split_zip and _try_ensure_apt_tool("zip", "zip"):
+        combined_zip = os.path.join(extract_dir, "_rejoined_split.zip")
+        try:
+            z_res = subprocess.run(
+                ["zip", "-s", "0", entry_path, "--out", combined_zip],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
+            if z_res.returncode == 0 and os.path.isfile(combined_zip):
+                res2 = subprocess.run(
+                    ["7z", "x", "-y", f"-p{pw}", f"-o{extract_dir}", combined_zip],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                )
+                try:
+                    os.remove(combined_zip)
+                except OSError:
+                    pass
+                out2 = _collect_files(extract_dir)
+                if res2.returncode == 0 and out2:
+                    return out2
+                raise RuntimeError(_check_archive_error(res2.stderr, res2.stdout))
+        finally:
+            if os.path.isfile(combined_zip):
+                try:
+                    os.remove(combined_zip)
+                except OSError:
+                    pass
+
+    raise RuntimeError(err_msg)
+
+
+def _concat_raw_split_video(
+    sorted_parts: list[str],
+    extract_dir: str,
+    out_name: str,
+    delete_sources: bool = True,
+) -> list[str]:
+    """Rejoin raw binary-split video volumes (.mp4.001 + .mp4.002) streaming part-by-part to save SSD."""
+    os.makedirs(extract_dir, exist_ok=True)
+    safe_out = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", out_name).strip().strip(".") or "joined_video.mp4"
+    dest = os.path.join(extract_dir, safe_out)
+    with open(dest, "wb") as out_fh:
+        for p in sorted_parts:
+            with open(p, "rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh, length=8 * 1024 * 1024)
+            if delete_sources:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return [dest] if os.path.isfile(dest) and os.path.getsize(dest) > 0 else []
+
+
+def unpack_archive_file(archive_path: str, extract_dir: str, password: str | None = None, delete_source: bool = True) -> list[str]:
+    """Extract a single standalone .zip/.7z/.rar/.tar.* archive and optionally delete it to free SSD."""
+    low = archive_path.lower()
+    if low.endswith(".rar"):
+        files = _extract_rar_entry(archive_path, extract_dir, password=password)
+    else:
+        files = _extract_7z_or_zip_entry(archive_path, extract_dir, password=password, is_split_zip=False)
+    if delete_source:
+        try:
+            os.remove(archive_path)
+        except OSError:
+            pass
+    return _filter_extracted_files(files)
+
+
+def unpack_downloaded_files(
+    paths: list[str],
+    work_dir: str,
+    password: str | None = None,
+    delete_sources: bool = True,
+    depth: int = 0,
+) -> list[str]:
+    """Smartly group and extract multi-volume archives (.part1.rar, .r00/.rar, .z01/.zip, .7z.001, .mp4.001) + standalone archives."""
+    if not paths:
+        return []
+
+    buckets: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    head_cands: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+
+    for p in paths:
+        tok = _parse_split_volume(p)
+        if not tok:
+            continue
+        gk = tok["group_key"]
+        if tok["kind"] in ("rar_head_candidate", "zip_head_candidate"):
+            head_cands.setdefault(gk, []).append((p, tok))
+        else:
+            buckets.setdefault(gk, []).append((p, tok))
+
+    for gk in list(buckets.keys()):
+        if gk in head_cands:
+            buckets[gk].extend(head_cands[gk])
+
+    split_path_to_group: dict[str, str] = {}
+    split_groups: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for gk, entries in buckets.items():
+        if len(entries) >= 2:
+            entries_sorted = sorted(entries, key=lambda e: e[1]["part_num"])
+            split_groups[gk] = entries_sorted
+            for ep, _ in entries_sorted:
+                split_path_to_group[ep] = gk
+
+    expanded: list[str] = []
+    handled_groups: set[str] = set()
+    unpack_seq = 0
+
+    for fpath in paths:
+        if not os.path.isfile(fpath):
+            continue
+
+        # 1. Multi-volume split archive or raw split video
+        if fpath in split_path_to_group:
+            gk = split_path_to_group[fpath]
+            if gk in handled_groups:
+                continue
+            handled_groups.add(gk)
+            entries = split_groups[gk]
+            vol_paths = [e[0] for e in entries]
+            non_head = next(
+                (e[1] for e in entries if e[1]["kind"] not in ("rar_head_candidate", "zip_head_candidate")),
+                entries[0][1],
+            )
+            kind = non_head["kind"]
+            inner_ext = non_head.get("inner_ext") or ""
+            stem = non_head.get("stem") or "extracted"
+            head_entry = next((e[0] for e in entries if e[1]["is_head"]), None)
+            if not head_entry:
+                raise RuntimeError(
+                    f"Split archive is missing its first/head volume ({kind}, {len(vol_paths)} parts found) — include all parts."
+                )
+
+            unpack_seq += 1
+            ext_dir = os.path.join(work_dir, f"unpacked_d{depth}_{unpack_seq}")
+            log_info(f"[archive] extracting {kind} split set ({len(vol_paths)} parts)...", flush=True)
+
+            if kind == "ext_num" and inner_ext in SPLIT_VIDEO_EXTS:
+                extracted = _concat_raw_split_video(
+                    vol_paths,
+                    ext_dir,
+                    out_name=f"{stem}.{inner_ext}",
+                    delete_sources=delete_sources,
+                )
+            elif kind in ("rar_part", "rar_old") or (kind == "ext_num" and inner_ext == "rar"):
+                extracted = _extract_rar_entry(head_entry, ext_dir, password=password)
+                if delete_sources:
+                    for vp in vol_paths:
+                        try:
+                            os.remove(vp)
+                        except OSError:
+                            pass
+            elif kind == "zip_split":
+                extracted = _extract_7z_or_zip_entry(head_entry, ext_dir, password=password, is_split_zip=True)
+                if delete_sources:
+                    for vp in vol_paths:
+                        try:
+                            os.remove(vp)
+                        except OSError:
+                            pass
+            else:
+                extracted = _extract_7z_or_zip_entry(head_entry, ext_dir, password=password, is_split_zip=False)
+                if delete_sources:
+                    for vp in vol_paths:
+                        try:
+                            os.remove(vp)
+                        except OSError:
+                            pass
+
+            filtered = _filter_extracted_files(extracted)
+            # Single-level nested archive support (e.g. .zip.001 containing a .rar)
+            if depth == 0 and filtered and not any(is_video_file(x) for x in filtered) and any(is_archive_file(x) for x in filtered):
+                filtered = unpack_downloaded_files(filtered, work_dir, password=password, delete_sources=True, depth=1)
+            expanded.extend(filtered)
+            continue
+
+        # 2. Orphan single split volume (e.g., lone .part2.rar / .z01 / .r00 / .002)
+        tok_single = _parse_split_volume(fpath)
+        if tok_single and tok_single["kind"] not in ("rar_head_candidate", "zip_head_candidate") and not tok_single["is_head"]:
+            raise RuntimeError(
+                f"Cannot extract incomplete split archive ({os.path.basename(fpath)} alone) — include all parts or the album link."
+            )
+
+        # 3. Single standalone archive (.rar, .zip, .7z, .tar.*)
+        if is_archive_file(fpath):
+            unpack_seq += 1
+            ext_dir = os.path.join(work_dir, f"unpacked_d{depth}_{unpack_seq}")
+            log_info(f"[archive] unpacking standalone archive {unpack_seq}...", flush=True)
+            extracted = unpack_archive_file(fpath, ext_dir, password=password, delete_source=delete_sources)
+            if depth == 0 and extracted and not any(is_video_file(x) for x in extracted) and any(is_archive_file(x) for x in extracted):
+                extracted = unpack_downloaded_files(extracted, work_dir, password=password, delete_sources=True, depth=1)
+            expanded.extend(extracted)
+        else:
+            expanded.append(fpath)
+
+    return expanded
 
 
 def _download_embed_source(
@@ -1284,6 +1700,45 @@ def _download_embed_source(
     raise RuntimeError(f"Failed to download from all streaming mirrors: {last_err}")
 
 
+def _download_single_part_url(
+    part_url: str,
+    raw_dir: str,
+    config: dict[str, Any],
+    headers: dict[str, str],
+    cookies_file: str | None,
+    hint_name: str | None = None,
+    progress_cb: ProgressFn | None = None,
+) -> list[str]:
+    """Download one constituent URL of a multi-part split archive, preserving its exact volume filename."""
+    ptype = detect_source_type(part_url)
+    if ptype == "bunkr":
+        direct, ref, orig_name = resolve_bunkr_file(part_url)
+        bk_headers = {**headers, "Referer": ref}
+        return _run_aria2_http(direct, raw_dir, bk_headers, out_name=hint_name or orig_name, progress_cb=progress_cb)
+    if ptype == "pixeldrain":
+        m_file = re.search(r"pixeldrain\.(?:com|net)/u/([A-Za-z0-9_-]+)", part_url)
+        if m_file:
+            fid = m_file.group(1)
+            out_nm = hint_name
+            if not out_nm:
+                info = requests.get(f"https://pixeldrain.com/api/file/{fid}/info", timeout=15)
+                out_nm = info.json().get("name") if info.status_code == 200 else None
+            return _run_aria2_http(
+                f"https://pixeldrain.com/api/file/{fid}?download",
+                raw_dir, headers, out_name=out_nm, progress_cb=progress_cb,
+                max_conn=4, conn_timeout=20, max_tries=2,
+            )
+    if ptype == "dropbox":
+        return _run_aria2_http(_rewrite_dropbox(part_url), raw_dir, headers, out_name=hint_name, cookies_file=cookies_file, progress_cb=progress_cb)
+    if ptype == "mediafire":
+        direct = _resolve_mediafire(part_url)
+        return _run_aria2_http(direct, raw_dir, headers, out_name=hint_name, progress_cb=progress_cb)
+    is_gf = _is_gofile_download_url(part_url)
+    dl_headers = _apply_gofile_auth(part_url, headers, strict=is_gf)
+    aria_kw = {"max_conn": 4, "conn_timeout": 30, "max_tries": 3} if is_gf else {}
+    return _run_aria2_http(part_url, raw_dir, dl_headers, out_name=hint_name, cookies_file=cookies_file, progress_cb=progress_cb, **aria_kw)
+
+
 def download_source(
     url: str,
     source_type: str,
@@ -1296,15 +1751,42 @@ def download_source(
     tg_meta: dict[str, Any] | None = None,
     webhook_client: Any = None,
     runtime_ctx: dict[str, Any] | None = None,
+    source_urls: list[str] | None = None,
+    source_file_names: list[str] | None = None,
+    archive_password: str | None = None,
 ) -> list[str]:
-    """Download target URL into work_dir/raw and return list of local file paths."""
+    """Download target URL (or ordered multi-part archive URLs) into work_dir/raw and return local file paths."""
     raw_dir = os.path.join(work_dir, "raw")
     os.makedirs(raw_dir, exist_ok=True)
     cookies_file = _write_cookies_file(cookies_text, work_dir)
     headers = _http_headers(config, cookies_text)
 
     downloaded: list[str] = []
-    if source_type == "telegram":
+    if source_urls and len(source_urls) > 1:
+        total_p = len(source_urls)
+        names_list = source_file_names or []
+        for p_idx, p_url in enumerate(source_urls, start=1):
+            if webhook_client is not None and hasattr(webhook_client, "check_cancelled"):
+                webhook_client.check_cancelled()
+            hint_nm = (names_list[p_idx - 1] if p_idx - 1 < len(names_list) else "") or None
+
+            def _mp_cb(pct: float, spd: str | None, eta: int | None, _: str | None, _i: int = p_idx) -> None:
+                if progress_cb:
+                    overall = ((_i - 1) + pct / 100.0) / total_p * 100.0
+                    progress_cb(overall, spd, eta, f"Fetching part {_i}/{total_p} ({overall:.0f}%)")
+
+            downloaded.extend(
+                _download_single_part_url(
+                    p_url,
+                    raw_dir=raw_dir,
+                    config=config,
+                    headers=headers,
+                    cookies_file=cookies_file,
+                    hint_name=hint_nm,
+                    progress_cb=_mp_cb,
+                )
+            )
+    elif source_type == "telegram":
         from telegram_io import download_telegram_source
 
         downloaded = download_telegram_source(
@@ -1500,17 +1982,11 @@ def download_source(
                 )
             raise RuntimeError("Downloaded file is an HTML page, not a video (check auth/cookies or URL).")
 
-    # Auto-unpack archives if enabled
-    if config.get("unpackArchives", True):
-        expanded: list[str] = []
-        for idx, fpath in enumerate(unique):
-            if is_archive_file(fpath):
-                ext_dir = os.path.join(work_dir, f"unpacked_{idx}")
-                log_info(f"[download] unpacking archive {idx + 1}...", flush=True)
-                expanded.extend(unpack_archive_file(fpath, ext_dir))
-            else:
-                expanded.append(fpath)
-        unique = expanded
+    # Auto-unpack multi-volume & standalone archives if enabled
+    if config.get("unpackArchives", True) and any(is_archive_file(f) for f in unique):
+        if webhook_client is not None and hasattr(webhook_client, "progress"):
+            webhook_client.progress("probing", "Extracting archive...", 31.0, force=True)
+        unique = unpack_downloaded_files(unique, work_dir, password=archive_password, delete_sources=True)
 
     if not unique:
         raise RuntimeError("Download completed but produced zero files.")

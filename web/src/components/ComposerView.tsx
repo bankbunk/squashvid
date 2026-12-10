@@ -3,7 +3,9 @@ import {
   Zap,
   Search,
   Upload,
+  Archive,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   FolderPlus,
   BookmarkPlus,
@@ -32,6 +34,7 @@ import {
   MAX_PARALLEL_RUNNERS,
   packFilesIntoRunners,
 } from '@shared/presets.ts';
+import { groupSplitArchiveItems } from '@shared/split-archives.ts';
 import type {
   AppSettings,
   BunkrAlbum,
@@ -250,6 +253,8 @@ export function ComposerView({
     }
   }
   const [urlTorrentOpts, setUrlTorrentOpts] = useState<Record<string, UrlTorrentOpts>>({});
+  const [ungroupedSplitKeys, setUngroupedSplitKeys] = useState<Record<string, boolean>>({});
+  const [expandedSplitCards, setExpandedSplitCards] = useState<Record<string, boolean>>({});
   const [localTorrents, setLocalTorrents] = useState<LocalTorrentEntry[]>([]);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
@@ -508,8 +513,19 @@ export function ComposerView({
         base = onBox;
       }
     }
-    const vids = base.filter((f) => f.isVideo);
-    const pool = vids.length ? vids : base;
+    const splitRes = groupSplitArchiveItems(
+      base,
+      (f) => f.path || f.relPath || f.name,
+      (f) => f.sizeBytes,
+    );
+    const completeSplitFiles = new Set<InspectedFileItem>();
+    for (const sg of splitRes.groups) {
+      if (sg.complete) {
+        for (const sf of sg.items) completeSplitFiles.add(sf);
+      }
+    }
+    const vidsOrSplits = base.filter((f) => f.isVideo || completeSplitFiles.has(f));
+    const pool = vidsOrSplits.length ? vidsOrSplits : base;
     const fresh = pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active');
     return new Set(fresh.map((f) => f.id));
   }
@@ -1157,10 +1173,35 @@ export function ComposerView({
     return s;
   }, [localTorrents]);
 
+  const pastedSplitAnalysis = useMemo(() => {
+    const candidates = preflights.filter((pf) => {
+      const rem = remoteInspections[pf.normalizedUrl];
+      const pickerFiles = rem?.status === 'ready' ? rem.files : pf.files;
+      return !(pickerFiles && pickerFiles.length > 0) && pf.status !== 'error' && Boolean(pf.filename);
+    });
+    const raw = groupSplitArchiveItems(
+      candidates,
+      (pf) => pf.filename || '',
+      (pf) => pf.sizeBytes,
+    );
+    const activeGroups = raw.groups.filter((g) => !ungroupedSplitKeys[g.key]);
+    const urlToActiveGroup = new Map<string, (typeof activeGroups)[number]>();
+    for (const g of activeGroups) {
+      for (const it of g.items) urlToActiveGroup.set(it.normalizedUrl, g);
+    }
+    const orphanByUrl = new Map<string, { formatLabel: string; displayName: string; partLabel: string; warning: string }>();
+    for (const [pf, info] of raw.orphans.entries()) {
+      orphanByUrl.set(pf.normalizedUrl, info);
+    }
+    return { activeGroups, urlToActiveGroup, orphanByUrl };
+  }, [preflights, remoteInspections, ungroupedSplitKeys]);
+
   // Build final dispatch items
   const dispatchItems = useMemo(() => {
     const out: Array<{
       url: string;
+      sourceUrls?: string[];
+      sourceFileNames?: string[];
       title?: string;
       sourceType?: SourceType;
       selectedFiles?: string;
@@ -1183,8 +1224,31 @@ export function ComposerView({
     }> = [];
 
     const pfMap = new Map(preflights.map((p) => [p.normalizedUrl, p]));
+    const handledSplitGroups = new Set<string>();
 
     for (const url of parsedUrls) {
+      const splitGrp = pastedSplitAnalysis.urlToActiveGroup.get(url);
+      if (splitGrp) {
+        if (handledSplitGroups.has(splitGrp.key)) continue;
+        handledSplitGroups.add(splitGrp.key);
+        const estArchiveBytes = splitGrp.totalBytes ? splitGrp.totalBytes * 2.4 : 0;
+        const exceedsSplitDisk = estArchiveBytes > 56 * 1024 ** 3;
+        if ((!splitGrp.complete || exceedsSplitDisk) && !overrideErrors[splitGrp.key]) {
+          continue;
+        }
+        const splitRename = (customNameByUrl[`split::${splitGrp.key}`] || '').trim();
+        out.push({
+          url: splitGrp.items[0].normalizedUrl,
+          sourceUrls: splitGrp.items.map((p) => p.normalizedUrl),
+          sourceFileNames: splitGrp.items.map((p) => p.filename || ''),
+          title: splitRename || splitGrp.displayName,
+          sourceType: 'archive',
+          knownSizeBytes: splitGrp.totalBytes,
+          customName: splitRename || undefined,
+        });
+        continue;
+      }
+
       const pf = pfMap.get(url);
       const rem = remoteInspections[url];
       const baseType: SourceType = pf?.sourceType || rem?.source_type || 'auto';
@@ -1248,7 +1312,33 @@ export function ComposerView({
                   : {}),
               }
             : {};
-          if (grp.files.length === 1) {
+          if (grp.splitArchive) {
+            const headFile = grp.files[0];
+            const splitRenamed = (scopedRenames[headFile.id] || '').trim();
+            const allHaveDirect = grp.files.every((gf) => Boolean(gf.directUrl));
+            if (allHaveDirect) {
+              out.push({
+                url: headFile.directUrl!,
+                sourceUrls: grp.files.map((gf) => gf.directUrl!),
+                sourceFileNames: grp.files.map((gf) => gf.name),
+                title: splitRenamed || grp.splitArchive.displayName,
+                sourceType: 'archive',
+                knownSizeBytes: grp.totalBytes,
+                customName: splitRenamed || undefined,
+              });
+            } else {
+              out.push({
+                url,
+                title: splitRenamed || grp.splitArchive.displayName,
+                sourceType: baseType,
+                selectedFiles: grp.files.length < files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
+                inspectionId: inspId,
+                knownSizeBytes: grp.totalBytes,
+                customName: splitRenamed || undefined,
+                ...torMeta,
+              });
+            }
+          } else if (grp.files.length === 1) {
             const f = grp.files[0];
             const renamed = (scopedRenames[f.id] || '').trim();
             if (f.directUrl) {
@@ -1358,7 +1448,20 @@ export function ComposerView({
               }
             : {}),
         };
-        if (grp.files.length === 1) {
+        if (grp.splitArchive) {
+          const headFile = grp.files[0];
+          const splitRenamed = (ltRenames[headFile.id] || '').trim();
+          out.push({
+            url: lt.sourceUrl,
+            title: splitRenamed || grp.splitArchive.displayName,
+            sourceType: 'torrent',
+            selectedFiles: grp.files.length < lt.files.length ? compressIndices(grp.files.map((f) => f.id)) : 'all',
+            inspectionId: lt.fromSeedbox ? undefined : lt.id,
+            knownSizeBytes: grp.totalBytes ?? lt.totalSizeBytes,
+            customName: splitRenamed || undefined,
+            ...torMeta,
+          });
+        } else if (grp.files.length === 1) {
           const f = grp.files[0];
           const renamed = (ltRenames[f.id] || '').trim();
           out.push({
@@ -1399,7 +1502,7 @@ export function ComposerView({
       }
     }
     return out;
-  }, [parsedUrls, preflights, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames, seedboxDecisions]);
+  }, [parsedUrls, preflights, pastedSplitAnalysis, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames, seedboxDecisions]);
 
   function handleRequestDispatch(deliveryOverride?: DeliveryMode) {
     const effDelivery: DeliveryMode = deliveryOverride || state.config.delivery || 'bunkr';
@@ -1897,10 +2000,179 @@ export function ComposerView({
               className="stack-sm"
               style={preflights.length > 12 ? { maxHeight: 460, overflowY: 'auto', paddingRight: 4 } : undefined}
             >
-              {preflights.map((pf) => {
+              {(() => {
+                const renderedSplitKeys = new Set<string>();
+                return preflights.map((pf) => {
+                const splitGrp = pastedSplitAnalysis.urlToActiveGroup.get(pf.normalizedUrl);
+                if (splitGrp) {
+                  if (renderedSplitKeys.has(splitGrp.key)) return null;
+                  renderedSplitKeys.add(splitGrp.key);
+                  const splitNameKey = `split::${splitGrp.key}`;
+                  const splitRename = (customNameByUrl[splitNameKey] || '').trim();
+                  const isEdSplit = editingNameKey === `url::${splitNameKey}`;
+                  const isExpSplit = Boolean(expandedSplitCards[splitGrp.key]);
+                  const estReqBytes = splitGrp.totalBytes ? splitGrp.totalBytes * 2.4 : 0;
+                  const splitNeedsCleanup = estReqBytes > 14 * 1024 ** 3;
+                  const splitExceedsDisk = estReqBytes > 56 * 1024 ** 3;
+                  const splitCardStatus = splitExceedsDisk ? 'error' : splitGrp.complete ? 'ready' : 'unverified';
+                  return (
+                    <div key={splitNameKey} className={`pf-item ${splitCardStatus}`}>
+                      <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                        <div className="row-wrap" style={{ minWidth: 0, flex: 1 }}>
+                          {splitCardStatus === 'ready' ? (
+                            <CheckCircle2 size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                          ) : splitCardStatus === 'error' ? (
+                            <XCircle size={14} style={{ color: 'var(--rose)', flexShrink: 0 }} />
+                          ) : (
+                            <AlertTriangle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
+                          )}
+                          <span className="badge cyan">
+                            <Archive size={10} /> {splitGrp.formatLabel} · {splitGrp.items.length} parts
+                          </span>
+                          {isEdSplit ? (
+                            <div className="row" style={{ gap: 4, flex: '1 1 220px', maxWidth: 440 }}>
+                              <input
+                                type="text"
+                                className="input mono file-rename-input"
+                                aria-label="Custom output filename for split archive"
+                                placeholder={splitGrp.displayName}
+                                value={customNameByUrl[splitNameKey] ?? ''}
+                                autoFocus
+                                onChange={(e) =>
+                                  setCustomNameByUrl((prev) => ({ ...prev, [splitNameKey]: e.target.value }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === 'Escape') {
+                                    e.preventDefault();
+                                    const cur = (customNameByUrl[splitNameKey] || '').trim();
+                                    if (cur) setCustomNameByUrl((prev) => ({ ...prev, [splitNameKey]: defaultStemForRename(cur) }));
+                                    setEditingNameKey(null);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const cur = (customNameByUrl[splitNameKey] || '').trim();
+                                  if (cur) setCustomNameByUrl((prev) => ({ ...prev, [splitNameKey]: defaultStemForRename(cur) }));
+                                  setEditingNameKey(null);
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost file-rename-btn"
+                                title="Done renaming"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => setEditingNameKey(null)}
+                              >
+                                <Check size={11} />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  maxWidth: 420,
+                                  color: splitRename ? 'var(--accent-bright)' : undefined,
+                                }}
+                                title={splitRename ? `Renamed: ${splitRename} (original: ${splitGrp.displayName})` : splitGrp.displayName}
+                              >
+                                {splitRename || splitGrp.displayName}
+                              </span>
+                              {splitRename ? <span className="badge green">renamed</span> : null}
+                            </>
+                          )}
+                          {splitGrp.totalBytes ? <span className="badge cyan">{fmtBytes(splitGrp.totalBytes)}</span> : null}
+                          {splitNeedsCleanup && !splitExceedsDisk ? (
+                            <span className="badge amber" title="Runner will auto-free ~45 GB before downloading & extracting">
+                              <HardDrive size={10} /> auto-cleanup
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            aria-expanded={isExpSplit}
+                            onClick={() =>
+                              setExpandedSplitCards((prev) => ({ ...prev, [splitGrp.key]: !prev[splitGrp.key] }))
+                            }
+                          >
+                            {isExpSplit ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                            {isExpSplit ? 'Hide parts' : `${splitGrp.items.length} parts`}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            title="Rename final compressed video"
+                            onClick={() => {
+                              if (!customNameByUrl[splitNameKey]) {
+                                setCustomNameByUrl((prev) => ({ ...prev, [splitNameKey]: splitGrp.displayName }));
+                              }
+                              setEditingNameKey(`url::${splitNameKey}`);
+                            }}
+                          >
+                            <Pencil size={11} /> Rename
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            title="Split back into separate links"
+                            onClick={() =>
+                              setUngroupedSplitKeys((prev) => ({ ...prev, [splitGrp.key]: true }))
+                            }
+                          >
+                            Ungroup
+                          </button>
+                          {!splitGrp.complete || splitExceedsDisk ? (
+                            <label className="check-row" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(overrideErrors[splitGrp.key])}
+                                onChange={(e) =>
+                                  setOverrideErrors((prev) => ({ ...prev, [splitGrp.key]: e.target.checked }))
+                                }
+                              />
+                              <span>Dispatch anyway</span>
+                            </label>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: 11.5, color: splitGrp.complete && !splitExceedsDisk ? 'var(--text-2)' : 'var(--amber)' }}>
+                        {splitExceedsDisk
+                          ? 'Combined archive + extracted output exceeds ~56 GB runner SSD cap.'
+                          : splitGrp.warning
+                            ? splitGrp.warning
+                            : `Auto-grouped ${splitGrp.items.length} volumes → 1 runner will fetch all parts, extract, and compress the video.`}
+                      </div>
+
+                      {isExpSplit ? (
+                        <div className="stack-xs" style={{ marginTop: 4, paddingLeft: 10, borderLeft: '2px solid rgba(56,189,248,0.25)' }}>
+                          {splitGrp.items.map((partPf, pIdx) => (
+                            <div key={partPf.normalizedUrl} className="row-between mono" style={{ fontSize: 11, color: 'var(--text-2)', gap: 8 }}>
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={partPf.filename || partPf.normalizedUrl}>
+                                {pIdx + 1}. {partPf.filename || partPf.normalizedUrl}
+                              </span>
+                              {partPf.sizeBytes ? (
+                                <span style={{ color: 'var(--text-3)', flexShrink: 0 }}>{fmtBytes(partPf.sizeBytes)}</span>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                }
+
                 const rem = remoteInspections[pf.normalizedUrl];
                 const pickerFiles = rem?.status === 'ready' ? rem.files : pf.files;
                 const selSet = selectedByUrl[pf.normalizedUrl];
+                const orphanSplit = pastedSplitAnalysis.orphanByUrl.get(pf.normalizedUrl);
                 const isInspecting = Boolean(rem && (rem.status === 'queued' || rem.status === 'running'));
                 const effectiveStatus =
                   rem?.status === 'ready' ? 'ready' : rem?.status === 'failed' ? 'error' : pf.status;
@@ -2116,6 +2388,13 @@ export function ComposerView({
                         : pf.message}
                     </div>
 
+                    {orphanSplit ? (
+                      <div className="alert warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                        <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span>{orphanSplit.warning}</span>
+                      </div>
+                    ) : null}
+
                     {pf.duplicateJob ? (
                       <div className="alert warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
                         <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
@@ -2216,7 +2495,8 @@ export function ComposerView({
                     })() : null}
                   </div>
                 );
-              })}
+              });
+              })()}
             </div>
           ) : null}
 

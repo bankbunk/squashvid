@@ -783,7 +783,11 @@ async function retryJobsBatch(
 
   const appSettings = await getAppSettings(env);
   const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
-  const hasAnyGofile = toRetry.some((r) => isGofileUrl(String(r.source_url || '')));
+  const hasAnyGofile = toRetry.some((r) => {
+    if (isGofileUrl(String(r.source_url || ''))) return true;
+    const c = safeJsonParse<Partial<EncoderConfig>>(r.config_json as string, {});
+    return Array.isArray(c.sourceUrls) && c.sourceUrls.some((u) => isGofileUrl(String(u || '')));
+  });
   const batchGofileTokens = hasAnyGofile ? await listGofileTokenPool(env) : [];
   const batchId = toRetry.length > 1 ? randomId('batch') : null;
   const ts = nowIso();
@@ -923,11 +927,17 @@ async function retryJobsBatch(
       )
       .run();
 
+    const batchSrcUrls = Array.isArray(nextCfg.sourceUrls) ? nextCfg.sourceUrls.filter((u) => /^https?:\/\//i.test(String(u || ''))) : [];
+    const batchSrcNames = Array.isArray(nextCfg.sourceFileNames) ? nextCfg.sourceFileNames.map((n) => String(n || '')) : [];
+    const batchNeedsGofile =
+      batchGofileTokens.length > 0 &&
+      (isGofileUrl(String(orig.source_url || '')) || batchSrcUrls.some((u) => isGofileUrl(u)));
     const enc = await encryptPayloadAesGcm(
       {
         job_id: newId,
         title: String(orig.title),
         source_url: String(orig.source_url),
+        ...(batchSrcUrls.length > 1 ? { source_urls: batchSrcUrls, source_file_names: batchSrcNames } : {}),
         source_type: String(orig.source_type),
         config: nextCfg,
         file_names: (nextCfg as EncoderConfig & { fileNames?: Record<string, string> }).fileNames || null,
@@ -943,7 +953,7 @@ async function retryJobsBatch(
         ...(batchTgRecipients ? { telegram_recipients: batchTgRecipients } : {}),
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
         ...(includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
-        ...(batchGofileTokens.length > 0 && isGofileUrl(String(orig.source_url || '')) ? { gofile_tokens: batchGofileTokens } : {}),
+        ...(batchNeedsGofile ? { gofile_tokens: batchGofileTokens } : {}),
       },
       env.PAYLOAD_SECRET,
     );
@@ -3131,6 +3141,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const body = await readJsonBody<{
         items?: Array<{
           url: string;
+          sourceUrls?: string[];
+          sourceFileNames?: string[];
           title?: string;
           sourceType?: SourceType;
           selectedFiles?: string;
@@ -3169,9 +3181,18 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
-      const anyGofileInBatch = items.some((it) => isGofileUrl(String(it.url || '')));
+      const anyGofileInBatch = items.some(
+        (it) =>
+          isGofileUrl(String(it.url || '')) ||
+          (Array.isArray(it.sourceUrls) && it.sourceUrls.some((u) => isGofileUrl(String(u || '')))),
+      );
       const batchGofileTokens = anyGofileInBatch ? await listGofileTokenPool(env) : [];
       const config: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
+      const batchArchivePassword =
+        typeof config.archivePassword === 'string' && config.archivePassword.trim()
+          ? config.archivePassword.trim().slice(0, 128)
+          : '';
+      delete config.archivePassword;
       const delivery = config.delivery === 'telegram' || config.delivery === 'both' ? config.delivery : 'bunkr';
       let validatedTgRecipients: string[] | undefined;
       if (delivery === 'telegram' || delivery === 'both') {
@@ -3379,9 +3400,23 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
         const item = items[itemIdx];
         const srcUrl = String(item.url).trim();
+        const cleanSourceUrls = Array.isArray(item.sourceUrls)
+          ? item.sourceUrls
+              .map((u) => String(u || '').trim())
+              .filter((u) => /^https?:\/\//i.test(u))
+              .slice(0, 64)
+          : [];
+        const cleanSourceNames = Array.isArray(item.sourceFileNames)
+          ? item.sourceFileNames
+              .map((n) => String(n || '').trim().slice(0, 240))
+              .slice(0, 64)
+          : [];
+        const isMultiPartJob = cleanSourceUrls.length > 1;
         const stype = item.sourceType && item.sourceType !== 'auto'
           ? item.sourceType
-          : classifySourceUrl(srcUrl, config.sourceOverride || 'auto');
+          : isMultiPartJob
+            ? 'archive'
+            : classifySourceUrl(srcUrl, config.sourceOverride || 'auto');
         const itemCustomName = typeof item.customName === 'string' ? item.customName.trim().slice(0, 180) : '';
         const cleanFileNames: Record<string, string> = {};
         if (item.fileNames && typeof item.fileNames === 'object') {
@@ -3446,6 +3481,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           ...config,
           ...(itemCustomName ? { customName: itemCustomName } : {}),
           ...(hasFileNames ? { fileNames: cleanFileNames } : {}),
+          ...(isMultiPartJob ? { sourceUrls: cleanSourceUrls, sourceFileNames: cleanSourceNames } : {}),
           ...(cleanInfoHash ? { torrentInfoHash: cleanInfoHash } : {}),
           ...(cleanSelNames?.length ? { torrentSelectedNames: cleanSelNames } : {}),
           ...(typeof item.torrentNoCompress === 'boolean' ? { torrentNoCompress: item.torrentNoCompress } : {}),
@@ -3474,7 +3510,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId('j');
-        const urlHash = await sha256Hex(srcUrl);
+        const urlHash = await sha256Hex(isMultiPartJob ? [...cleanSourceUrls].sort().join('\n') : srcUrl);
 
         insertStmts.push(
           env.DB.prepare(
@@ -3507,11 +3543,16 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           ),
         );
 
+        const itemNeedsGofile =
+          batchGofileTokens.length > 0 &&
+          (isGofileUrl(srcUrl) || cleanSourceUrls.some((u) => isGofileUrl(u)));
         const enc = await encryptPayloadAesGcm(
           {
             job_id: jobId,
             title,
             source_url: srcUrl,
+            ...(isMultiPartJob ? { source_urls: cleanSourceUrls, source_file_names: cleanSourceNames } : {}),
+            ...(batchArchivePassword ? { archive_password: batchArchivePassword } : {}),
             source_type: stype,
             config: itemConfig,
             file_names: hasFileNames ? cleanFileNames : null,
@@ -3525,7 +3566,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             delivery,
             tg_meta: itemConfig.tgMeta || null,
             ...(validatedTgRecipients ? { telegram_recipients: validatedTgRecipients } : {}),
-            ...(isGofileUrl(srcUrl) && batchGofileTokens.length > 0 ? { gofile_tokens: batchGofileTokens } : {}),
+            ...(itemNeedsGofile ? { gofile_tokens: batchGofileTokens } : {}),
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
             ...(staged && runnerSeedbox
               ? {
@@ -4476,6 +4517,17 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const newId = randomId('j');
       const ts = nowIso();
 
+      const retryArchivePassword =
+        typeof nextCfg.archivePassword === 'string' && nextCfg.archivePassword.trim()
+          ? nextCfg.archivePassword.trim().slice(0, 128)
+          : '';
+      delete nextCfg.archivePassword;
+      const retrySrcUrls = Array.isArray(nextCfg.sourceUrls)
+        ? nextCfg.sourceUrls.filter((u) => /^https?:\/\//i.test(String(u || '')))
+        : [];
+      const retrySrcNames = Array.isArray(nextCfg.sourceFileNames)
+        ? nextCfg.sourceFileNames.map((n) => String(n || ''))
+        : [];
       await env.DB.prepare(
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
@@ -4506,12 +4558,16 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         )
         .run();
 
-      const retryGofileTokens = isGofileUrl(String(orig.source_url || '')) ? await listGofileTokenPool(env) : [];
+      const retryNeedsGofile =
+        isGofileUrl(String(orig.source_url || '')) || retrySrcUrls.some((u) => isGofileUrl(u));
+      const retryGofileTokens = retryNeedsGofile ? await listGofileTokenPool(env) : [];
       const enc = await encryptPayloadAesGcm(
         {
           job_id: newId,
           title: String(orig.title),
           source_url: String(orig.source_url),
+          ...(retrySrcUrls.length > 1 ? { source_urls: retrySrcUrls, source_file_names: retrySrcNames } : {}),
+          ...(retryArchivePassword ? { archive_password: retryArchivePassword } : {}),
           source_type: String(orig.source_type),
           config: nextCfg,
           file_names: (nextCfg as EncoderConfig & { fileNames?: Record<string, string> }).fileNames || null,

@@ -714,6 +714,153 @@ async function resolveBunkrAlbumMeta(rawUrl, env) {
   };
 }
 
+// shared/split-archives.ts
+var SPLIT_VIDEO_EXTS = /* @__PURE__ */ new Set([
+  "mp4",
+  "mkv",
+  "mov",
+  "avi",
+  "webm",
+  "m4v",
+  "ts",
+  "m2ts",
+  "mpg",
+  "mpeg",
+  "wmv",
+  "flv"
+]);
+function splitDirAndBase(rawPath) {
+  const norm = (rawPath || "").trim().replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  if (idx === -1) return { dir: "", base: norm };
+  return { dir: norm.slice(0, idx + 1), base: norm.slice(idx + 1) };
+}
+function makeGroupKey(dir, stem) {
+  return `${dir.toLowerCase()}${stem.trim().toLowerCase()}`;
+}
+function parseSplitArchiveToken(rawName) {
+  const { dir, base } = splitDirAndBase(rawName);
+  if (!base) return null;
+  const mRarPart = base.match(/^(.+)\.part(\d+)\.rar$/i);
+  if (mRarPart) {
+    const n = parseInt(mRarPart[2], 10);
+    if (n >= 1 && n <= 999) {
+      const stem = mRarPart[1].trim();
+      return {
+        kind: "rar_part",
+        groupKey: `rar_part::${makeGroupKey(dir, stem)}`,
+        displayName: stem,
+        partNum: n,
+        partLabel: `part ${n}`,
+        isHead: n === 1,
+        formatLabel: "Split RAR"
+      };
+    }
+  }
+  const mRarOld = base.match(/^(.+)\.r(\d{2,3})$/i);
+  if (mRarOld) {
+    const idx = parseInt(mRarOld[2], 10);
+    if (idx >= 0 && idx <= 999) {
+      const stem = mRarOld[1].trim();
+      return {
+        kind: "rar_old",
+        groupKey: `rar_old::${makeGroupKey(dir, stem)}`,
+        displayName: stem,
+        partNum: idx + 2,
+        // .rar head is 1, .r00 is 2, .r01 is 3
+        partLabel: `.r${mRarOld[2]}`,
+        isHead: false,
+        formatLabel: "Split RAR"
+      };
+    }
+  }
+  const mRarHead = base.match(/^(.+)\.rar$/i);
+  if (mRarHead) {
+    const stem = mRarHead[1].trim();
+    return {
+      kind: "rar_head_candidate",
+      groupKey: `rar_old::${makeGroupKey(dir, stem)}`,
+      displayName: stem,
+      partNum: 1,
+      partLabel: ".rar",
+      isHead: true,
+      formatLabel: "Split RAR"
+    };
+  }
+  const mZipSplit = base.match(/^(.+)\.z(\d{2,3})$/i);
+  if (mZipSplit) {
+    const n = parseInt(mZipSplit[2], 10);
+    if (n >= 1 && n <= 999) {
+      const stem = mZipSplit[1].trim();
+      return {
+        kind: "zip_split",
+        groupKey: `zip_split::${makeGroupKey(dir, stem)}`,
+        displayName: stem,
+        partNum: n,
+        partLabel: `.z${mZipSplit[2]}`,
+        isHead: false,
+        formatLabel: "Split ZIP"
+      };
+    }
+  }
+  const mZipHead = base.match(/^(.+)\.zip$/i);
+  if (mZipHead) {
+    const stem = mZipHead[1].trim();
+    return {
+      kind: "zip_head_candidate",
+      groupKey: `zip_split::${makeGroupKey(dir, stem)}`,
+      displayName: stem,
+      partNum: 1e5,
+      // sorts after .z01, .z02, ...
+      partLabel: ".zip",
+      isHead: true,
+      formatLabel: "Split ZIP"
+    };
+  }
+  const mExtNum = base.match(
+    /^(.+)\.(zip|7z|rar|tar|gz|xz|bz2|mp4|mkv|mov|avi|webm|m4v|ts|m2ts|mpg|mpeg|wmv|flv)\.(\d{3})$/i
+  );
+  if (mExtNum) {
+    const n = parseInt(mExtNum[3], 10);
+    if (n >= 1 && n <= 999) {
+      const stem = mExtNum[1].trim();
+      const extLow = mExtNum[2].toLowerCase();
+      const isVid = SPLIT_VIDEO_EXTS.has(extLow);
+      return {
+        kind: "ext_num",
+        groupKey: `ext_num::${makeGroupKey(dir, `${stem}.${extLow}`)}`,
+        displayName: stem,
+        partNum: n,
+        partLabel: `.${mExtNum[3]}`,
+        isHead: n === 1,
+        formatLabel: isVid ? "Split Video" : `Split ${extLow.toUpperCase()}`,
+        innerExt: extLow
+      };
+    }
+  }
+  const mPlainNum = base.match(/^(.+)\.(\d{3})$/i);
+  if (mPlainNum) {
+    const n = parseInt(mPlainNum[2], 10);
+    if (n >= 1 && n <= 999) {
+      const stem = mPlainNum[1].trim();
+      return {
+        kind: "plain_num",
+        groupKey: `plain_num::${makeGroupKey(dir, stem)}`,
+        displayName: stem,
+        partNum: n,
+        partLabel: `.${mPlainNum[2]}`,
+        isHead: n === 1,
+        formatLabel: "Split Archive"
+      };
+    }
+  }
+  return null;
+}
+function isSplitArchivePartName(rawName) {
+  const tok = parseSplitArchiveToken(rawName);
+  return Boolean(tok && tok.kind !== "rar_head_candidate" && tok.kind !== "zip_head_candidate");
+}
+
 // shared/presets.ts
 var BASE_ENCODER_CONFIG = {
   videoCodec: "libsvtav1",
@@ -4344,7 +4491,7 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
       const bf = await resolveBunkrFileMeta(trimmed, env);
       if (bf.ok) {
         const fname2 = bf.filename || filenameFromUrl(trimmed);
-        const isArc2 = ARCHIVE_EXTENSIONS.has(getExt3(fname2));
+        const isArc2 = ARCHIVE_EXTENSIONS.has(getExt3(fname2)) || isSplitArchivePartName(fname2);
         const df2 = diskFlags(bf.sizeBytes, isArc2);
         return {
           url: rawUrl,
@@ -4455,7 +4602,7 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
     }
     const ctype = (resp.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
     const fname = parseContentDisposition(resp.headers.get("Content-Disposition")) || filenameFromUrl(resp.url || trimmed);
-    const isArc = sourceType === "archive" || ARCHIVE_EXTENSIONS.has(getExt3(fname));
+    const isArc = sourceType === "archive" || ARCHIVE_EXTENSIONS.has(getExt3(fname)) || isSplitArchivePartName(fname);
     const finalType = isArc ? "archive" : sourceType;
     if (resp.status === 404 || resp.status === 410) {
       return {
@@ -4474,7 +4621,7 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
         const cfHead = await callEdgeWorkerProbe(env, trimmed, "head");
         if (cfHead?.ok && cfHead.contentType && !cfHead.contentType.includes("text/html")) {
           const cfName = parseContentDisposition(cfHead.contentDisposition || null) || filenameFromUrl(cfHead.finalUrl || trimmed);
-          const cfArc = sourceType === "archive" || ARCHIVE_EXTENSIONS.has(getExt3(cfName));
+          const cfArc = sourceType === "archive" || ARCHIVE_EXTENSIONS.has(getExt3(cfName)) || isSplitArchivePartName(cfName);
           const cfType = cfArc ? "archive" : sourceType;
           const df2 = diskFlags(cfHead.sizeBytes, cfArc);
           return {
@@ -8915,7 +9062,11 @@ async function retryJobsBatch(env, opts = {}) {
   }
   const appSettings = await getAppSettings(env);
   const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
-  const hasAnyGofile = toRetry.some((r) => isGofileUrl(String(r.source_url || "")));
+  const hasAnyGofile = toRetry.some((r) => {
+    if (isGofileUrl(String(r.source_url || ""))) return true;
+    const c = safeJsonParse(r.config_json, {});
+    return Array.isArray(c.sourceUrls) && c.sourceUrls.some((u) => isGofileUrl(String(u || "")));
+  });
   const batchGofileTokens = hasAnyGofile ? await listGofileTokenPool(env) : [];
   const batchId = toRetry.length > 1 ? randomId("batch") : null;
   const ts = nowIso();
@@ -9032,11 +9183,15 @@ async function retryJobsBatch(env, opts = {}) {
       ts,
       ts
     ).run();
+    const batchSrcUrls = Array.isArray(nextCfg.sourceUrls) ? nextCfg.sourceUrls.filter((u) => /^https?:\/\//i.test(String(u || ""))) : [];
+    const batchSrcNames = Array.isArray(nextCfg.sourceFileNames) ? nextCfg.sourceFileNames.map((n) => String(n || "")) : [];
+    const batchNeedsGofile = batchGofileTokens.length > 0 && (isGofileUrl(String(orig.source_url || "")) || batchSrcUrls.some((u) => isGofileUrl(u)));
     const enc = await encryptPayloadAesGcm(
       {
         job_id: newId,
         title: String(orig.title),
         source_url: String(orig.source_url),
+        ...batchSrcUrls.length > 1 ? { source_urls: batchSrcUrls, source_file_names: batchSrcNames } : {},
         source_type: String(orig.source_type),
         config: nextCfg,
         file_names: nextCfg.fileNames || null,
@@ -9052,7 +9207,7 @@ async function retryJobsBatch(env, opts = {}) {
         ...batchTgRecipients ? { telegram_recipients: batchTgRecipients } : {},
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
         ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {},
-        ...batchGofileTokens.length > 0 && isGofileUrl(String(orig.source_url || "")) ? { gofile_tokens: batchGofileTokens } : {}
+        ...batchNeedsGofile ? { gofile_tokens: batchGofileTokens } : {}
       },
       env.PAYLOAD_SECRET
     );
@@ -10865,9 +11020,13 @@ var onRequest = async (ctx) => {
       if (!items.length) return errorJson("Provide at least one source URL or torrent");
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
-      const anyGofileInBatch = items.some((it) => isGofileUrl(String(it.url || "")));
+      const anyGofileInBatch = items.some(
+        (it) => isGofileUrl(String(it.url || "")) || Array.isArray(it.sourceUrls) && it.sourceUrls.some((u) => isGofileUrl(String(u || "")))
+      );
       const batchGofileTokens = anyGofileInBatch ? await listGofileTokenPool(env) : [];
       const config = { ...BASE_ENCODER_CONFIG, ...body.config || {} };
+      const batchArchivePassword = typeof config.archivePassword === "string" && config.archivePassword.trim() ? config.archivePassword.trim().slice(0, 128) : "";
+      delete config.archivePassword;
       const delivery = config.delivery === "telegram" || config.delivery === "both" ? config.delivery : "bunkr";
       let validatedTgRecipients;
       if (delivery === "telegram" || delivery === "both") {
@@ -11029,7 +11188,10 @@ var onRequest = async (ctx) => {
       for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
         const item = items[itemIdx];
         const srcUrl = String(item.url).trim();
-        const stype = item.sourceType && item.sourceType !== "auto" ? item.sourceType : classifySourceUrl(srcUrl, config.sourceOverride || "auto");
+        const cleanSourceUrls = Array.isArray(item.sourceUrls) ? item.sourceUrls.map((u) => String(u || "").trim()).filter((u) => /^https?:\/\//i.test(u)).slice(0, 64) : [];
+        const cleanSourceNames = Array.isArray(item.sourceFileNames) ? item.sourceFileNames.map((n) => String(n || "").trim().slice(0, 240)).slice(0, 64) : [];
+        const isMultiPartJob = cleanSourceUrls.length > 1;
+        const stype = item.sourceType && item.sourceType !== "auto" ? item.sourceType : isMultiPartJob ? "archive" : classifySourceUrl(srcUrl, config.sourceOverride || "auto");
         const itemCustomName = typeof item.customName === "string" ? item.customName.trim().slice(0, 180) : "";
         const cleanFileNames = {};
         if (item.fileNames && typeof item.fileNames === "object") {
@@ -11074,6 +11236,7 @@ var onRequest = async (ctx) => {
           ...config,
           ...itemCustomName ? { customName: itemCustomName } : {},
           ...hasFileNames ? { fileNames: cleanFileNames } : {},
+          ...isMultiPartJob ? { sourceUrls: cleanSourceUrls, sourceFileNames: cleanSourceNames } : {},
           ...cleanInfoHash ? { torrentInfoHash: cleanInfoHash } : {},
           ...cleanSelNames?.length ? { torrentSelectedNames: cleanSelNames } : {},
           ...typeof item.torrentNoCompress === "boolean" ? { torrentNoCompress: item.torrentNoCompress } : {},
@@ -11096,7 +11259,7 @@ var onRequest = async (ctx) => {
         };
         const title = (itemCustomName || item.title || config.customName || filenameFromUrl(srcUrl)).trim().slice(0, 160);
         const jobId = randomId("j");
-        const urlHash = await sha256Hex(srcUrl);
+        const urlHash = await sha256Hex(isMultiPartJob ? [...cleanSourceUrls].sort().join("\n") : srcUrl);
         insertStmts.push(
           env.DB.prepare(
             `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
@@ -11127,11 +11290,14 @@ var onRequest = async (ctx) => {
             ts
           )
         );
+        const itemNeedsGofile = batchGofileTokens.length > 0 && (isGofileUrl(srcUrl) || cleanSourceUrls.some((u) => isGofileUrl(u)));
         const enc = await encryptPayloadAesGcm(
           {
             job_id: jobId,
             title,
             source_url: srcUrl,
+            ...isMultiPartJob ? { source_urls: cleanSourceUrls, source_file_names: cleanSourceNames } : {},
+            ...batchArchivePassword ? { archive_password: batchArchivePassword } : {},
             source_type: stype,
             config: itemConfig,
             file_names: hasFileNames ? cleanFileNames : null,
@@ -11145,7 +11311,7 @@ var onRequest = async (ctx) => {
             delivery,
             tg_meta: itemConfig.tgMeta || null,
             ...validatedTgRecipients ? { telegram_recipients: validatedTgRecipients } : {},
-            ...isGofileUrl(srcUrl) && batchGofileTokens.length > 0 ? { gofile_tokens: batchGofileTokens } : {},
+            ...itemNeedsGofile ? { gofile_tokens: batchGofileTokens } : {},
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
             ...staged && runnerSeedbox ? {
               seedbox: {
@@ -11904,6 +12070,10 @@ var onRequest = async (ctx) => {
       const initStage = stagedSingle ? isDeferredSb ? `${sbLbl}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLbl}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
       const newId = randomId("j");
       const ts = nowIso();
+      const retryArchivePassword = typeof nextCfg.archivePassword === "string" && nextCfg.archivePassword.trim() ? nextCfg.archivePassword.trim().slice(0, 128) : "";
+      delete nextCfg.archivePassword;
+      const retrySrcUrls = Array.isArray(nextCfg.sourceUrls) ? nextCfg.sourceUrls.filter((u) => /^https?:\/\//i.test(String(u || ""))) : [];
+      const retrySrcNames = Array.isArray(nextCfg.sourceFileNames) ? nextCfg.sourceFileNames.map((n) => String(n || "")) : [];
       await env.DB.prepare(
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
@@ -11931,12 +12101,15 @@ var onRequest = async (ctx) => {
         ts,
         ts
       ).run();
-      const retryGofileTokens = isGofileUrl(String(orig.source_url || "")) ? await listGofileTokenPool(env) : [];
+      const retryNeedsGofile = isGofileUrl(String(orig.source_url || "")) || retrySrcUrls.some((u) => isGofileUrl(u));
+      const retryGofileTokens = retryNeedsGofile ? await listGofileTokenPool(env) : [];
       const enc = await encryptPayloadAesGcm(
         {
           job_id: newId,
           title: String(orig.title),
           source_url: String(orig.source_url),
+          ...retrySrcUrls.length > 1 ? { source_urls: retrySrcUrls, source_file_names: retrySrcNames } : {},
+          ...retryArchivePassword ? { archive_password: retryArchivePassword } : {},
           source_type: String(orig.source_type),
           config: nextCfg,
           file_names: nextCfg.fileNames || null,

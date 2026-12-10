@@ -291,6 +291,9 @@ export interface EncoderConfig {
   telegramRelay?: TelegramRelayState | null; // Live in-place Bunkr -> Telegram relay progress for completed jobs
   directRelay?: boolean; // Direct passthrough send without FFmpeg encoding (e.g., Vault -> Telegram)
   bunkrFileId?: string; // Optional numeric Bunkr file ID (skips /f/<slug> lookup)
+  sourceUrls?: string[]; // Ordered multi-volume split-archive part URLs handled together on 1 runner
+  sourceFileNames?: string[]; // Exact original volume filenames matching sourceUrls (e.g. part1.rar..part4.rar)
+  archivePassword?: string; // Optional password for encrypted .rar/.zip/.7z archives (stripped from public config_json, stored only in encrypted job_payloads)
   tgMeta?: TelegramSourceMeta;
 }
 

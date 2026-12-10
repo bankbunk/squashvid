@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { packFilesIntoRunners } from '@shared/presets.ts';
+import { groupSplitArchiveItems, type SplitArchiveGroup } from '@shared/split-archives.ts';
 import type {
   InspectedFileItem,
   SeedboxCleanupPolicy,
@@ -153,6 +154,16 @@ export function TorrentFileBrowser({
   onSeedboxRatioLimitChange,
   defaultPrivateRatio = 1,
 }: TorrentFileBrowserProps) {
+  const splitAnalysis = useMemo(
+    () =>
+      groupSplitArchiveItems(
+        files,
+        (f) => f.path || f.relPath || f.name,
+        (f) => f.sizeBytes,
+      ),
+    [files],
+  );
+
   const initialView = useMemo(() => {
     const hasProg = files.some((f) => typeof f.progress === 'number');
     const activeOnBox = hasProg ? files.filter(isFileActiveOnBox) : [];
@@ -160,7 +171,7 @@ export function TorrentFileBrowser({
     const unprocessedOnBox = activeOnBox.filter(
       (f) => f.history?.status !== 'completed' && f.history?.status !== 'active',
     ).length;
-    const vidCnt = files.filter((f) => f.isVideo).length;
+    const vidCnt = files.filter((f) => f.isVideo || splitAnalysis.itemToGroup.has(f)).length;
     const otherCnt = files.length - vidCnt;
     let defaultTab: TypeFilter = 'all';
     if (isPartialOnBox && unprocessedOnBox > 0) {
@@ -172,7 +183,7 @@ export function TorrentFileBrowser({
       defaultTab,
       defaultSort: (isPartialOnBox ? 'seedbox' : 'default') as SortMode,
     };
-  }, [files, noCompress]);
+  }, [files, noCompress, splitAnalysis]);
 
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>(() => initialView.defaultTab);
@@ -180,6 +191,7 @@ export function TorrentFileBrowser({
   const [expanded, setExpanded] = useState(false);
   const [wrapNames, setWrapNames] = useState(false);
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [expandedSplits, setExpandedSplits] = useState<Record<string, boolean>>({});
   const lastClickedIdRef = useRef<string | null>(null);
 
   const counts = useMemo(() => {
@@ -195,7 +207,8 @@ export function TorrentFileBrowser({
     let onBoxActive = 0;
     for (const f of files) {
       totalBytes += f.sizeBytes || 0;
-      if (f.isVideo) videos++;
+      const inSplit = splitAnalysis.itemToGroup.has(f);
+      if (f.isVideo || inSplit) videos++;
       else other++;
       if (f.history?.status === 'completed') done++;
       else if (f.history?.status === 'active') running++;
@@ -206,7 +219,7 @@ export function TorrentFileBrowser({
       }
       if (selectedIds.has(f.id)) {
         selBytes += f.sizeBytes || 0;
-        if (!f.isVideo) selNonVideo++;
+        if (!f.isVideo && !inSplit) selNonVideo++;
       }
     }
     return {
@@ -223,7 +236,7 @@ export function TorrentFileBrowser({
       onBoxActive,
       isPartialOnBox: hasSeedboxProg && onBoxActive > 0 && onBoxActive < files.length,
     };
-  }, [files, selectedIds]);
+  }, [files, selectedIds, splitAnalysis]);
 
   const enriched = useMemo(() => {
     return files.map((f, origIdx) => {
@@ -238,9 +251,10 @@ export function TorrentFileBrowser({
     const q = search.trim().toLowerCase();
     const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
     const filtered = enriched.filter(({ file, rel }) => {
+      const inSplit = splitAnalysis.itemToGroup.has(file);
       if (typeFilter === 'on_box' && !isFileActiveOnBox(file)) return false;
-      if (typeFilter === 'videos' && !file.isVideo) return false;
-      if (typeFilter === 'other' && file.isVideo) return false;
+      if (typeFilter === 'videos' && !file.isVideo && !inSplit) return false;
+      if (typeFilter === 'other' && (file.isVideo || inSplit)) return false;
       if (typeFilter === 'undownloaded' && file.history?.status === 'completed') return false;
       if (tokens.length > 0) {
         const hay = `${rel} ${file.name}`.toLowerCase();
@@ -407,15 +421,191 @@ export function TorrentFileBrowser({
     }
     if (mode === 'videos') {
       const base = typeFilter === 'on_box' ? files.filter(isFileActiveOnBox) : files;
-      onSelectedIdsChange(new Set(base.filter((f) => f.isVideo).map((f) => f.id)));
+      onSelectedIdsChange(
+        new Set(base.filter((f) => f.isVideo || splitAnalysis.itemToGroup.has(f)).map((f) => f.id)),
+      );
       return;
     }
     // not-yet-compressed videos (scoped to on-box files when viewing On Box tab)
     const base = typeFilter === 'on_box' ? files.filter(isFileActiveOnBox) : files;
-    const pool = base.some((f) => f.isVideo) ? base.filter((f) => f.isVideo) : base;
+    const vidOrSplit = base.filter((f) => f.isVideo || splitAnalysis.itemToGroup.has(f));
+    const pool = vidOrSplit.length ? vidOrSplit : base;
     onSelectedIdsChange(
       new Set(pool.filter((f) => f.history?.status !== 'completed' && f.history?.status !== 'active').map((f) => f.id)),
     );
+  }
+
+  function toggleSplitGroupSelection(grp: SplitArchiveGroup<InspectedFileItem>) {
+    const allSel = grp.items.every((f) => selectedIds.has(f.id));
+    const next = new Set(selectedIds);
+    for (const f of grp.items) {
+      if (allSel) next.delete(f.id);
+      else next.add(f.id);
+    }
+    onSelectedIdsChange(next);
+  }
+
+  function renderSplitGroupRow(grp: SplitArchiveGroup<InspectedFileItem>) {
+    const headFile = grp.items[0];
+    const rowKey = `file::${scopeKey}::${headFile.id}`;
+    const isEd = editingNameKey === rowKey;
+    const customVal = (customNames[headFile.id] || '').trim();
+    const selCount = grp.items.filter((f) => selectedIds.has(f.id)).length;
+    const allChecked = selCount === grp.items.length && grp.items.length > 0;
+    const someChecked = selCount > 0 && !allChecked;
+    const isOpen = Boolean(expandedSplits[grp.key]);
+    const displayText = customVal ? defaultStemForRename(customVal) : grp.displayName;
+
+    return (
+      <div key={`split::${grp.key}`}>
+        <div
+          className={`file-picker-row${allChecked || someChecked ? ' is-checked' : ''}`}
+          onClick={() => {
+            if (isEd) return;
+            toggleSplitGroupSelection(grp);
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={allChecked}
+            ref={(el) => {
+              if (el) el.indeterminate = someChecked;
+            }}
+            onChange={() => toggleSplitGroupSelection(grp)}
+            onClick={(e) => e.stopPropagation()}
+            aria-label={`Select ${grp.formatLabel} ${grp.displayName} (${grp.items.length} parts)`}
+          />
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            style={{ padding: '0 3px', height: 20, minWidth: 20 }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpandedSplits((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }));
+            }}
+            aria-expanded={isOpen}
+            aria-label={isOpen ? `Hide ${grp.items.length} parts` : `Show ${grp.items.length} parts`}
+            title={isOpen ? 'Hide volume parts' : 'Show volume parts'}
+          >
+            {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </button>
+          <Archive size={13} style={{ color: grp.complete ? 'var(--cyan)' : 'var(--amber)', flexShrink: 0 }} />
+          {isEd ? (
+            <div className="row" style={{ flex: 1, minWidth: 0, gap: 4 }} onClick={(e) => e.stopPropagation()}>
+              <input
+                type="text"
+                className="input mono file-rename-input"
+                aria-label={`Rename output video for ${grp.displayName}`}
+                placeholder={grp.displayName}
+                value={customNames[headFile.id] ?? ''}
+                autoFocus
+                onChange={(e) => onSetCustomName(headFile.id, e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === 'Escape') {
+                    e.preventDefault();
+                    const cur = (customNames[headFile.id] || '').trim();
+                    if (cur) onSetCustomName(headFile.id, defaultStemForRename(cur));
+                    onEditingNameKeyChange(null);
+                  }
+                }}
+                onBlur={() => {
+                  const cur = (customNames[headFile.id] || '').trim();
+                  if (cur) onSetCustomName(headFile.id, defaultStemForRename(cur));
+                  onEditingNameKeyChange(null);
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs file-rename-btn"
+                title="Done"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onEditingNameKeyChange(null)}
+              >
+                <Check size={11} />
+              </button>
+            </div>
+          ) : (
+            <span
+              className="file-picker-name"
+              style={{ color: customVal ? 'var(--accent-bright)' : undefined }}
+              title={
+                grp.warning
+                  ? `${grp.displayName} — ${grp.warning}`
+                  : `${grp.displayName} (${grp.formatLabel} · ${grp.items.length} parts → 1 runner)`
+              }
+            >
+              {displayText}
+            </span>
+          )}
+          {!isEd ? (
+            <div className="row" style={{ gap: 4, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs file-rename-btn"
+                title="Rename final compressed video"
+                onClick={() => {
+                  if (!customNames[headFile.id]) {
+                    onSetCustomName(headFile.id, grp.displayName);
+                  }
+                  onEditingNameKeyChange(rowKey);
+                }}
+              >
+                <Pencil size={10} />
+              </button>
+              <span className="badge cyan">
+                {grp.formatLabel} · {grp.items.length} parts
+              </span>
+              {!grp.complete ? (
+                <span className="badge amber" title={grp.warning || 'Missing split volume part'}>
+                  Missing {grp.missingLabels.slice(0, 2).join(', ')}
+                </span>
+              ) : null}
+              {grp.totalBytes ? (
+                <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)', minWidth: 58, textAlign: 'right' }}>
+                  {fmtBytes(grp.totalBytes)}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        {isOpen ? (
+          <div style={{ paddingLeft: 22, borderLeft: '2px solid rgba(56,189,248,0.22)', marginLeft: 14 }}>
+            {grp.items.map((partFile) => (
+              <div
+                key={`part::${partFile.id}`}
+                className="file-picker-row"
+                style={{ opacity: 0.85, fontSize: 11, cursor: 'default' }}
+              >
+                <span className="file-picker-name" title={partFile.name}>
+                  {partFile.name}
+                </span>
+                {partFile.sizeBytes ? (
+                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                    {fmtBytes(partFile.sizeBytes)}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  function renderItemsWithSplitGroups(items: typeof visibleItems) {
+    const seenSplit = new Set<string>();
+    const nodes: ReactNode[] = [];
+    for (const it of items) {
+      const sg = splitAnalysis.itemToGroup.get(it.file);
+      if (sg) {
+        if (seenSplit.has(sg.key)) continue;
+        seenSplit.add(sg.key);
+        nodes.push(renderSplitGroupRow(sg));
+      } else {
+        nodes.push(renderFileRow(it));
+      }
+    }
+    return nodes;
   }
 
   function addMatchingCompanions() {
@@ -1114,12 +1304,12 @@ export function TorrentFileBrowser({
                   </div>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{fmtBytes(grp.totalBytes)}</span>
                 </div>
-                {!isCollapsed ? grp.items.map(renderFileRow) : null}
+                {!isCollapsed ? renderItemsWithSplitGroups(grp.items) : null}
               </div>
             );
           })
         ) : (
-          visibleItems.map(renderFileRow)
+          renderItemsWithSplitGroups(visibleItems)
         )}
       </div>
     </div>

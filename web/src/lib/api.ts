@@ -272,6 +272,8 @@ export const api = {
   createJobs: (payload: {
     items: Array<{
       url: string;
+      sourceUrls?: string[];
+      sourceFileNames?: string[];
       title?: string;
       sourceType?: SourceType;
       selectedFiles?: string;
