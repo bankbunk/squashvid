@@ -1369,6 +1369,8 @@ def _extract_rar_entry(entry_path: str, extract_dir: str, password: str | None =
         log_info(f"[archive] unrar returned {res.returncode}; trying fallback extractor...", flush=True)
 
     if _try_ensure_apt_tool("unar", "unar"):
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        os.makedirs(extract_dir, exist_ok=True)
         cmd = ["unar", "-force-overwrite", "-no-directory", "-output-directory", extract_dir]
         if pw:
             cmd.extend(["-password", pw])
@@ -1383,6 +1385,8 @@ def _extract_rar_entry(entry_path: str, extract_dir: str, password: str | None =
         if "password-protected" in err_msg or "missing a volume" in err_msg:
             raise RuntimeError(err_msg)
 
+    shutil.rmtree(extract_dir, ignore_errors=True)
+    os.makedirs(extract_dir, exist_ok=True)
     _ensure_apt_tool("7z", "p7zip-full")
     cmd = ["7z", "x", "-y", f"-p{pw}", f"-o{extract_dir}", entry_path]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
@@ -1419,6 +1423,8 @@ def _extract_7z_or_zip_entry(
 
     # Fallback for WinZip/Info-ZIP .z01 + .zip splits that p7zip occasionally rejects
     if is_split_zip and _try_ensure_apt_tool("zip", "zip"):
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        os.makedirs(extract_dir, exist_ok=True)
         combined_zip = os.path.join(extract_dir, "_rejoined_split.zip")
         try:
             z_res = subprocess.run(
@@ -1710,16 +1716,17 @@ def _download_single_part_url(
     progress_cb: ProgressFn | None = None,
 ) -> list[str]:
     """Download one constituent URL of a multi-part split archive, preserving its exact volume filename."""
+    clean_hint = os.path.basename(hint_name.replace("\\", "/")).strip() if hint_name else None
     ptype = detect_source_type(part_url)
     if ptype == "bunkr":
         direct, ref, orig_name = resolve_bunkr_file(part_url)
         bk_headers = {**headers, "Referer": ref}
-        return _run_aria2_http(direct, raw_dir, bk_headers, out_name=hint_name or orig_name, progress_cb=progress_cb)
+        return _run_aria2_http(direct, raw_dir, bk_headers, out_name=clean_hint or orig_name, progress_cb=progress_cb)
     if ptype == "pixeldrain":
         m_file = re.search(r"pixeldrain\.(?:com|net)/u/([A-Za-z0-9_-]+)", part_url)
         if m_file:
             fid = m_file.group(1)
-            out_nm = hint_name
+            out_nm = clean_hint
             if not out_nm:
                 info = requests.get(f"https://pixeldrain.com/api/file/{fid}/info", timeout=15)
                 out_nm = info.json().get("name") if info.status_code == 200 else None
@@ -1729,14 +1736,14 @@ def _download_single_part_url(
                 max_conn=4, conn_timeout=20, max_tries=2,
             )
     if ptype == "dropbox":
-        return _run_aria2_http(_rewrite_dropbox(part_url), raw_dir, headers, out_name=hint_name, cookies_file=cookies_file, progress_cb=progress_cb)
+        return _run_aria2_http(_rewrite_dropbox(part_url), raw_dir, headers, out_name=clean_hint, cookies_file=cookies_file, progress_cb=progress_cb)
     if ptype == "mediafire":
         direct = _resolve_mediafire(part_url)
-        return _run_aria2_http(direct, raw_dir, headers, out_name=hint_name, progress_cb=progress_cb)
+        return _run_aria2_http(direct, raw_dir, headers, out_name=clean_hint, progress_cb=progress_cb)
     is_gf = _is_gofile_download_url(part_url)
     dl_headers = _apply_gofile_auth(part_url, headers, strict=is_gf)
     aria_kw = {"max_conn": 4, "conn_timeout": 30, "max_tries": 3} if is_gf else {}
-    return _run_aria2_http(part_url, raw_dir, dl_headers, out_name=hint_name, cookies_file=cookies_file, progress_cb=progress_cb, **aria_kw)
+    return _run_aria2_http(part_url, raw_dir, dl_headers, out_name=clean_hint, cookies_file=cookies_file, progress_cb=progress_cb, **aria_kw)
 
 
 def download_source(

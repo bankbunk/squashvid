@@ -213,6 +213,7 @@ export function ComposerView({
 }: ComposerViewProps) {
   const [urlsText, setUrlsText] = useState('');
   const [cookies, setCookies] = useState('');
+  const [archivePassword, setArchivePassword] = useState('');
   const [dragging, setDragging] = useState(false);
   const [checking, setChecking] = useState(false);
   const [preflightProgress, setPreflightProgress] = useState<{ done: number; total: number } | null>(null);
@@ -455,6 +456,8 @@ export function ComposerView({
       setChecking(false);
       setPreflightProgress(null);
       setPreflights([]);
+      setUngroupedSplitKeys({});
+      setExpandedSplitCards({});
       setLastCheckedKey('');
       autoInspectedMagnetsRef.current.clear();
       return;
@@ -1189,11 +1192,17 @@ export function ComposerView({
     for (const g of activeGroups) {
       for (const it of g.items) urlToActiveGroup.set(it.normalizedUrl, g);
     }
+    const urlToUngroupedGroup = new Map<string, (typeof raw.groups)[number]>();
+    for (const g of raw.groups) {
+      if (ungroupedSplitKeys[g.key]) {
+        for (const it of g.items) urlToUngroupedGroup.set(it.normalizedUrl, g);
+      }
+    }
     const orphanByUrl = new Map<string, { formatLabel: string; displayName: string; partLabel: string; warning: string }>();
     for (const [pf, info] of raw.orphans.entries()) {
       orphanByUrl.set(pf.normalizedUrl, info);
     }
-    return { activeGroups, urlToActiveGroup, orphanByUrl };
+    return { activeGroups, urlToActiveGroup, urlToUngroupedGroup, orphanByUrl };
   }, [preflights, remoteInspections, ungroupedSplitKeys]);
 
   // Build final dispatch items
@@ -1564,6 +1573,7 @@ export function ComposerView({
         presetName: activePreset?.name || 'Custom',
         config: dispatchConfig,
         cookies: cookies.trim() || undefined,
+        archivePassword: archivePassword.trim() || undefined,
         albumMode: state.albumMode,
         albumId: chosenAlbum ? String(chosenAlbum.id) : state.albumId || undefined,
         albumName: chosenAlbum?.name,
@@ -1604,7 +1614,10 @@ export function ComposerView({
       setCustomFileNames({});
       setEditingNameKey(null);
       setOverrideErrors({});
+      setUngroupedSplitKeys({});
+      setExpandedSplitCards({});
       setCookies('');
+      setArchivePassword('');
       if (res.warnings?.length) {
         notify(res.warnings[0], 'warn');
       }
@@ -2151,6 +2164,29 @@ export function ComposerView({
                             : `Auto-grouped ${splitGrp.items.length} volumes → 1 runner will fetch all parts, extract, and compress the video.`}
                       </div>
 
+                      {(() => {
+                        const splitDup = splitGrp.items.find((p) => p.duplicateJob)?.duplicateJob;
+                        if (!splitDup) return null;
+                        return (
+                          <div className="alert warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                            <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                            <span style={{ flex: 1 }}>
+                              Already compressed with <strong>{splitDup.presetName}</strong>.
+                            </span>
+                            {splitDup.albumUrl || splitDup.firstUrl ? (
+                              <a
+                                href={splitDup.albumUrl || splitDup.firstUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="btn btn-xs"
+                              >
+                                Open existing <ExternalLink size={10} />
+                              </a>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
+
                       {isExpSplit ? (
                         <div className="stack-xs" style={{ marginTop: 4, paddingLeft: 10, borderLeft: '2px solid rgba(56,189,248,0.25)' }}>
                           {splitGrp.items.map((partPf, pIdx) => (
@@ -2173,6 +2209,7 @@ export function ComposerView({
                 const pickerFiles = rem?.status === 'ready' ? rem.files : pf.files;
                 const selSet = selectedByUrl[pf.normalizedUrl];
                 const orphanSplit = pastedSplitAnalysis.orphanByUrl.get(pf.normalizedUrl);
+                const ungroupedSplit = pastedSplitAnalysis.urlToUngroupedGroup.get(pf.normalizedUrl);
                 const isInspecting = Boolean(rem && (rem.status === 'queued' || rem.status === 'running'));
                 const effectiveStatus =
                   rem?.status === 'ready' ? 'ready' : rem?.status === 'failed' ? 'error' : pf.status;
@@ -2387,6 +2424,25 @@ export function ComposerView({
                             : `Valid magnet — inspect via ${seedboxLabel} or dispatch directly.`
                         : pf.message}
                     </div>
+
+                    {ungroupedSplit ? (
+                      <div className="row-between" style={{ fontSize: 11.5, color: 'var(--text-3)', gap: 8 }}>
+                        <span>Part of {ungroupedSplit.formatLabel} ({ungroupedSplit.items.length} parts, ungrouped)</span>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() =>
+                            setUngroupedSplitKeys((prev) => {
+                              const next = { ...prev };
+                              delete next[ungroupedSplit.key];
+                              return next;
+                            })
+                          }
+                        >
+                          <Archive size={10} /> Re-group ({ungroupedSplit.items.length} parts)
+                        </button>
+                      </div>
+                    ) : null}
 
                     {orphanSplit ? (
                       <div className="alert warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
@@ -2696,6 +2752,8 @@ export function ComposerView({
                   onChange={updateConfig}
                   cookies={cookies}
                   onCookiesChange={setCookies}
+                  archivePassword={archivePassword}
+                  onArchivePasswordChange={setArchivePassword}
                 />
               ) : null}
             </section>
@@ -2867,6 +2925,8 @@ export function ComposerView({
                 onChange={updateConfig}
                 cookies={cookies}
                 onCookiesChange={setCookies}
+                archivePassword={archivePassword}
+                onArchivePasswordChange={setArchivePassword}
               />
             ) : null}
           </details>

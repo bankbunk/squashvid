@@ -21,6 +21,8 @@ interface EncoderTabsProps {
   onChange: (patch: Partial<EncoderConfig>) => void;
   cookies: string;
   onCookiesChange: (val: string) => void;
+  archivePassword?: string;
+  onArchivePasswordChange?: (val: string) => void;
 }
 
 export function EncoderTabs({
@@ -30,6 +32,8 @@ export function EncoderTabs({
   onChange,
   cookies,
   onCookiesChange,
+  archivePassword = '',
+  onArchivePasswordChange,
 }: EncoderTabsProps) {
   const baseId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -992,7 +996,7 @@ export function EncoderTabs({
               <div className="field">
                 <label htmlFor={`${baseId}-arcpw`} className="field-label">
                   Archive Password
-                  <span className="field-hint">Encrypted · .rar / .zip / .7z</span>
+                  <span className="field-hint">One-time · never saved</span>
                 </label>
                 <input
                   id={`${baseId}-arcpw`}
@@ -1003,8 +1007,8 @@ export function EncoderTabs({
                   autoCapitalize="none"
                   spellCheck={false}
                   placeholder="Optional"
-                  value={config.archivePassword || ''}
-                  onChange={(e) => onChange({ archivePassword: e.target.value })}
+                  value={archivePassword}
+                  onChange={(e) => onArchivePasswordChange?.(e.target.value)}
                 />
               </div>
             </div>

@@ -257,7 +257,8 @@ export function TorrentFileBrowser({
       if (typeFilter === 'other' && (file.isVideo || inSplit)) return false;
       if (typeFilter === 'undownloaded' && file.history?.status === 'completed') return false;
       if (tokens.length > 0) {
-        const hay = `${rel} ${file.name}`.toLowerCase();
+        const sg = splitAnalysis.itemToGroup.get(file);
+        const hay = `${rel} ${file.name}${sg ? ` ${sg.displayName} ${sg.formatLabel}` : ''}`.toLowerCase();
         for (const t of tokens) {
           if (!hay.includes(t)) return false;
         }
@@ -408,7 +409,16 @@ export function TorrentFileBrowser({
       return;
     }
     if (mode === 'all') {
-      onSelectedIdsChange(new Set(visibleItems.map((x) => x.file.id)));
+      const next = new Set<string>();
+      for (const x of visibleItems) {
+        const sg = splitAnalysis.itemToGroup.get(x.file);
+        if (sg) {
+          for (const sf of sg.items) next.add(sf.id);
+        } else {
+          next.add(x.file.id);
+        }
+      }
+      onSelectedIdsChange(next);
       return;
     }
     if (mode === 'on_box') {

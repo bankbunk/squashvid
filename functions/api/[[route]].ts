@@ -3167,6 +3167,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         presetName?: string;
         config?: Partial<EncoderConfig>;
         cookies?: string;
+        archivePassword?: string;
         albumMode?: 'none' | 'existing' | 'create_new' | 'auto_per_batch';
         albumId?: string;
         albumName?: string;
@@ -3188,11 +3189,14 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       );
       const batchGofileTokens = anyGofileInBatch ? await listGofileTokenPool(env) : [];
       const config: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
-      const batchArchivePassword =
-        typeof config.archivePassword === 'string' && config.archivePassword.trim()
-          ? config.archivePassword.trim().slice(0, 128)
-          : '';
+      const rawBatchArcPw =
+        (typeof body.archivePassword === 'string' && body.archivePassword.trim()) ||
+        (typeof config.archivePassword === 'string' && config.archivePassword.trim()) ||
+        '';
+      const batchArchivePassword = rawBatchArcPw ? rawBatchArcPw.slice(0, 128) : '';
       delete config.archivePassword;
+      delete config.sourceUrls;
+      delete config.sourceFileNames;
       const delivery = config.delivery === 'telegram' || config.delivery === 'both' ? config.delivery : 'bunkr';
       let validatedTgRecipients: string[] | undefined;
       if (delivery === 'telegram' || delivery === 'both') {
@@ -4409,6 +4413,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const body = (await request.json().catch(() => ({}))) as {
         config?: Partial<EncoderConfig>;
         cookies?: string;
+        archivePassword?: string;
         presetId?: string;
         presetName?: string;
       };
@@ -4517,10 +4522,11 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const newId = randomId('j');
       const ts = nowIso();
 
-      const retryArchivePassword =
-        typeof nextCfg.archivePassword === 'string' && nextCfg.archivePassword.trim()
-          ? nextCfg.archivePassword.trim().slice(0, 128)
-          : '';
+      const rawRetryArcPw =
+        (typeof body.archivePassword === 'string' && body.archivePassword.trim()) ||
+        (typeof nextCfg.archivePassword === 'string' && nextCfg.archivePassword.trim()) ||
+        '';
+      const retryArchivePassword = rawRetryArcPw ? rawRetryArcPw.slice(0, 128) : '';
       delete nextCfg.archivePassword;
       const retrySrcUrls = Array.isArray(nextCfg.sourceUrls)
         ? nextCfg.sourceUrls.filter((u) => /^https?:\/\//i.test(String(u || '')))

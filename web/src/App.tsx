@@ -756,7 +756,14 @@ export function App() {
       delete cleanCfg.skipEncodeDelivery;
       delete cleanCfg.skipEncodeRecipients;
       delete cleanCfg.tgMeta;
-      setPrefillUrl(job.source_url);
+      delete cleanCfg.sourceUrls;
+      delete cleanCfg.sourceFileNames;
+      delete cleanCfg.archivePassword;
+      const tweakSource =
+        Array.isArray(job.config?.sourceUrls) && job.config.sourceUrls.length > 1
+          ? job.config.sourceUrls.join('\n')
+          : job.source_url;
+      setPrefillUrl(tweakSource);
       handleComposerStateChange({
         ...composerState,
         presetId: job.preset_id,

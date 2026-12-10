@@ -11025,8 +11025,11 @@ var onRequest = async (ctx) => {
       );
       const batchGofileTokens = anyGofileInBatch ? await listGofileTokenPool(env) : [];
       const config = { ...BASE_ENCODER_CONFIG, ...body.config || {} };
-      const batchArchivePassword = typeof config.archivePassword === "string" && config.archivePassword.trim() ? config.archivePassword.trim().slice(0, 128) : "";
+      const rawBatchArcPw = typeof body.archivePassword === "string" && body.archivePassword.trim() || typeof config.archivePassword === "string" && config.archivePassword.trim() || "";
+      const batchArchivePassword = rawBatchArcPw ? rawBatchArcPw.slice(0, 128) : "";
       delete config.archivePassword;
+      delete config.sourceUrls;
+      delete config.sourceFileNames;
       const delivery = config.delivery === "telegram" || config.delivery === "both" ? config.delivery : "bunkr";
       let validatedTgRecipients;
       if (delivery === "telegram" || delivery === "both") {
@@ -12070,7 +12073,8 @@ var onRequest = async (ctx) => {
       const initStage = stagedSingle ? isDeferredSb ? `${sbLbl}: ${sbPctInit > 0 ? `Downloading ${(sbPctInit * 100).toFixed(1)}%` : "Connecting to peers..."}` : `${sbLbl}: Ready (100%) \xB7 waiting for GitHub runner...` : "Waiting for GitHub runner...";
       const newId = randomId("j");
       const ts = nowIso();
-      const retryArchivePassword = typeof nextCfg.archivePassword === "string" && nextCfg.archivePassword.trim() ? nextCfg.archivePassword.trim().slice(0, 128) : "";
+      const rawRetryArcPw = typeof body.archivePassword === "string" && body.archivePassword.trim() || typeof nextCfg.archivePassword === "string" && nextCfg.archivePassword.trim() || "";
+      const retryArchivePassword = rawRetryArcPw ? rawRetryArcPw.slice(0, 128) : "";
       delete nextCfg.archivePassword;
       const retrySrcUrls = Array.isArray(nextCfg.sourceUrls) ? nextCfg.sourceUrls.filter((u) => /^https?:\/\//i.test(String(u || ""))) : [];
       const retrySrcNames = Array.isArray(nextCfg.sourceFileNames) ? nextCfg.sourceFileNames.map((n) => String(n || "")) : [];

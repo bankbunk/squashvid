@@ -298,6 +298,7 @@ export const api = {
     presetName: string;
     config: EncoderConfig;
     cookies?: string;
+    archivePassword?: string;
     albumMode: 'none' | 'existing' | 'create_new' | 'auto_per_batch';
     albumId?: string;
     albumName?: string;
@@ -418,7 +419,7 @@ export const api = {
   jobPreviewUrl: (id: string, size: 'thumb' | 'full' = 'thumb', fileIndex?: number) =>
     `/api/jobs/${encodeURIComponent(id)}/preview?size=${size}${fileIndex && fileIndex >= 1 ? `&idx=${fileIndex}` : ''}`,
 
-  retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string }) =>
+  retryJob: (id: string, body?: { config?: Partial<EncoderConfig>; cookies?: string; archivePassword?: string }) =>
     req<{ ok: boolean; jobId: string; deferred?: boolean }>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
       body: JSON.stringify(body || {}),
