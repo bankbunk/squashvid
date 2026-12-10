@@ -1640,30 +1640,49 @@ export function JobsView({
                 ) : null}
 
                 {/* Completed Size Reduction & Stream Comparison */}
-                {job.status === 'completed' && job.input_size_bytes && job.output_size_bytes ? (
+                {job.status === 'completed' && job.input_size_bytes && job.output_size_bytes ? (() => {
+                  const isExpanded = savedPct !== null && savedPct < 0;
+                  const hasSavedSlice = !isExpanded && outRatioPct < 99.5;
+                  const stripTitle =
+                    savedPct !== null && savedPct > 0 && savedBytes !== null
+                      ? `Kept ${outRatioPct.toFixed(1)}% · Saved ${savedPct.toFixed(1)}% (${fmtBytes(savedBytes, 2)} freed)`
+                      : `Output is ${outRatioPct.toFixed(1)}% of original size`;
+                  return (
                   <div className="stack-sm">
                     <div className="row-between mono" style={{ fontSize: 12, flexWrap: 'wrap', gap: 8 }}>
                       <span>
                         <span style={{ color: 'var(--text-2)' }}>{fmtBytes(job.input_size_bytes, 2)}</span>
                         {' → '}
-                        <strong style={{ color: 'var(--accent-bright)' }}>{fmtBytes(job.output_size_bytes, 2)}</strong>
+                        <strong style={{ color: isExpanded ? 'var(--amber)' : 'var(--accent-bright)' }}>
+                          {fmtBytes(job.output_size_bytes, 2)}
+                        </strong>
                         {savedPct !== null ? (
-                          <span style={{ color: savedPct >= 0 ? 'var(--accent-bright)' : '#fbbf24', marginLeft: 8 }}>
+                          <span style={{ color: isExpanded ? 'var(--amber)' : 'var(--accent-bright)', marginLeft: 8 }}>
                             ({savedPct >= 0 ? `−${savedPct.toFixed(1)}%` : `+${Math.abs(savedPct).toFixed(1)}%`})
                           </span>
                         ) : null}
                       </span>
                       <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
-{job.output_info?.codec
-? `→ ${job.output_info.codec} ${job.output_info.height || ''}p @ ${job.output_info.bitrateKbps || '?'}k`
-: ''}
+                        {job.output_info?.codec
+                          ? `→ ${job.output_info.codec} ${job.output_info.height || ''}p @ ${job.output_info.bitrateKbps || '?'}k`
+                          : ''}
                       </span>
                     </div>
-                    <div className="bar-track" title={`Output is ${outRatioPct.toFixed(1)}% of original size`}>
-                      <div className="bar-fill" style={{ width: `${outRatioPct}%` }} />
+                    <div className={`ratio-strip${isExpanded ? ' is-warn' : ''}`} title={stripTitle} aria-hidden="true">
+                      <div
+                        className={`ratio-kept${isExpanded ? ' is-warn' : ''}`}
+                        style={{ width: `${hasSavedSlice ? outRatioPct : 100}%` }}
+                      />
+                      {hasSavedSlice ? (
+                        <>
+                          <div className="ratio-cut" />
+                          <div className="ratio-saved" />
+                        </>
+                      ) : null}
                     </div>
                   </div>
-                ) : null}
+                  );
+                })() : null}
 
                 {/* In-Place Telegram Relay Progress Banner (for Completed Jobs) */}
                 {!active && activeRelay ? (() => {
