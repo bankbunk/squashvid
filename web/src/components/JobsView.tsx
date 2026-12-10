@@ -39,6 +39,8 @@ import {
   TelegramRecipientModal,
 } from './TelegramRecipientModal.tsx';
 import { PreviewLightbox } from './PreviewLightbox.tsx';
+import { JobCardMenu, type CardMenuItem } from './JobCardMenu.tsx';
+import { TruncatedTitle } from './TruncatedTitle.tsx';
 
 type StageKey = 'seedbox' | 'queue' | 'check' | 'fetch' | 'probe' | 'encode' | 'upload';
 
@@ -1045,7 +1047,9 @@ export function JobsView({
               job.duration_sec ? `${fmtClock(job.duration_sec)}${fileCount > 1 ? ' total' : ''}` : '',
               job.input_size_bytes && job.status !== 'completed' ? fmtBytes(job.input_size_bytes) : '',
             ].filter(Boolean);
-            const showSourceLine = /^https?:\/\//i.test(job.source_url || '');
+            const hasHttpSource = /^https?:\/\//i.test(job.source_url || '');
+            const copyableSource = Boolean(job.source_url && /^(https?:|magnet:)/i.test(job.source_url));
+            const showSourceLine = hasHttpSource && job.status !== 'completed';
             const isSeedboxStage = /^Giga-Rapid:/i.test(job.stage_label || '');
             const stageProg = resolveStageProgress(job, pipeline.activeKey, fileCount);
             const stageText = stageProg.cleanLabel || (job.stage_label || '');
@@ -1140,349 +1144,440 @@ export function JobsView({
                   })() : null}
 
                   <div className="job-card-main">
-                {/* Header */}
-                <div className="row-between" style={{ alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="row-wrap" style={{ gap: 6, marginBottom: 4 }}>
-                      {active ? (
-                        <input
-                          type="checkbox"
-                          className="job-select-chk"
-                          checked={isSelected}
-                          onChange={() => toggleSelectJob(job.id)}
-                          aria-label={`Select runner ${job.title}`}
-                          title="Select runner for bulk album change"
-                        />
-                      ) : null}
-                      {active ? (
-                        <span className="badge cyan">
-                          <span className="dot live" /> {job.status}
-                        </span>
-                      ) : job.status === 'completed' ? (
-                        <span className="badge green">completed</span>
-                      ) : job.status === 'failed' ? (
-                        <span className="badge rose">failed</span>
-                      ) : (
-                        <span className="badge">cancelled</span>
-                      )}
-                       <span
-                         className="badge"
-                         title={
-                           routeName
-                             ? `Torrent route: ${routeName === 'Seedbox' ? 'Seedbox (unmetered exempt pull)' : routeName === 'WARP' ? 'Cloudflare WARP (isolated inside runner)' : routeName}`
-                             : undefined
-                         }
-                       >
-                         {sourceText}
-                       </span>
-                      {job.config?.torrentNoCompress ? (
-                        <>
-                          <span className="badge amber" title="Direct Leech: uploaded raw without FFmpeg compression">Direct Leech</span>
-                          {job.config?.torrentPackZip ? (
-                            <span className="badge" title="Packed preserving folder tree into stored split .zip parts">Split .zip</span>
+                {/* Top Bar: Badges (left) + Compact Primary Actions & Overflow Menu (right) */}
+                {(() => {
+                  const menuItems: CardMenuItem[] = [];
+                  if (active) {
+                    menuItems.push({
+                      kind: 'button',
+                      key: 'tg',
+                      label: activeWantsTg ? 'Edit Telegram Recipients' : 'Send to Telegram',
+                      icon: <Send size={12} />,
+                      disabled: isBusy,
+                      onClick: () =>
+                        setSendTgTarget({
+                          kind: 'job',
+                          job,
+                          isActiveJob: true,
+                          isEditingActiveTg: activeWantsTg,
+                          canInstantCopy: false,
+                        }),
+                    });
+                    if (canSkipEncode) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'raw',
+                        label: skipAlreadyRequested ? 'Sending Raw…' : 'Send Raw (Skip Encode)',
+                        icon: <FastForward size={12} />,
+                        disabled: isBusy || skipAlreadyRequested,
+                        onClick: () => openSkipEncodeModal(job),
+                      });
+                    }
+                    if (fileCount <= 1) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'rename',
+                        label: 'Rename Output',
+                        icon: <Pencil size={12} />,
+                        disabled: isBusy,
+                        onClick: () => openRenameModal(job),
+                      });
+                    }
+                    if (job.gh_run_url && !job.log_purged) {
+                      menuItems.push({
+                        kind: 'link',
+                        key: 'run',
+                        label: 'View Runner Log',
+                        href: job.gh_run_url,
+                        icon: <ExternalLink size={12} />,
+                      });
+                    }
+                    if (hasHttpSource) {
+                      menuItems.push({
+                        kind: 'link',
+                        key: 'open-src',
+                        label: 'Open Source',
+                        href: job.source_url,
+                        icon: <ExternalLink size={12} />,
+                      });
+                    }
+                    if (copyableSource) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'copy-src',
+                        label: 'Copy Source URL',
+                        icon: <Copy size={12} />,
+                        onClick: () => void doCopy(`src-${job.id}`, job.source_url, 'Copied source URL'),
+                      });
+                    }
+                  } else if (job.status === 'completed') {
+                    if (canSendCompletedTg) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'tg',
+                        label: relayBusy ? 'Sending to Telegram…' : 'Send to Telegram',
+                        hint: canInstantJob && !relayBusy ? 'instant' : undefined,
+                        icon: relayBusy ? (
+                          <Loader2 size={12} className="spin" />
+                        ) : canInstantJob ? (
+                          <Zap size={12} />
+                        ) : (
+                          <Send size={12} />
+                        ),
+                        disabled: isBusy || relayBusy,
+                        onClick: () =>
+                          setSendTgTarget({
+                            kind: 'job',
+                            job,
+                            isActiveJob: false,
+                            isEditingActiveTg: false,
+                            canInstantCopy: canInstantJob,
+                          }),
+                      });
+                    }
+                    menuItems.push({
+                      kind: 'button',
+                      key: 'retry',
+                      label: 'Retry',
+                      icon: <RotateCcw size={12} />,
+                      disabled: isBusy,
+                      onClick: () => void handleRetry(job),
+                    });
+                    menuItems.push({
+                      kind: 'button',
+                      key: 'tweak',
+                      label: 'Tweak & Re-run',
+                      icon: <SlidersHorizontal size={12} />,
+                      onClick: () => onLoadIntoComposer(job),
+                    });
+                    if (job.gh_run_url && !job.log_purged) {
+                      menuItems.push({
+                        kind: 'link',
+                        key: 'run',
+                        label: 'View Runner Log',
+                        href: job.gh_run_url,
+                        icon: <ExternalLink size={12} />,
+                      });
+                    }
+                    if (hasHttpSource) {
+                      menuItems.push({
+                        kind: 'link',
+                        key: 'open-src',
+                        label: 'Open Source',
+                        href: job.source_url,
+                        icon: <ExternalLink size={12} />,
+                      });
+                    }
+                    if (copyableSource) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'copy-src',
+                        label: 'Copy Source URL',
+                        icon: <Copy size={12} />,
+                        onClick: () => void doCopy(`src-${job.id}`, job.source_url, 'Copied source URL'),
+                      });
+                    }
+                    menuItems.push({ kind: 'sep', key: 'sep-del' });
+                    if (job.release_tag) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'del-rel',
+                        label: 'Delete Release Asset',
+                        icon: <PackageX size={12} />,
+                        danger: true,
+                        disabled: isBusy,
+                        onClick: () => void handleDeleteReleaseOnly(job),
+                      });
+                    }
+                    menuItems.push({
+                      kind: 'button',
+                      key: 'delete',
+                      label: 'Delete from History',
+                      icon: <Trash2 size={12} />,
+                      danger: true,
+                      disabled: isBusy,
+                      onClick: () => void handleDelete(job, Boolean(job.release_tag)),
+                    });
+                  } else {
+                    // Failed / Cancelled
+                    menuItems.push({
+                      kind: 'button',
+                      key: 'tweak',
+                      label: 'Tweak & Re-run',
+                      icon: <SlidersHorizontal size={12} />,
+                      onClick: () => onLoadIntoComposer(job),
+                    });
+                    if (hasHttpSource) {
+                      menuItems.push({
+                        kind: 'link',
+                        key: 'open-src',
+                        label: 'Open Source',
+                        href: job.source_url,
+                        icon: <ExternalLink size={12} />,
+                      });
+                    }
+                    if (copyableSource) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'copy-src',
+                        label: 'Copy Source URL',
+                        icon: <Copy size={12} />,
+                        onClick: () => void doCopy(`src-${job.id}`, job.source_url, 'Copied source URL'),
+                      });
+                    }
+                    menuItems.push({ kind: 'sep', key: 'sep-del' });
+                    if (job.release_tag) {
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'del-rel',
+                        label: 'Delete Release Asset',
+                        icon: <PackageX size={12} />,
+                        danger: true,
+                        disabled: isBusy,
+                        onClick: () => void handleDeleteReleaseOnly(job),
+                      });
+                    }
+                    menuItems.push({
+                      kind: 'button',
+                      key: 'delete',
+                      label: 'Delete from History',
+                      icon: <Trash2 size={12} />,
+                      danger: true,
+                      disabled: isBusy,
+                      onClick: () => void handleDelete(job, Boolean(job.release_tag)),
+                    });
+                  }
+
+                  return (
+                    <div className="job-card-head">
+                      <div className="job-card-topbar">
+                        <div className="row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                          {active ? (
+                            <input
+                              type="checkbox"
+                              className="job-select-chk"
+                              checked={isSelected}
+                              onChange={() => toggleSelectJob(job.id)}
+                              aria-label={`Select runner ${job.title}`}
+                              title="Select runner for bulk album change"
+                            />
                           ) : null}
-                        </>
-                      ) : job.config?.directRelay ? (
-                        <span className="badge cyan" title="Sent directly without FFmpeg compression">Direct Send</span>
-                      ) : skipAlreadyRequested && active ? (
-                        <span className="badge amber" title="Compression will be skipped and the raw file uploaded directly">Sending Raw</span>
-                      ) : null}
-
-                      {active && job.config?.seedboxDeferred && !job.gh_run_id ? (
-                        <span
-                          className="badge"
-                          title="Downloading on Seedbox first — 0 GitHub Actions runners used until selected files reach 100%"
-                        >
-                          Runner auto-starts at 100%
-                        </span>
-                      ) : null}
-                      {typeof job.output_info?.torrentUploadedBytes === 'number' && job.output_info.torrentUploadedBytes > 0 ? (() => {
-                        const upB = job.output_info.torrentUploadedBytes;
-                        const ratio = typeof job.output_info.torrentRatio === 'number' ? job.output_info.torrentRatio : 0;
-                        const seedSec = typeof job.output_info.torrentSeedingSec === 'number' ? job.output_info.torrentSeedingSec : 0;
-                        const seedNote = seedSec > 0 ? ` · seeded ${fmtDuration(seedSec)} during encode` : '';
-                        return (
+                          {active ? (
+                            <span className="badge cyan">
+                              <span className="dot live" /> {job.status}
+                            </span>
+                          ) : job.status === 'completed' ? (
+                            <span className="badge green">completed</span>
+                          ) : job.status === 'failed' ? (
+                            <span className="badge rose">failed</span>
+                          ) : (
+                            <span className="badge">cancelled</span>
+                          )}
                           <span
-                            className={`badge ${upB > 0 ? 'green' : ''}`}
+                            className="badge"
                             title={
-                              upB > 0
-                                ? `Uploaded ${fmtBytes(upB)} back to swarm (ratio ${ratio.toFixed(2)}×${seedNote})`
-                                : `0 B requested by peers while seeding${seedNote}`
+                              routeName
+                                ? `Torrent route: ${routeName === 'Seedbox' ? 'Seedbox (unmetered exempt pull)' : routeName === 'WARP' ? 'Cloudflare WARP (isolated inside runner)' : routeName}`
+                                : undefined
                             }
                           >
-                            ↑ {upB > 0 ? `${fmtBytes(upB)} seeded · ${ratio.toFixed(2)}×` : '0 B seeded'}
+                            {sourceText}
                           </span>
-                        );
-                      })() : null}
-                       {!job.config?.torrentNoCompress && !job.config?.directRelay ? (
-                         <span className="badge" title={job.runner_cores ? `${job.preset_name} · ${job.runner_cores}-core runner` : job.preset_name}>
-                           {job.preset_name}
-                         </span>
-                       ) : null}
-                      {job.disk_cleaned ? (
-                        <span className="badge amber">
-                          <HardDrive size={10} /> disk cleaned
-                        </span>
-                      ) : null}
-                       {destText ? (
-                         <span className={`badge ${job.destination === 'github_release' ? 'amber' : 'cyan'}`} title={destTitle}>
-                           {destText}
-                         </span>
-                       ) : null}
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                        {fmtRelativeTime(job.created_at)}
-                        {job.gh_duration_sec ? ` · ran ${fmtDuration(job.gh_duration_sec)}` : ''}
-                      </span>
-                    </div>
-                    {primaryLink ? (() => {
-                      const spIdx = job.title.lastIndexOf(' ');
-                      const titleLead = spIdx > 0 ? job.title.slice(0, spIdx + 1) : '';
-                      const titleTail = spIdx > 0 ? job.title.slice(spIdx + 1) : job.title;
-                      return (
-                      <a
-                        href={primaryLink}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="job-title job-title-link"
-                        title={allLinks[0] ? 'Open video on Bunkr' : 'Open Bunkr album'}
-                      >
-                        {titleLead ? <span>{titleLead}</span> : null}
-                        <span className="job-title-tail">
-                          <span>{titleTail}</span>
-                          <ExternalLink size={12} className="job-title-ext" aria-hidden="true" />
-                        </span>
-                      </a>
-                      );
-                    })() : active && fileCount <= 1 ? (
-                      <div className="job-title-row">
-                        <div className="job-title">{job.title}</div>
-                        <button
-                          type="button"
-                          className="job-title-rename"
-                          disabled={isBusy}
-                          aria-label={`Rename ${job.title}`}
-                          title="Rename output filename before upload"
-                          onClick={() => openRenameModal(job)}
-                        >
-                          <Pencil size={12} aria-hidden="true" />
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="job-title">{job.title}</div>
-                    )}
-                    {metaParts.length > 0 ? (
-                     <div className="job-meta mono" title={`Source: ${fmtSourceDisplay(job.source_url)}`}>
-                       {metaParts.join(' · ')}
-                     </div>
-                     ) : null}
-                     {showSourceLine ? (
-                       <div className="job-url" title={fmtSourceDisplay(job.source_url)}>{fmtSourceDisplay(job.source_url)}</div>
-                     ) : null}
-                  </div>
+                          {job.config?.torrentNoCompress ? (
+                            <>
+                              <span className="badge amber" title="Direct Leech: uploaded raw without FFmpeg compression">Direct Leech</span>
+                              {job.config?.torrentPackZip ? (
+                                <span className="badge" title="Packed preserving folder tree into stored split .zip parts">Split .zip</span>
+                              ) : null}
+                            </>
+                          ) : job.config?.directRelay ? (
+                            <span className="badge cyan" title="Sent directly without FFmpeg compression">Direct Send</span>
+                          ) : skipAlreadyRequested && active ? (
+                            <span className="badge amber" title="Compression will be skipped and the raw file uploaded directly">Sending Raw</span>
+                          ) : null}
 
-                  {/* Action Buttons */}
-                  <div className="row-wrap" style={{ gap: 5 }}>
-                    {active ? (
-                      safeAlbumUrl ? (
-                        <div className="btn-split" role="group" aria-label="Album">
-                          <a
-                            href={safeAlbumUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="btn btn-xs"
-                            title={`Open ${job.album_name || 'album'} on Bunkr`}
-                          >
-                            <FolderOpen size={11} />
-                            {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Album')}
-                          </a>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            disabled={isBusy}
-                            onClick={() => openAlbumPicker([job.id], job)}
-                            title="Change Bunkr album destination for this running job"
-                            aria-label="Change album"
-                          >
-                            <FolderInput size={11} />
-                          </button>
+                          {active && job.config?.seedboxDeferred && !job.gh_run_id ? (
+                            <span
+                              className="badge"
+                              title="Downloading on Seedbox first — 0 GitHub Actions runners used until selected files reach 100%"
+                            >
+                              Runner auto-starts at 100%
+                            </span>
+                          ) : null}
+                          {typeof job.output_info?.torrentUploadedBytes === 'number' && job.output_info.torrentUploadedBytes > 0 ? (() => {
+                            const upB = job.output_info.torrentUploadedBytes;
+                            const ratio = typeof job.output_info.torrentRatio === 'number' ? job.output_info.torrentRatio : 0;
+                            const seedSec = typeof job.output_info.torrentSeedingSec === 'number' ? job.output_info.torrentSeedingSec : 0;
+                            const seedNote = seedSec > 0 ? ` · seeded ${fmtDuration(seedSec)} during encode` : '';
+                            return (
+                              <span
+                                className={`badge ${upB > 0 ? 'green' : ''}`}
+                                title={
+                                  upB > 0
+                                    ? `Uploaded ${fmtBytes(upB)} back to swarm (ratio ${ratio.toFixed(2)}×${seedNote})`
+                                    : `0 B requested by peers while seeding${seedNote}`
+                                }
+                              >
+                                ↑ {upB > 0 ? `${fmtBytes(upB)} seeded · ${ratio.toFixed(2)}×` : '0 B seeded'}
+                              </span>
+                            );
+                          })() : null}
+                          {!job.config?.torrentNoCompress && !job.config?.directRelay ? (
+                            <span className="badge" title={job.runner_cores ? `${job.preset_name} · ${job.runner_cores}-core runner` : job.preset_name}>
+                              {job.preset_name}
+                            </span>
+                          ) : null}
+                          {job.disk_cleaned ? (
+                            <span className="badge amber">
+                              <HardDrive size={10} /> disk cleaned
+                            </span>
+                          ) : null}
+                          {destText ? (
+                            <span className={`badge ${job.destination === 'github_release' ? 'amber' : 'cyan'}`} title={destTitle}>
+                              {destText}
+                            </span>
+                          ) : null}
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                            {fmtRelativeTime(job.created_at)}
+                            {job.gh_duration_sec ? ` · ran ${fmtDuration(job.gh_duration_sec)}` : ''}
+                          </span>
                         </div>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          disabled={isBusy}
-                          onClick={() => openAlbumPicker([job.id], job)}
-                          title="Change Bunkr album destination for this running job"
-                        >
-                          <FolderInput size={11} />
-                          {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Set Album')}
-                        </button>
-                      )
-                    ) : safeAlbumUrl ? (
-                      <a href={safeAlbumUrl} target="_blank" rel="noreferrer" className="btn btn-xs">
-                        <FolderOpen size={11} />
-                        {job.album_name || 'Album'}
-                      </a>
-                    ) : null}
-                    {allLinks.length === 1 ? (
-                      <a
-                        href={allLinks[0]}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="btn btn-xs btn-primary"
-                        title="Open video on Bunkr"
-                      >
-                        Open <ExternalLink size={10} />
-                      </a>
-                    ) : allLinks.length > 1 ? (
-                      <button
-                        type="button"
-                        className="btn btn-xs"
-                        onClick={() => void doCopy(`all-${job.id}`, allLinks.join('\n'), `Copied ${allLinks.length} links`)}
-                        title="Copy all output links"
-                      >
-                        {copiedKey === `all-${job.id}` ? <Check size={11} /> : <Copy size={11} />}
-                        Copy All ({allLinks.length})
-                      </button>
-                    ) : null}
-                    {job.gh_run_url && !job.log_purged ? (
-                      <a href={job.gh_run_url} target="_blank" rel="noreferrer" className="btn btn-xs" title="Open GitHub Actions run">
-                        Run <ExternalLink size={10} />
-                      </a>
-                    ) : null}
-                    {active ? (
-                      <>
-                        <button
-                          type="button"
-                          className={`btn btn-xs ${activeWantsTg ? '' : 'btn-cyan'}`}
-                          disabled={isBusy}
-                          aria-label={
-                            activeWantsTg
-                              ? `Edit Telegram recipients for ${job.title}`
-                              : `Send to Telegram: ${job.title}`
-                          }
-                          title={
-                            activeWantsTg
-                              ? 'Add or change Telegram recipients before this runner sends to Telegram'
-                              : 'Also send this running job to Telegram automatically (zero extra runner)'
-                          }
-                          onClick={() =>
-                            setSendTgTarget({
-                              kind: 'job',
-                              job,
-                              isActiveJob: true,
-                              isEditingActiveTg: activeWantsTg,
-                              canInstantCopy: false,
-                            })
-                          }
-                        >
-                          <Send size={10} aria-hidden="true" />
-                          {activeWantsTg ? 'TG' : 'Send to TG'}
-                        </button>
-                        {canSkipEncode ? (
-                          <button
-                            type="button"
-                            className={`btn btn-xs ${skipAlreadyRequested ? '' : 'btn-amber'}`}
-                            disabled={isBusy || skipAlreadyRequested}
-                            onClick={() => openSkipEncodeModal(job)}
-                            title={
-                              skipAlreadyRequested
-                                ? 'Already queued to skip compression and upload raw'
-                                : 'Stop compression and immediately upload the original raw file'
-                            }
-                          >
-                            <FastForward size={11} aria-hidden="true" />
-                            {skipAlreadyRequested ? 'Sending Raw…' : 'Send Raw'}
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-danger"
-                          disabled={isBusy}
-                          onClick={() => void handleCancel(job.id)}
-                        >
-                          {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Square size={10} aria-hidden="true" />}
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        {canSendCompletedTg ? (
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-cyan"
-                            disabled={isBusy || relayBusy}
-                            aria-label={`Send to Telegram: ${job.title}`}
-                            title={
-                              relayBusy
-                                ? 'Currently sending to Telegram…'
-                                : canInstantJob
-                                  ? 'Send to Telegram instantly (zero runner copy)'
-                                  : 'Send to Telegram (fetches from Bunkr, zero re-encoding)'
-                            }
-                            onClick={() =>
-                              setSendTgTarget({
-                                kind: 'job',
-                                job,
-                                isActiveJob: false,
-                                isEditingActiveTg: false,
-                                canInstantCopy: canInstantJob,
-                              })
-                            }
-                          >
-                            {relayBusy ? (
-                              <Loader2 size={10} className="spin" aria-hidden="true" />
-                            ) : canInstantJob ? (
-                              <Zap size={10} aria-hidden="true" />
+
+                        {/* Compact Top-Right Controls */}
+                        <div className="job-card-actions">
+                          {active ? (
+                            safeAlbumUrl ? (
+                              <div className="btn-split" role="group" aria-label="Album">
+                                <a
+                                  href={safeAlbumUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="btn btn-xs"
+                                  title={`Open ${job.album_name || 'album'} on Bunkr`}
+                                >
+                                  <FolderOpen size={11} />
+                                  {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Album')}
+                                </a>
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  disabled={isBusy}
+                                  onClick={() => openAlbumPicker([job.id], job)}
+                                  title="Change Bunkr album destination for this running job"
+                                  aria-label="Change album"
+                                >
+                                  <FolderInput size={11} />
+                                </button>
+                              </div>
                             ) : (
-                              <Send size={10} aria-hidden="true" />
-                            )}
-                            {relayBusy ? 'Sending…' : 'Send to TG'}
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          disabled={isBusy}
-                          onClick={() => void handleRetry(job)}
-                          title="Re-run with same settings"
-                        >
-                          {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <RotateCcw size={11} aria-hidden="true" />}
-                          Retry
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={() => onLoadIntoComposer(job)}
-                          title="Load URL & settings back into Composer to tweak"
-                        >
-                          <SlidersHorizontal size={10} aria-hidden="true" /> Tweak
-                        </button>
-                        {job.release_tag ? (
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-danger"
-                            disabled={isBusy}
-                            onClick={() => void handleDeleteReleaseOnly(job)}
-                            title="Delete temporary private GitHub Release asset"
-                          >
-                            <PackageX size={11} /> Del Release
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-ghost"
-                          disabled={isBusy}
-                          onClick={() => void handleDelete(job, Boolean(job.release_tag))}
-                          aria-label="Delete job from history"
-                          title="Delete job record"
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                disabled={isBusy}
+                                onClick={() => openAlbumPicker([job.id], job)}
+                                title="Change Bunkr album destination for this running job"
+                              >
+                                <FolderInput size={11} />
+                                {job.album_name || (job.album_id ? `Album #${job.album_id}` : 'Set Album')}
+                              </button>
+                            )
+                          ) : safeAlbumUrl ? (
+                            <a href={safeAlbumUrl} target="_blank" rel="noreferrer" className="btn btn-xs" title={`Open ${job.album_name || 'album'} on Bunkr`}>
+                              <FolderOpen size={11} />
+                              {job.album_name || 'Album'}
+                            </a>
+                          ) : null}
+
+                          {active ? (
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-danger"
+                              disabled={isBusy}
+                              onClick={() => void handleCancel(job.id)}
+                            >
+                              {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Square size={10} aria-hidden="true" />}
+                              Cancel
+                            </button>
+                          ) : job.status === 'completed' ? (
+                            allLinks.length === 1 ? (
+                              <a
+                                href={allLinks[0]}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="btn btn-xs btn-primary"
+                                title="Open video on Bunkr"
+                              >
+                                Open <ExternalLink size={10} />
+                              </a>
+                            ) : allLinks.length > 1 ? (
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                onClick={() => void doCopy(`all-${job.id}`, allLinks.join('\n'), `Copied ${allLinks.length} links`)}
+                                title="Copy all output links"
+                              >
+                                {copiedKey === `all-${job.id}` ? <Check size={11} /> : <Copy size={11} />}
+                                Copy All ({allLinks.length})
+                              </button>
+                            ) : null
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-primary"
+                                disabled={isBusy}
+                                onClick={() => void handleRetry(job)}
+                                title="Re-run with same settings"
+                              >
+                                {isBusy ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <RotateCcw size={11} aria-hidden="true" />}
+                                Retry
+                              </button>
+                              {job.gh_run_url && !job.log_purged ? (
+                                <a href={job.gh_run_url} target="_blank" rel="noreferrer" className="btn btn-xs" title="Open GitHub Actions run">
+                                  Run <ExternalLink size={10} />
+                                </a>
+                              ) : null}
+                            </>
+                          )}
+
+                          <JobCardMenu label={`More actions for ${job.title}`} items={menuItems} />
+                        </div>
+                      </div>
+
+                      {/* Full-Width Single-Line Title (preserves extension, custom tooltip only when truncated) */}
+                      <TruncatedTitle
+                        title={job.title}
+                        href={primaryLink}
+                        linkAriaLabel={primaryLink ? `${job.title} — ${allLinks[0] ? 'Open video on Bunkr' : 'Open Bunkr album'}` : undefined}
+                        trailing={
+                          primaryLink ? (
+                            <ExternalLink size={12} className="job-title-ext" aria-hidden="true" />
+                          ) : active && fileCount <= 1 ? (
+                            <button
+                              type="button"
+                              className="job-title-rename"
+                              disabled={isBusy}
+                              aria-label={`Rename ${job.title}`}
+                              title="Rename output filename before upload"
+                              onClick={() => openRenameModal(job)}
+                            >
+                              <Pencil size={12} aria-hidden="true" />
+                            </button>
+                          ) : null
+                        }
+                      />
+
+                      {metaParts.length > 0 ? (
+                        <div className="job-meta mono" title={`Source: ${fmtSourceDisplay(job.source_url)}`}>
+                          {metaParts.join(' · ')}
+                        </div>
+                      ) : null}
+                      {showSourceLine ? (
+                        <div className="job-url" title={fmtSourceDisplay(job.source_url)}>{fmtSourceDisplay(job.source_url)}</div>
+                      ) : null}
+                    </div>
+                  );
+                })()}
 
                 {/* Live Active Pipeline Progress */}
                 {active ? (
