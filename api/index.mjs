@@ -3935,20 +3935,29 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
   if (opts.cookie?.trim() && !opts.cookie.includes("	")) {
     reqHeaders.Cookie = opts.cookie.trim().replace(/\r?\n/g, "; ");
   }
-  const gofileToken = (env.GOFILE_TOKEN || "").trim();
-  if (gofileToken) {
-    try {
-      const pu = new URL(trimmed);
-      const ph = pu.hostname.toLowerCase();
-      if ((ph === "gofile.io" || ph.endsWith(".gofile.io")) && pu.pathname.toLowerCase().startsWith("/download/")) {
+  const gofileTokenPool = Array.from(
+    new Set(
+      [(env.GOFILE_TOKEN || "").trim(), ...(opts.gofileTokens || []).map((t) => String(t || "").trim())].filter(
+        (t) => t.length >= 8
+      )
+    )
+  );
+  const gofileToken = gofileTokenPool[0] || "";
+  let isGofileDirect = false;
+  try {
+    const pu = new URL(trimmed);
+    const ph = pu.hostname.toLowerCase();
+    isGofileDirect = (ph === "gofile.io" || ph.endsWith(".gofile.io")) && pu.pathname.toLowerCase().startsWith("/download/");
+    if (isGofileDirect) {
+      if (gofileToken) {
         const curCookie = reqHeaders.Cookie || "";
         if (!/(^|;\s*)accountToken=/i.test(curCookie)) {
           reqHeaders.Cookie = curCookie ? `${curCookie}; accountToken=${gofileToken}` : `accountToken=${gofileToken}`;
         }
-        if (!reqHeaders.Referer) reqHeaders.Referer = "https://gofile.io/";
       }
-    } catch {
+      if (!reqHeaders.Referer) reqHeaders.Referer = "https://gofile.io/";
     }
+  } catch {
   }
   try {
     if (sourceType === "torrent") {
@@ -4069,8 +4078,7 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
     if (sourceType === "gofile") {
       const m = trimmed.match(/gofile\.io\/d\/([A-Za-z0-9_-]+)/);
       if (m) {
-        const token = gofileToken;
-        if (!token) {
+        if (gofileTokenPool.length === 0) {
           return {
             url: rawUrl,
             normalizedUrl: trimmed,
@@ -4078,49 +4086,55 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
             status: "error",
             httpStatus: 401,
             filename: filenameFromUrl(trimmed),
-            message: "Gofile /d/ folder API requires a Premium GOFILE_TOKEN. Paste direct *.gofile.io/download/... link(s) instead.",
+            message: "Gofile /d/ folder API requires a Premium token. Paste direct *.gofile.io/download/... link(s) instead.",
             duplicateJob
           };
         }
-        const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}`, {
-          headers: { Authorization: `Bearer ${token}`, "User-Agent": DEFAULT_UA }
-        });
-        const cj = await cRes.json().catch(() => ({}));
-        if (cj.status === "error-notPremium" || cRes.status === 401) {
-          return {
-            url: rawUrl,
-            normalizedUrl: trimmed,
-            sourceType,
-            status: "error",
-            httpStatus: 401,
-            filename: filenameFromUrl(trimmed),
-            message: "Gofile /d/ folder listing requires a Premium plan (error-notPremium). Paste direct *.gofile.io/download/... file link(s) \u2014 your Gofile token is applied automatically.",
-            duplicateJob
-          };
-        }
-        if (cj.status === "error-notFound" || cRes.status === 404) {
-          return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Gofile folder not found or expired", duplicateJob };
-        }
-        if (cRes.ok && cj.status === "ok" && cj.data) {
-          const entries = Object.values(cj.data.children || {}).filter((c) => c.type === "file");
-          const files = entries.map((c, i) => {
-            const name = c.name || `file_${i + 1}`;
-            const ext = getExt3(name);
-            return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
+        let lastStatus = 401;
+        let lastApiStatus = "error-notPremium";
+        for (const tok of gofileTokenPool) {
+          const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}`, {
+            headers: { Authorization: `Bearer ${tok}`, "User-Agent": DEFAULT_UA }
           });
-          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
-          const df2 = diskFlags(total, false);
+          lastStatus = cRes.status;
+          const cj = await cRes.json().catch(() => ({}));
+          lastApiStatus = cj.status || `HTTP ${cRes.status}`;
+          if (cj.status === "error-notFound" || cRes.status === 404) {
+            return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: "error", httpStatus: 404, message: "Gofile folder not found or expired", duplicateJob };
+          }
+          if (cRes.ok && cj.status === "ok" && cj.data) {
+            const entries = Object.values(cj.data.children || {}).filter((c) => c.type === "file");
+            const files = entries.map((c, i) => {
+              const name = c.name || `file_${i + 1}`;
+              const ext = getExt3(name);
+              return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
+            });
+            const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
+            const df2 = diskFlags(total, false);
+            return {
+              url: rawUrl,
+              normalizedUrl: trimmed,
+              sourceType,
+              status: files.length ? "ready" : "error",
+              httpStatus: 200,
+              filename: cj.data.name || `Gofile ${m[1]}`,
+              sizeBytes: total,
+              files,
+              ...df2,
+              message: files.length ? `Gofile verified: ${files.length} file(s)` : "Gofile folder is empty",
+              duplicateJob
+            };
+          }
+        }
+        if (lastApiStatus === "error-notPremium" || lastStatus === 401) {
           return {
             url: rawUrl,
             normalizedUrl: trimmed,
             sourceType,
-            status: files.length ? "ready" : "error",
-            httpStatus: 200,
-            filename: cj.data.name || `Gofile ${m[1]}`,
-            sizeBytes: total,
-            files,
-            ...df2,
-            message: files.length ? `Gofile verified: ${files.length} file(s)` : "Gofile folder is empty",
+            status: "error",
+            httpStatus: 401,
+            filename: filenameFromUrl(trimmed),
+            message: "Gofile /d/ folder listing requires a Premium plan (error-notPremium). Paste direct *.gofile.io/download/... file link(s) \u2014 saved Gofile tokens apply automatically.",
             duplicateJob
           };
         }
@@ -4129,9 +4143,9 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
           normalizedUrl: trimmed,
           sourceType,
           status: "unverified",
-          httpStatus: cRes.status,
+          httpStatus: lastStatus,
           filename: filenameFromUrl(trimmed),
-          message: `Gofile API returned ${cj.status || `HTTP ${cRes.status}`}.`,
+          message: `Gofile API returned ${lastApiStatus}.`,
           duplicateJob
         };
       }
@@ -4142,6 +4156,78 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
         status: "error",
         filename: filenameFromUrl(trimmed),
         message: "Invalid Gofile folder URL (expected gofile.io/d/<code>).",
+        duplicateJob
+      };
+    }
+    if (isGofileDirect) {
+      const manualCookie = opts.cookie?.trim() && !opts.cookie.includes("	") ? opts.cookie.trim() : "";
+      const hasManualAcct = /(^|;\s*)accountToken=/i.test(manualCookie);
+      const candidates = hasManualAcct ? [""] : gofileTokenPool.length > 0 ? gofileTokenPool : [""];
+      let lastHttp = 0;
+      for (const tok of candidates) {
+        const hdrs = {
+          ...reqHeaders,
+          Referer: reqHeaders.Referer || "https://gofile.io/",
+          Range: "bytes=0-0"
+        };
+        if (tok) {
+          const baseC = manualCookie.replace(/(^|;\s*)accountToken=[^;]*/gi, "").replace(/^;\s*|;\s*$/g, "");
+          hdrs.Cookie = baseC ? `${baseC}; accountToken=${tok}` : `accountToken=${tok}`;
+        }
+        const r = await fetchWithTimeout(trimmed, { method: "GET", headers: hdrs }, 6500).catch(() => null);
+        if (!r) continue;
+        lastHttp = r.status;
+        const ct = (r.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+        const cr = r.headers.get("Content-Range") || "";
+        const cl = r.headers.get("Content-Length");
+        const disp = r.headers.get("Content-Disposition");
+        const finalU = r.url || trimmed;
+        try {
+          await r.body?.cancel();
+        } catch {
+        }
+        if ((r.status === 200 || r.status === 206) && !ct.includes("text/html")) {
+          const cm = cr.match(/\/(\d+)$/);
+          const sizeBytes2 = cm ? Number(cm[1]) : cl && /^\d+$/.test(cl) ? Number(cl) : null;
+          const fname2 = parseContentDisposition(disp) || filenameFromUrl(finalU) || filenameFromUrl(trimmed);
+          const isArc2 = ARCHIVE_EXTENSIONS.has(getExt3(fname2));
+          const df2 = diskFlags(sizeBytes2, isArc2);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: isArc2 ? "archive" : "direct",
+            status: df2.exceedsRunnerDisk ? "error" : "ready",
+            httpStatus: r.status,
+            filename: fname2,
+            contentType: ct,
+            sizeBytes: sizeBytes2,
+            acceptRanges: r.status === 206 || (r.headers.get("Accept-Ranges") || "").toLowerCase().includes("bytes"),
+            ...df2,
+            message: df2.exceedsRunnerDisk ? "File exceeds ~58 GB runner disk cap" : `Gofile direct stream verified (${r.status})`,
+            duplicateJob
+          };
+        }
+        if (r.status === 404 || r.status === 410) {
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: "direct",
+            status: "error",
+            httpStatus: r.status,
+            filename: filenameFromUrl(trimmed),
+            message: `Gofile file not found or expired (HTTP ${r.status})`,
+            duplicateJob
+          };
+        }
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: "direct",
+        status: "error",
+        httpStatus: lastHttp || 403,
+        filename: filenameFromUrl(trimmed),
+        message: gofileTokenPool.length > 0 ? `Gofile rejected all ${gofileTokenPool.length} saved token(s) \u2014 add the Gofile account token from the browser that opened this link in Settings \u2192 Gofile.` : "Gofile direct link requires an account token \u2014 add your Gofile API token in Settings \u2192 Gofile.",
         duplicateJob
       };
     }
@@ -8496,6 +8582,47 @@ async function listCustomPresets(env) {
     config: { ...BASE_ENCODER_CONFIG, ...safeJsonParse(r.config_json, {}) }
   }));
 }
+function maskGofileToken(tok) {
+  const s = tok.trim();
+  if (s.length <= 8) return "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  return `${s.slice(0, 4)}\u2022\u2022\u2022\u2022${s.slice(-4)}`;
+}
+function isGofileUrl(raw) {
+  try {
+    const h = new URL(String(raw || "").trim()).hostname.toLowerCase();
+    return h === "gofile.io" || h.endsWith(".gofile.io");
+  } catch {
+    return false;
+  }
+}
+async function listStoredGofileTokens(env) {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'gofile_tokens'").first().catch(() => null);
+  const parsed = row ? safeJsonParse(row.value_json, []) : [];
+  return Array.isArray(parsed) ? parsed : [];
+}
+async function listGofileTokenPool(env) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const envTok = (env.GOFILE_TOKEN || "").trim();
+  if (envTok) {
+    seen.add(envTok);
+    out.push(envTok);
+  }
+  const stored = await listStoredGofileTokens(env);
+  for (const item of stored) {
+    if (!item?.tokenEnc) continue;
+    try {
+      const dec = await decryptPayloadAesGcm(item.tokenEnc, env.PAYLOAD_SECRET);
+      const t = String(dec?.token || "").trim();
+      if (t && !seen.has(t)) {
+        seen.add(t);
+        out.push(t);
+      }
+    } catch {
+    }
+  }
+  return out;
+}
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
   let cursor = 0;
@@ -8784,6 +8911,8 @@ async function retryJobsBatch(env, opts = {}) {
   }
   const appSettings = await getAppSettings(env);
   const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
+  const hasAnyGofile = toRetry.some((r) => isGofileUrl(String(r.source_url || "")));
+  const batchGofileTokens = hasAnyGofile ? await listGofileTokenPool(env) : [];
   const batchId = toRetry.length > 1 ? randomId("batch") : null;
   const ts = nowIso();
   const newIds = [];
@@ -8918,7 +9047,8 @@ async function retryJobsBatch(env, opts = {}) {
         tg_meta: nextCfg.tgMeta || null,
         ...batchTgRecipients ? { telegram_recipients: batchTgRecipients } : {},
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
-        ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}
+        ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {},
+        ...batchGofileTokens.length > 0 && isGofileUrl(String(orig.source_url || "")) ? { gofile_tokens: batchGofileTokens } : {}
       },
       env.PAYLOAD_SECRET
     );
@@ -10332,6 +10462,8 @@ var onRequest = async (ctx) => {
       if (!urls.length) return errorJson("Provide at least one URL");
       const appSettings = await getAppSettings(env);
       const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
+      const hasGofile = urls.some(isGofileUrl);
+      const gofileTokens = hasGofile ? await listGofileTokenPool(env) : [];
       const [bunkrHealth, rawItems] = await Promise.all([
         body.skipHealthCheck ? Promise.resolve(null) : bunkrCheck(env),
         mapWithConcurrency(
@@ -10341,7 +10473,8 @@ var onRequest = async (ctx) => {
             referer: body.referer,
             userAgent: body.userAgent,
             cookie: body.cookie,
-            sourceOverride: body.sourceOverride
+            sourceOverride: body.sourceOverride,
+            ...hasGofile ? { gofileTokens } : {}
           })
         )
       ]);
@@ -10728,6 +10861,8 @@ var onRequest = async (ctx) => {
       if (!items.length) return errorJson("Provide at least one source URL or torrent");
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
+      const anyGofileInBatch = items.some((it) => isGofileUrl(String(it.url || "")));
+      const batchGofileTokens = anyGofileInBatch ? await listGofileTokenPool(env) : [];
       const config = { ...BASE_ENCODER_CONFIG, ...body.config || {} };
       const delivery = config.delivery === "telegram" || config.delivery === "both" ? config.delivery : "bunkr";
       let validatedTgRecipients;
@@ -11006,6 +11141,7 @@ var onRequest = async (ctx) => {
             delivery,
             tg_meta: itemConfig.tgMeta || null,
             ...validatedTgRecipients ? { telegram_recipients: validatedTgRecipients } : {},
+            ...isGofileUrl(srcUrl) && batchGofileTokens.length > 0 ? { gofile_tokens: batchGofileTokens } : {},
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
             ...staged && runnerSeedbox ? {
               seedbox: {
@@ -11791,6 +11927,7 @@ var onRequest = async (ctx) => {
         ts,
         ts
       ).run();
+      const retryGofileTokens = isGofileUrl(String(orig.source_url || "")) ? await listGofileTokenPool(env) : [];
       const enc = await encryptPayloadAesGcm(
         {
           job_id: newId,
@@ -11809,6 +11946,7 @@ var onRequest = async (ctx) => {
           delivery: retryDelivery,
           tg_meta: nextCfg.tgMeta || null,
           ...validatedRetryRecs ? { telegram_recipients: validatedRetryRecs } : {},
+          ...retryGofileTokens.length > 0 ? { gofile_tokens: retryGofileTokens } : {},
           bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
           ...includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}
         },
@@ -11875,6 +12013,106 @@ var onRequest = async (ctx) => {
         env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(mJob[1]),
         env.DB.prepare("DELETE FROM jobs WHERE id = ?").bind(mJob[1])
       ]);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+    if (path === "/api/gofile/tokens" && request.method === "GET") {
+      const envTok = (env.GOFILE_TOKEN || "").trim();
+      const stored = await listStoredGofileTokens(env);
+      return withCookie(
+        json({
+          ok: true,
+          envConfigured: Boolean(envTok),
+          envPreview: envTok ? maskGofileToken(envTok) : null,
+          tokens: stored.map((t) => ({
+            id: t.id,
+            label: t.label,
+            preview: t.preview,
+            email: t.email ?? null,
+            tier: t.tier ?? null,
+            addedAt: t.addedAt
+          }))
+        }),
+        slidingCookie
+      );
+    }
+    if (path === "/api/gofile/tokens" && request.method === "POST") {
+      const body = await readJsonBody(request);
+      const rawTok = String(body.token || "").trim();
+      if (rawTok.length < 12 || rawTok.length > 128 || /\s/.test(rawTok)) {
+        return errorJson("Enter a valid Gofile API token.", 400);
+      }
+      const label = String(body.label || "").trim().slice(0, 48) || "Gofile Account";
+      const vRes = await fetch("https://api.gofile.io/accounts/getid", {
+        headers: {
+          Authorization: `Bearer ${rawTok}`,
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        }
+      }).catch(() => null);
+      if (!vRes || !vRes.ok) {
+        return errorJson("Gofile rejected this token (invalid or expired). Copy a fresh token from gofile.io \u2192 API.", 400);
+      }
+      const vj = await vRes.json().catch(() => ({}));
+      if (vj.status !== "ok") {
+        return errorJson(`Gofile rejected this token (${vj.status || "invalid"}).`, 400);
+      }
+      let acctEmail = vj.data?.email ? String(vj.data.email).slice(0, 120) : null;
+      let acctTier = vj.data?.tier ? String(vj.data.tier).slice(0, 32) : null;
+      if ((!acctEmail || !acctTier) && vj.data?.id) {
+        const infoRes = await fetch(`https://api.gofile.io/accounts/${encodeURIComponent(vj.data.id)}`, {
+          headers: {
+            Authorization: `Bearer ${rawTok}`,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+          }
+        }).catch(() => null);
+        if (infoRes?.ok) {
+          const ij = await infoRes.json().catch(() => ({}));
+          if (ij.status === "ok") {
+            if (ij.data?.email) acctEmail = String(ij.data.email).slice(0, 120);
+            if (ij.data?.tier) acctTier = String(ij.data.tier).slice(0, 32);
+          }
+        }
+      }
+      const existing = await listStoredGofileTokens(env);
+      if (existing.length >= 12) {
+        return errorJson("Maximum 12 extra Gofile tokens saved. Remove an old one first.", 400);
+      }
+      const tokHash = await sha256Hex(rawTok);
+      const envTok = (env.GOFILE_TOKEN || "").trim();
+      if (envTok && envTok === rawTok || existing.some((x) => x.tokenHash === tokHash)) {
+        return errorJson("This Gofile token is already saved.", 409);
+      }
+      const enc = await encryptPayloadAesGcm({ token: rawTok }, env.PAYLOAD_SECRET);
+      const entry = {
+        id: randomId("gf"),
+        label,
+        tokenEnc: enc,
+        tokenHash: tokHash,
+        preview: maskGofileToken(rawTok),
+        email: acctEmail,
+        tier: acctTier,
+        addedAt: nowIso()
+      };
+      await saveSettingKey(env, "gofile_tokens", [...existing, entry]);
+      return withCookie(
+        json({
+          ok: true,
+          token: {
+            id: entry.id,
+            label: entry.label,
+            preview: entry.preview,
+            email: entry.email,
+            tier: entry.tier,
+            addedAt: entry.addedAt
+          }
+        }),
+        slidingCookie
+      );
+    }
+    const mGfTok = path.match(/^\/api\/gofile\/tokens\/([A-Za-z0-9_-]+)$/);
+    if (mGfTok && request.method === "DELETE") {
+      const existing = await listStoredGofileTokens(env);
+      const next = existing.filter((t) => t.id !== mGfTok[1]);
+      await saveSettingKey(env, "gofile_tokens", next);
       return withCookie(json({ ok: true }), slidingCookie);
     }
     if (path === "/api/bunkr/health" && request.method === "GET") {

@@ -122,6 +122,22 @@ export interface RepoInfo {
   error?: string;
 }
 
+export interface GofileTokenEntry {
+  id: string;
+  label: string;
+  preview: string;
+  email: string | null;
+  tier: string | null;
+  addedAt: string;
+}
+
+export interface GofileTokensResponse {
+  ok: boolean;
+  envConfigured: boolean;
+  envPreview: string | null;
+  tokens: GofileTokenEntry[];
+}
+
 export interface BootstrapResponse {
   ok: true;
   appName: string;
@@ -423,6 +439,14 @@ export const api = {
     req<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}/release`, { method: 'DELETE' }),
 
   bunkrHealth: () => req<{ ok: boolean; health: BunkrHealth }>('/api/bunkr/health', undefined, 10_000),
+  listGofileTokens: () => req<GofileTokensResponse>('/api/gofile/tokens'),
+  addGofileToken: (payload: { label?: string; token: string }) =>
+    req<{ ok: boolean; token: GofileTokenEntry }>('/api/gofile/tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteGofileToken: (id: string) =>
+    req<{ ok: boolean }>(`/api/gofile/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listAlbums: () => req<{ ok: boolean; albums: BunkrAlbum[] }>('/api/bunkr/albums'),
   createAlbum: (payload: { name: string; description?: string; public?: boolean }) =>
     req<{ ok: boolean; album: BunkrAlbum }>('/api/bunkr/albums', { method: 'POST', body: JSON.stringify(payload) }),

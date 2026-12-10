@@ -213,6 +213,7 @@ export interface PreflightOptions {
   userAgent?: string;
   cookie?: string;
   sourceOverride?: SourceType;
+  gofileTokens?: string[];
 }
 
 export async function runPreflightForUrl(
@@ -266,21 +267,30 @@ export async function runPreflightForUrl(
   if (opts.cookie?.trim() && !opts.cookie.includes('\t')) {
     reqHeaders.Cookie = opts.cookie.trim().replace(/\r?\n/g, '; ');
   }
-  const gofileToken = (env.GOFILE_TOKEN || '').trim();
-  if (gofileToken) {
-    try {
-      const pu = new URL(trimmed);
-      const ph = pu.hostname.toLowerCase();
-      if ((ph === 'gofile.io' || ph.endsWith('.gofile.io')) && pu.pathname.toLowerCase().startsWith('/download/')) {
+  const gofileTokenPool = Array.from(
+    new Set(
+      [(env.GOFILE_TOKEN || '').trim(), ...(opts.gofileTokens || []).map((t) => String(t || '').trim())].filter(
+        (t) => t.length >= 8,
+      ),
+    ),
+  );
+  const gofileToken = gofileTokenPool[0] || '';
+  let isGofileDirect = false;
+  try {
+    const pu = new URL(trimmed);
+    const ph = pu.hostname.toLowerCase();
+    isGofileDirect = (ph === 'gofile.io' || ph.endsWith('.gofile.io')) && pu.pathname.toLowerCase().startsWith('/download/');
+    if (isGofileDirect) {
+      if (gofileToken) {
         const curCookie = reqHeaders.Cookie || '';
         if (!/(^|;\s*)accountToken=/i.test(curCookie)) {
           reqHeaders.Cookie = curCookie ? `${curCookie}; accountToken=${gofileToken}` : `accountToken=${gofileToken}`;
         }
-        if (!reqHeaders.Referer) reqHeaders.Referer = 'https://gofile.io/';
       }
-    } catch {
-      // Ignore malformed URL (already validated above)
+      if (!reqHeaders.Referer) reqHeaders.Referer = 'https://gofile.io/';
     }
+  } catch {
+    // Ignore malformed URL (already validated above)
   }
 
   try {
@@ -399,65 +409,70 @@ export async function runPreflightForUrl(
     if (sourceType === 'gofile') {
       const m = trimmed.match(/gofile\.io\/d\/([A-Za-z0-9_-]+)/);
       if (m) {
-        const token = gofileToken;
-        if (!token) {
+        if (gofileTokenPool.length === 0) {
           return {
             url: rawUrl, normalizedUrl: trimmed, sourceType,
             status: 'error', httpStatus: 401,
             filename: filenameFromUrl(trimmed),
-            message: 'Gofile /d/ folder API requires a Premium GOFILE_TOKEN. Paste direct *.gofile.io/download/... link(s) instead.',
+            message: 'Gofile /d/ folder API requires a Premium token. Paste direct *.gofile.io/download/... link(s) instead.',
             duplicateJob,
           };
         }
-        const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}`, {
-          headers: { Authorization: `Bearer ${token}`, 'User-Agent': DEFAULT_UA },
-        });
-        const cj = (await cRes.json().catch(() => ({}))) as {
-          status?: string;
-          data?: {
-            name?: string;
-            password?: string;
-            children?: Record<string, { type?: string; name?: string; size?: number }>;
-          };
-        };
-        if (cj.status === 'error-notPremium' || cRes.status === 401) {
-          return {
-            url: rawUrl, normalizedUrl: trimmed, sourceType,
-            status: 'error', httpStatus: 401,
-            filename: filenameFromUrl(trimmed),
-            message: 'Gofile /d/ folder listing requires a Premium plan (error-notPremium). Paste direct *.gofile.io/download/... file link(s) — your Gofile token is applied automatically.',
-            duplicateJob,
-          };
-        }
-        if (cj.status === 'error-notFound' || cRes.status === 404) {
-          return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: 'error', httpStatus: 404, message: 'Gofile folder not found or expired', duplicateJob };
-        }
-        if (cRes.ok && cj.status === 'ok' && cj.data) {
-          const entries = Object.values(cj.data.children || {}).filter((c) => c.type === 'file');
-          const files: InspectedFileItem[] = entries.map((c, i) => {
-            const name = c.name || `file_${i + 1}`;
-            const ext = getExt(name);
-            return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
+        let lastStatus = 401;
+        let lastApiStatus = 'error-notPremium';
+        for (const tok of gofileTokenPool) {
+          const cRes = await fetchWithTimeout(`https://api.gofile.io/contents/${m[1]}`, {
+            headers: { Authorization: `Bearer ${tok}`, 'User-Agent': DEFAULT_UA },
           });
-          const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
-          const df = diskFlags(total, false);
+          lastStatus = cRes.status;
+          const cj = (await cRes.json().catch(() => ({}))) as {
+            status?: string;
+            data?: {
+              name?: string;
+              password?: string;
+              children?: Record<string, { type?: string; name?: string; size?: number }>;
+            };
+          };
+          lastApiStatus = cj.status || `HTTP ${cRes.status}`;
+          if (cj.status === 'error-notFound' || cRes.status === 404) {
+            return { url: rawUrl, normalizedUrl: trimmed, sourceType, status: 'error', httpStatus: 404, message: 'Gofile folder not found or expired', duplicateJob };
+          }
+          if (cRes.ok && cj.status === 'ok' && cj.data) {
+            const entries = Object.values(cj.data.children || {}).filter((c) => c.type === 'file');
+            const files: InspectedFileItem[] = entries.map((c, i) => {
+              const name = c.name || `file_${i + 1}`;
+              const ext = getExt(name);
+              return { id: String(i + 1), name, path: name, sizeBytes: Number(c.size || 0), isVideo: VIDEO_EXTENSIONS.has(ext), ext };
+            });
+            const total = files.reduce((a, b) => a + (b.sizeBytes || 0), 0);
+            const df = diskFlags(total, false);
+            return {
+              url: rawUrl, normalizedUrl: trimmed, sourceType,
+              status: files.length ? 'ready' : 'error',
+              httpStatus: 200,
+              filename: cj.data.name || `Gofile ${m[1]}`,
+              sizeBytes: total,
+              files,
+              ...df,
+              message: files.length ? `Gofile verified: ${files.length} file(s)` : 'Gofile folder is empty',
+              duplicateJob,
+            };
+          }
+        }
+        if (lastApiStatus === 'error-notPremium' || lastStatus === 401) {
           return {
             url: rawUrl, normalizedUrl: trimmed, sourceType,
-            status: files.length ? 'ready' : 'error',
-            httpStatus: 200,
-            filename: cj.data.name || `Gofile ${m[1]}`,
-            sizeBytes: total,
-            files,
-            ...df,
-            message: files.length ? `Gofile verified: ${files.length} file(s)` : 'Gofile folder is empty',
+            status: 'error', httpStatus: 401,
+            filename: filenameFromUrl(trimmed),
+            message: 'Gofile /d/ folder listing requires a Premium plan (error-notPremium). Paste direct *.gofile.io/download/... file link(s) — saved Gofile tokens apply automatically.',
             duplicateJob,
           };
         }
         return {
           url: rawUrl, normalizedUrl: trimmed, sourceType,
-          status: 'unverified', httpStatus: cRes.status,
+          status: 'unverified', httpStatus: lastStatus,
           filename: filenameFromUrl(trimmed),
-          message: `Gofile API returned ${cj.status || `HTTP ${cRes.status}`}.`,
+          message: `Gofile API returned ${lastApiStatus}.`,
           duplicateJob,
         };
       }
@@ -465,6 +480,77 @@ export async function runPreflightForUrl(
         url: rawUrl, normalizedUrl: trimmed, sourceType,
         status: 'error', filename: filenameFromUrl(trimmed),
         message: 'Invalid Gofile folder URL (expected gofile.io/d/<code>).', duplicateJob,
+      };
+    }
+
+    // 3b. Direct *.gofile.io/download/... URL: test every configured Gofile token until one unlocks media
+    if (isGofileDirect) {
+      const manualCookie = opts.cookie?.trim() && !opts.cookie.includes('\t') ? opts.cookie.trim() : '';
+      const hasManualAcct = /(^|;\s*)accountToken=/i.test(manualCookie);
+      const candidates = hasManualAcct ? [''] : gofileTokenPool.length > 0 ? gofileTokenPool : [''];
+      let lastHttp = 0;
+      for (const tok of candidates) {
+        const hdrs: Record<string, string> = {
+          ...reqHeaders,
+          Referer: reqHeaders.Referer || 'https://gofile.io/',
+          Range: 'bytes=0-0',
+        };
+        if (tok) {
+          const baseC = manualCookie.replace(/(^|;\s*)accountToken=[^;]*/gi, '').replace(/^;\s*|;\s*$/g, '');
+          hdrs.Cookie = baseC ? `${baseC}; accountToken=${tok}` : `accountToken=${tok}`;
+        }
+        const r = await fetchWithTimeout(trimmed, { method: 'GET', headers: hdrs }, 6500).catch(() => null);
+        if (!r) continue;
+        lastHttp = r.status;
+        const ct = (r.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+        const cr = r.headers.get('Content-Range') || '';
+        const cl = r.headers.get('Content-Length');
+        const disp = r.headers.get('Content-Disposition');
+        const finalU = r.url || trimmed;
+        try { await r.body?.cancel(); } catch { /* ignore */ }
+        if ((r.status === 200 || r.status === 206) && !ct.includes('text/html')) {
+          const cm = cr.match(/\/(\d+)$/);
+          const sizeBytes = cm ? Number(cm[1]) : (cl && /^\d+$/.test(cl) ? Number(cl) : null);
+          const fname = parseContentDisposition(disp) || filenameFromUrl(finalU) || filenameFromUrl(trimmed);
+          const isArc = ARCHIVE_EXTENSIONS.has(getExt(fname));
+          const df = diskFlags(sizeBytes, isArc);
+          return {
+            url: rawUrl,
+            normalizedUrl: trimmed,
+            sourceType: isArc ? 'archive' : 'direct',
+            status: df.exceedsRunnerDisk ? 'error' : 'ready',
+            httpStatus: r.status,
+            filename: fname,
+            contentType: ct,
+            sizeBytes,
+            acceptRanges: r.status === 206 || (r.headers.get('Accept-Ranges') || '').toLowerCase().includes('bytes'),
+            ...df,
+            message: df.exceedsRunnerDisk
+              ? 'File exceeds ~58 GB runner disk cap'
+              : `Gofile direct stream verified (${r.status})`,
+            duplicateJob,
+          };
+        }
+        if (r.status === 404 || r.status === 410) {
+          return {
+            url: rawUrl, normalizedUrl: trimmed, sourceType: 'direct',
+            status: 'error', httpStatus: r.status, filename: filenameFromUrl(trimmed),
+            message: `Gofile file not found or expired (HTTP ${r.status})`, duplicateJob,
+          };
+        }
+      }
+      return {
+        url: rawUrl,
+        normalizedUrl: trimmed,
+        sourceType: 'direct',
+        status: 'error',
+        httpStatus: lastHttp || 403,
+        filename: filenameFromUrl(trimmed),
+        message:
+          gofileTokenPool.length > 0
+            ? `Gofile rejected all ${gofileTokenPool.length} saved token(s) — add the Gofile account token from the browser that opened this link in Settings → Gofile.`
+            : 'Gofile direct link requires an account token — add your Gofile API token in Settings → Gofile.',
+        duplicateJob,
       };
     }
 

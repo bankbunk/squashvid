@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Check,
   Cloud,
   ExternalLink,
+  Eye,
+  EyeOff,
   History,
+  KeyRound,
   Loader2,
   LogOut,
   Pencil,
+  Plus,
   RefreshCw,
   Save,
   Search,
@@ -31,7 +35,7 @@ import type {
   ToastLevel,
 } from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
-import { api, type BunkrHealth, type RepoInfo } from '../lib/api.ts';
+import { api, type BunkrHealth, type GofileTokensResponse, type RepoInfo } from '../lib/api.ts';
 import { fmtBytes, fmtRelativeTime } from '../lib/format.ts';
 
 interface SettingsViewProps {
@@ -81,6 +85,13 @@ export function SettingsView({
   const [newTgUserLabel, setNewTgUserLabel] = useState('');
   const [editingTgUserId, setEditingTgUserId] = useState<string | null>(null);
   const [editingTgLabel, setEditingTgLabel] = useState('');
+  const [gofileInfo, setGofileInfo] = useState<GofileTokensResponse | null>(null);
+  const [gfBusy, setGfBusy] = useState<string | null>(null);
+  const [newGfLabel, setNewGfLabel] = useState('');
+  const [newGfToken, setNewGfToken] = useState('');
+  const [showGfToken, setShowGfToken] = useState(false);
+  const [gfError, setGfError] = useState<string | null>(null);
+  const gfTokenInputRef = useRef<HTMLInputElement | null>(null);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [logsTotal, setLogsTotal] = useState(0);
   const [logsRetentionDays, setLogsRetentionDays] = useState(14);
@@ -97,10 +108,14 @@ export function SettingsView({
   const loadHealth = useCallback(async () => {
     setCheckingHealth(true);
     try {
-      const [res, tgRes] = await Promise.all([
+      const [res, tgRes, gfRes] = await Promise.all([
         api.systemHealth(),
         api.telegramStatus().catch(() => null),
+        api.listGofileTokens().catch(() => null),
       ]);
+      if (gfRes?.ok) {
+        setGofileInfo(gfRes);
+      }
       setBunkr(res.bunkrHealth);
       setRepo(res.repoInfo);
       if (res.seedboxHealth) {
@@ -318,6 +333,53 @@ export function SettingsView({
       notify(err instanceof Error ? err.message : 'Failed to remove user', 'err');
     } finally {
       setTgBusy(null);
+    }
+  }
+
+  async function handleAddGofileToken(e: FormEvent) {
+    e.preventDefault();
+    const rawTok = newGfToken.trim();
+    if (rawTok.length < 12 || /\s/.test(rawTok)) {
+      setGfError('Enter a valid Gofile API token (from gofile.io → My Profile → API).');
+      gfTokenInputRef.current?.focus();
+      return;
+    }
+    setGfError(null);
+    setGfBusy('add');
+    try {
+      const res = await api.addGofileToken({
+        label: newGfLabel.trim() || undefined,
+        token: rawTok,
+      });
+      setGofileInfo((prev) =>
+        prev
+          ? { ...prev, tokens: [...prev.tokens, res.token] }
+          : { ok: true, envConfigured: true, envPreview: null, tokens: [res.token] },
+      );
+      setNewGfLabel('');
+      setNewGfToken('');
+      setShowGfToken(false);
+      notify(`Verified & added Gofile token "${res.token.label}"`, 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to verify Gofile token';
+      setGfError(msg);
+      gfTokenInputRef.current?.focus();
+      notify(msg, 'err');
+    } finally {
+      setGfBusy(null);
+    }
+  }
+
+  async function handleDeleteGofileToken(id: string, label: string) {
+    setGfBusy(`del-${id}`);
+    try {
+      await api.deleteGofileToken(id);
+      setGofileInfo((prev) => (prev ? { ...prev, tokens: prev.tokens.filter((t) => t.id !== id) } : prev));
+      notify(`Removed Gofile token "${label}"`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to remove Gofile token', 'err');
+    } finally {
+      setGfBusy(null);
     }
   }
 
@@ -1011,6 +1073,158 @@ export function SettingsView({
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Gofile Accounts */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 id="gofile-accounts-title" className="panel-title">
+            <KeyRound size={14} />
+            Gofile Accounts
+          </h2>
+          {gofileInfo ? (
+            <span className={`badge ${gofileInfo.envConfigured || gofileInfo.tokens.length > 0 ? 'green' : 'amber'}`}>
+              {(gofileInfo.envConfigured ? 1 : 0) + gofileInfo.tokens.length} active
+            </span>
+          ) : null}
+        </div>
+        <div className="panel-body stack-md">
+          <div className="stack-sm" style={{ gap: 5 }}>
+            <div className="out-file-row" style={{ padding: '6px 10px' }}>
+              <div className="row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-1)' }}>Primary Server Token</span>
+                <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                  {gofileInfo?.envPreview || (gofileInfo ? 'Not configured' : 'Loading…')}
+                </span>
+                <span className={`badge ${gofileInfo?.envConfigured ? 'green' : 'amber'}`}>
+                  {gofileInfo?.envConfigured ? 'primary · env' : 'unset'}
+                </span>
+              </div>
+              <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                Vercel &amp; GitHub Secret
+              </span>
+            </div>
+
+            {(gofileInfo?.tokens || []).map((t) => {
+              const tierLow = (t.tier || '').toLowerCase();
+              const tierCls = tierLow === 'premium' ? 'cyan' : tierLow === 'guest' ? 'amber' : 'green';
+              const tierLabel = tierLow === 'guest' ? 'guest · expires' : t.tier || 'verified';
+              return (
+                <div key={t.id} className="out-file-row" style={{ padding: '6px 10px' }}>
+                  <div className="row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-1)' }}>{t.label}</span>
+                    <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{t.preview}</span>
+                    {t.email ? (
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{t.email}</span>
+                    ) : null}
+                    <span className={`badge ${tierCls}`}>{tierLabel}</span>
+                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                      {fmtRelativeTime(t.addedAt)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-danger"
+                    disabled={gfBusy !== null}
+                    onClick={() => void handleDeleteGofileToken(t.id, t.label)}
+                    title={`Remove Gofile token "${t.label}"`}
+                  >
+                    {gfBusy === `del-${t.id}` ? <Loader2 size={10} className="spin" /> : <Trash2 size={10} />}
+                    Remove
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <form
+            aria-labelledby="gofile-accounts-title"
+            method="POST"
+            noValidate
+            onSubmit={(e) => void handleAddGofileToken(e)}
+            className="stack-sm"
+            style={{ paddingTop: 10, borderTop: '1px solid var(--border)' }}
+          >
+            <div className="form-grid-2">
+              <div className="field">
+                <label className="field-label" htmlFor="gf-label-input">
+                  Account Label
+                </label>
+                <input
+                  id="gf-label-input"
+                  name="label"
+                  type="text"
+                  className="input"
+                  maxLength={48}
+                  enterKeyHint="next"
+                  placeholder="e.g. Friend / Alt account"
+                  value={newGfLabel}
+                  onChange={(e) => setNewGfLabel(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="gf-token-input">
+                  Gofile API Token <span aria-hidden="true">*</span>
+                </label>
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    ref={gfTokenInputRef}
+                    id="gf-token-input"
+                    name="token"
+                    type={showGfToken ? 'text' : 'password'}
+                    className="input mono"
+                    style={{ flex: 1, minWidth: 0 }}
+                    required
+                    minLength={12}
+                    maxLength={128}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    enterKeyHint="done"
+                    aria-invalid={Boolean(gfError)}
+                    aria-describedby={gfError ? 'gf-token-error gf-token-help' : 'gf-token-help'}
+                    placeholder="Paste token from gofile.io → API"
+                    value={newGfToken}
+                    onChange={(e) => {
+                      setNewGfToken(e.target.value);
+                      if (gfError) setGfError(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-pressed={showGfToken}
+                    aria-label={showGfToken ? 'Hide Gofile API token' : 'Show Gofile API token'}
+                    onClick={() => setShowGfToken((v) => !v)}
+                  >
+                    {showGfToken ? <EyeOff size={13} /> : <Eye size={13} />}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {gfError ? (
+              <div id="gf-token-error" role="alert" className="mono" style={{ fontSize: 11.5, color: 'var(--rose)' }}>
+                {gfError}
+              </div>
+            ) : null}
+
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div id="gf-token-help" className="mono" style={{ fontSize: 11, color: 'var(--text-3)', flex: '1 1 320px' }}>
+                Extra tokens are encrypted in D1 and tried automatically on <code>*.gofile.io/download/…</code> links (useful when a friend copies download URLs from their own browser). Use a free registered Gofile account so tokens never expire.
+              </div>
+              <button
+                type="submit"
+                className="btn btn-sm btn-primary"
+                disabled={gfBusy === 'add'}
+              >
+                {gfBusy === 'add' ? <Loader2 size={12} className="spin" /> : <Plus size={12} />}
+                {gfBusy === 'add' ? 'Verifying…' : 'Verify & Add Token'}
+              </button>
+            </div>
+          </form>
         </div>
       </section>
 

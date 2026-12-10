@@ -338,6 +338,65 @@ async function listCustomPresets(env: Env): Promise<PresetDefinition[]> {
   }));
 }
 
+interface StoredGofileToken {
+  id: string;
+  label: string;
+  tokenEnc: string;
+  tokenHash: string;
+  preview: string;
+  email?: string | null;
+  tier?: string | null;
+  addedAt: string;
+}
+
+function maskGofileToken(tok: string): string {
+  const s = tok.trim();
+  if (s.length <= 8) return '••••••••';
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function isGofileUrl(raw: string): boolean {
+  try {
+    const h = new URL(String(raw || '').trim()).hostname.toLowerCase();
+    return h === 'gofile.io' || h.endsWith('.gofile.io');
+  } catch {
+    return false;
+  }
+}
+
+async function listStoredGofileTokens(env: Env): Promise<StoredGofileToken[]> {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'gofile_tokens'")
+    .first<{ value_json: string }>()
+    .catch(() => null);
+  const parsed = row ? safeJsonParse<unknown>(row.value_json, []) : [];
+  return Array.isArray(parsed) ? (parsed as StoredGofileToken[]) : [];
+}
+
+async function listGofileTokenPool(env: Env): Promise<string[]> {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const envTok = (env.GOFILE_TOKEN || '').trim();
+  if (envTok) {
+    seen.add(envTok);
+    out.push(envTok);
+  }
+  const stored = await listStoredGofileTokens(env);
+  for (const item of stored) {
+    if (!item?.tokenEnc) continue;
+    try {
+      const dec = await decryptPayloadAesGcm<{ token?: string }>(item.tokenEnc, env.PAYLOAD_SECRET);
+      const t = String(dec?.token || '').trim();
+      if (t && !seen.has(t)) {
+        seen.add(t);
+        out.push(t);
+      }
+    } catch {
+      /* ignore corrupted entry */
+    }
+  }
+  return out;
+}
+
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
@@ -724,6 +783,8 @@ async function retryJobsBatch(
 
   const appSettings = await getAppSettings(env);
   const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
+  const hasAnyGofile = toRetry.some((r) => isGofileUrl(String(r.source_url || '')));
+  const batchGofileTokens = hasAnyGofile ? await listGofileTokenPool(env) : [];
   const batchId = toRetry.length > 1 ? randomId('batch') : null;
   const ts = nowIso();
   const newIds: string[] = [];
@@ -882,6 +943,7 @@ async function retryJobsBatch(
         ...(batchTgRecipients ? { telegram_recipients: batchTgRecipients } : {}),
         bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
         ...(includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
+        ...(batchGofileTokens.length > 0 && isGofileUrl(String(orig.source_url || '')) ? { gofile_tokens: batchGofileTokens } : {}),
       },
       env.PAYLOAD_SECRET,
     );
@@ -2603,6 +2665,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
       const appSettings = await getAppSettings(env);
       const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
+      const hasGofile = urls.some(isGofileUrl);
+      const gofileTokens = hasGofile ? await listGofileTokenPool(env) : [];
       const [bunkrHealth, rawItems] = await Promise.all([
         body.skipHealthCheck ? Promise.resolve(null) : bunkrCheck(env),
         mapWithConcurrency(urls, 5, (u) =>
@@ -2611,6 +2675,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             userAgent: body.userAgent,
             cookie: body.cookie,
             sourceOverride: body.sourceOverride,
+            ...(hasGofile ? { gofileTokens } : {}),
           }),
         ),
       ]);
@@ -3104,6 +3169,8 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
 
       const appSettings = await getAppSettings(env);
       const runnerSeedbox = appSettings.seedboxEnabled !== false ? buildRunnerSeedboxPayload(env) : null;
+      const anyGofileInBatch = items.some((it) => isGofileUrl(String(it.url || '')));
+      const batchGofileTokens = anyGofileInBatch ? await listGofileTokenPool(env) : [];
       const config: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...(body.config || {}) };
       const delivery = config.delivery === 'telegram' || config.delivery === 'both' ? config.delivery : 'bunkr';
       let validatedTgRecipients: string[] | undefined;
@@ -3458,6 +3525,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
             delivery,
             tg_meta: itemConfig.tgMeta || null,
             ...(validatedTgRecipients ? { telegram_recipients: validatedTgRecipients } : {}),
+            ...(isGofileUrl(srcUrl) && batchGofileTokens.length > 0 ? { gofile_tokens: batchGofileTokens } : {}),
             bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
             ...(staged && runnerSeedbox
               ? {
@@ -4438,6 +4506,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
         )
         .run();
 
+      const retryGofileTokens = isGofileUrl(String(orig.source_url || '')) ? await listGofileTokenPool(env) : [];
       const enc = await encryptPayloadAesGcm(
         {
           job_id: newId,
@@ -4456,6 +4525,7 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
           delivery: retryDelivery,
           tg_meta: nextCfg.tgMeta || null,
           ...(validatedRetryRecs ? { telegram_recipients: validatedRetryRecs } : {}),
+          ...(retryGofileTokens.length > 0 ? { gofile_tokens: retryGofileTokens } : {}),
           bunkr_chunk_mb: appSettings.bunkrChunkMb || 50,
           ...(includeSeedbox && runnerSeedbox ? { seedbox: runnerSeedbox } : {}),
         },
@@ -4534,6 +4604,120 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     }
 
     // 11. Bunkr Proxy Endpoints
+    if (path === '/api/gofile/tokens' && request.method === 'GET') {
+      const envTok = (env.GOFILE_TOKEN || '').trim();
+      const stored = await listStoredGofileTokens(env);
+      return withCookie(
+        json({
+          ok: true,
+          envConfigured: Boolean(envTok),
+          envPreview: envTok ? maskGofileToken(envTok) : null,
+          tokens: stored.map((t) => ({
+            id: t.id,
+            label: t.label,
+            preview: t.preview,
+            email: t.email ?? null,
+            tier: t.tier ?? null,
+            addedAt: t.addedAt,
+          })),
+        }),
+        slidingCookie,
+      );
+    }
+
+    if (path === '/api/gofile/tokens' && request.method === 'POST') {
+      const body = await readJsonBody<{ label?: string; token?: string }>(request);
+      const rawTok = String(body.token || '').trim();
+      if (rawTok.length < 12 || rawTok.length > 128 || /\s/.test(rawTok)) {
+        return errorJson('Enter a valid Gofile API token.', 400);
+      }
+      const label = String(body.label || '').trim().slice(0, 48) || 'Gofile Account';
+      // Live-verify with Gofile so typos or expired guest tokens are caught immediately
+      const vRes = await fetch('https://api.gofile.io/accounts/getid', {
+        headers: {
+          Authorization: `Bearer ${rawTok}`,
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+        },
+      }).catch(() => null);
+      if (!vRes || !vRes.ok) {
+        return errorJson('Gofile rejected this token (invalid or expired). Copy a fresh token from gofile.io → API.', 400);
+      }
+      const vj = (await vRes.json().catch(() => ({}))) as {
+        status?: string;
+        data?: { id?: string; email?: string; tier?: string };
+      };
+      if (vj.status !== 'ok') {
+        return errorJson(`Gofile rejected this token (${vj.status || 'invalid'}).`, 400);
+      }
+      let acctEmail = vj.data?.email ? String(vj.data.email).slice(0, 120) : null;
+      let acctTier = vj.data?.tier ? String(vj.data.tier).slice(0, 32) : null;
+      if ((!acctEmail || !acctTier) && vj.data?.id) {
+        const infoRes = await fetch(`https://api.gofile.io/accounts/${encodeURIComponent(vj.data.id)}`, {
+          headers: {
+            Authorization: `Bearer ${rawTok}`,
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+          },
+        }).catch(() => null);
+        if (infoRes?.ok) {
+          const ij = (await infoRes.json().catch(() => ({}))) as {
+            status?: string;
+            data?: { email?: string; tier?: string };
+          };
+          if (ij.status === 'ok') {
+            if (ij.data?.email) acctEmail = String(ij.data.email).slice(0, 120);
+            if (ij.data?.tier) acctTier = String(ij.data.tier).slice(0, 32);
+          }
+        }
+      }
+
+      const existing = await listStoredGofileTokens(env);
+      if (existing.length >= 12) {
+        return errorJson('Maximum 12 extra Gofile tokens saved. Remove an old one first.', 400);
+      }
+      const tokHash = await sha256Hex(rawTok);
+      const envTok = (env.GOFILE_TOKEN || '').trim();
+      if ((envTok && envTok === rawTok) || existing.some((x) => x.tokenHash === tokHash)) {
+        return errorJson('This Gofile token is already saved.', 409);
+      }
+
+      const enc = await encryptPayloadAesGcm({ token: rawTok }, env.PAYLOAD_SECRET);
+      const entry: StoredGofileToken = {
+        id: randomId('gf'),
+        label,
+        tokenEnc: enc,
+        tokenHash: tokHash,
+        preview: maskGofileToken(rawTok),
+        email: acctEmail,
+        tier: acctTier,
+        addedAt: nowIso(),
+      };
+      await saveSettingKey(env, 'gofile_tokens', [...existing, entry]);
+      return withCookie(
+        json({
+          ok: true,
+          token: {
+            id: entry.id,
+            label: entry.label,
+            preview: entry.preview,
+            email: entry.email,
+            tier: entry.tier,
+            addedAt: entry.addedAt,
+          },
+        }),
+        slidingCookie,
+      );
+    }
+
+    const mGfTok = path.match(/^\/api\/gofile\/tokens\/([A-Za-z0-9_-]+)$/);
+    if (mGfTok && request.method === 'DELETE') {
+      const existing = await listStoredGofileTokens(env);
+      const next = existing.filter((t) => t.id !== mGfTok[1]);
+      await saveSettingKey(env, 'gofile_tokens', next);
+      return withCookie(json({ ok: true }), slidingCookie);
+    }
+
     if (path === '/api/bunkr/health' && request.method === 'GET') {
       return withCookie(json({ ok: true, health: await bunkrCheck(env) }), slidingCookie);
     }

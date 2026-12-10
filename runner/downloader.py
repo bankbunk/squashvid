@@ -203,6 +203,36 @@ def _collect_files(directory: str) -> list[str]:
     return out
 
 
+_EXTRA_GOFILE_TOKENS: list[str] = []
+_GOFILE_WINNER_CACHE: dict[str, str] = {}
+
+
+def set_extra_gofile_tokens(tokens: list[str] | None) -> None:
+    global _EXTRA_GOFILE_TOKENS
+    seen: set[str] = set()
+    clean: list[str] = []
+    for raw in tokens or []:
+        t = str(raw or "").strip()
+        if len(t) >= 8 and t not in seen:
+            seen.add(t)
+            clean.append(t)
+    _EXTRA_GOFILE_TOKENS = clean
+
+
+def _get_gofile_token_pool() -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    env_tok = (os.environ.get("GOFILE_TOKEN") or "").strip()
+    if len(env_tok) >= 8:
+        seen.add(env_tok)
+        out.append(env_tok)
+    for t in _EXTRA_GOFILE_TOKENS:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
 def _is_gofile_download_url(url: str) -> bool:
     parsed = urllib.parse.urlparse(url.strip())
     host = (parsed.hostname or "").lower()
@@ -210,15 +240,51 @@ def _is_gofile_download_url(url: str) -> bool:
     return (host == "gofile.io" or host.endswith(".gofile.io")) and path.startswith("/download/")
 
 
-def _apply_gofile_auth(url: str, headers: dict[str, str]) -> dict[str, str]:
-    """Attach configured GOFILE_TOKEN cookie & Referer for official Gofile download URLs."""
+def _pick_working_gofile_token(url: str, headers: dict[str, str], strict: bool = False) -> str | None:
+    if url in _GOFILE_WINNER_CACHE:
+        return _GOFILE_WINNER_CACHE[url]
+    pool = _get_gofile_token_pool()
+    if not pool:
+        return None
+    if len(pool) == 1 and not strict:
+        return pool[0]
+    base_cookie = re.sub(r"(^|;\s*)accountToken=[^;]*", "", headers.get("Cookie", ""), flags=re.I).strip("; ")
+    rejected = 0
+    for tok in pool:
+        probe_h = dict(headers)
+        probe_h["Cookie"] = f"{base_cookie}; accountToken={tok}" if base_cookie else f"accountToken={tok}"
+        probe_h.setdefault("Referer", "https://gofile.io/")
+        probe_h["Range"] = "bytes=0-0"
+        try:
+            r = requests.get(url, headers=probe_h, allow_redirects=True, timeout=12, stream=True)
+            ct = (r.headers.get("Content-Type") or "").lower()
+            st = r.status_code
+            r.close()
+            if st in (200, 206) and "text/html" not in ct:
+                _GOFILE_WINNER_CACHE[url] = tok
+                return tok
+            if st in (401, 403, 404, 410) or "text/html" in ct:
+                rejected += 1
+        except Exception:
+            continue
+    if strict and rejected == len(pool):
+        raise RuntimeError(
+            f"Gofile rejected all {len(pool)} configured account token(s) for this link (it may belong to a different "
+            "Gofile browser account or expired). Sign into a saved Gofile account in your browser or add that account's "
+            "API token in Settings -> Gofile Accounts."
+        )
+    return pool[0]
+
+
+def _apply_gofile_auth(url: str, headers: dict[str, str], strict: bool = False) -> dict[str, str]:
+    """Attach winning Gofile accountToken cookie & Referer for official Gofile download URLs."""
     if not _is_gofile_download_url(url):
         return headers
-    token = (os.environ.get("GOFILE_TOKEN") or "").strip()
     out = dict(headers)
-    if token:
-        cur_cookie = out.get("Cookie", "")
-        if not re.search(r"(^|;\s*)accountToken=", cur_cookie, re.I):
+    cur_cookie = out.get("Cookie", "")
+    if not re.search(r"(^|;\s*)accountToken=", cur_cookie, re.I):
+        token = _pick_working_gofile_token(url, out, strict=strict)
+        if token:
             out["Cookie"] = f"{cur_cookie}; accountToken={token}" if cur_cookie else f"accountToken={token}"
     if "Referer" not in out:
         out["Referer"] = "https://gofile.io/"
@@ -356,28 +422,40 @@ def _resolve_gofile(url: str, selected_files: str | None = None) -> tuple[list[t
     if not m:
         raise RuntimeError("Invalid Gofile folder URL format (expected gofile.io/d/<code>)")
     content_id = m.group(1)
-    token = (os.environ.get("GOFILE_TOKEN") or "").strip()
-    if not token:
+    pool = _get_gofile_token_pool()
+    if not pool:
         raise RuntimeError(
             "Gofile /d/ folder API requires a Premium GOFILE_TOKEN; "
             "paste direct *.gofile.io/download/... file link(s) instead."
         )
     sess = requests.Session()
     sess.headers.update({"User-Agent": DEFAULT_UA})
-    r = sess.get(
-        f"https://api.gofile.io/contents/{content_id}",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=25,
-    )
-    data = r.json() if r.headers.get("Content-Type", "").lower().startswith("application/json") else {}
-    status = data.get("status")
-    if status == "error-notPremium" or r.status_code == 401:
+    data: dict[str, Any] = {}
+    status = None
+    last_code = 401
+    win_token = pool[0]
+    for tok in pool:
+        r = sess.get(
+            f"https://api.gofile.io/contents/{content_id}",
+            headers={"Authorization": f"Bearer {tok}"},
+            timeout=25,
+        )
+        last_code = r.status_code
+        data = r.json() if r.headers.get("Content-Type", "").lower().startswith("application/json") else {}
+        status = data.get("status")
+        if status == "ok":
+            win_token = tok
+            break
+        if status == "error-notFound" or r.status_code == 404:
+            raise RuntimeError("Gofile folder not found or expired")
+    if status == "error-notPremium" or last_code == 401:
         raise RuntimeError(
             "Gofile /d/ folder listing requires a Premium plan (error-notPremium). "
             "Paste direct *.gofile.io/download/... file link(s) instead."
         )
     if status != "ok":
-        raise RuntimeError(f"Gofile returned status: {status or f'HTTP {r.status_code}'}")
+        raise RuntimeError(f"Gofile returned status: {status or f'HTTP {last_code}'}")
+    token = win_token
     children = (data.get("data") or {}).get("children") or {}
     wanted = _expand_index_set(selected_files) if selected_files and selected_files != "all" else None
     wanted_ids = set(s.strip() for s in selected_files.split(",")) if selected_files and selected_files != "all" else None
@@ -1372,8 +1450,8 @@ def download_source(
 
     else:
         # Direct or archive; attach official GOFILE_TOKEN automatically for *.gofile.io/download/...
-        dl_headers = _apply_gofile_auth(url, headers)
         is_gf = _is_gofile_download_url(url)
+        dl_headers = _apply_gofile_auth(url, headers, strict=is_gf)
         aria_kw = {"max_conn": 4, "conn_timeout": 30, "max_tries": 3} if is_gf else {}
         # If HTML page is returned on auto-detected direct URL, retry with yt-dlp!
         try:

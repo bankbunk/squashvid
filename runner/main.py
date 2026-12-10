@@ -30,6 +30,7 @@ from downloader import (
     probe_remote_size,
     resolve_bunkr_file,
     resolve_torrent_metadata,
+    set_extra_gofile_tokens,
 )
 from encoder import encode_video, enforce_size_limit, estimate_via_sample, probe_media
 from preview import generate_video_collage
@@ -599,6 +600,11 @@ def run_compress(job_id: str, client: WebhookClient) -> int:
 
         # Mask sensitive inputs from logs (safe on public repos)
         mask_value(os.environ.get("GOFILE_TOKEN"))
+        raw_gf_tokens = payload.get("gofile_tokens")
+        extra_gf_tokens = [str(t).strip() for t in raw_gf_tokens if str(t or "").strip()] if isinstance(raw_gf_tokens, list) else []
+        for _gt in extra_gf_tokens:
+            mask_value(_gt)
+        set_extra_gofile_tokens(extra_gf_tokens)
         get_telegram_env()  # masks TG_API_ID, TG_API_HASH, TG_BOT_TOKEN, TG_OWNER_ID
         mask_url(url)
         mask_value(cookies_text)
