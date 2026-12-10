@@ -238,18 +238,12 @@ progress.stage-progress::-moz-progress-bar{background:var(--cyan);border-radius:
 progress.stage-progress:indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite linear}
 progress.stage-progress:dir(rtl):indeterminate{--stage-anim:stage-indet var(--stage-indet-dur) infinite linear reverse}
 @keyframes stage-indet{from,to{inline-size:28%;margin-right:auto}from{translate:-100%}to{translate:100cqi}}
-.job-card{background:var(--bg-panel);border:1px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;display:flex;flex-direction:column;gap:10px;transition:border-color var(--t-fast),background var(--t-fast),box-shadow var(--t-fast)}
-.job-card:hover{border-color:var(--border-strong)}
+.job-card{background:var(--bg-panel);border:1px solid var(--border);border-radius:var(--radius-md);padding:14px 16px;display:flex;flex-direction:column;gap:10px}
 .job-card.is-active{background:linear-gradient(90deg,rgba(56,189,248,0.09) 0%,rgba(56,189,248,0.02) 28%,#121722 65%);border-color:rgba(56,189,248,0.28);border-left:3px solid var(--cyan);box-shadow:0 6px 22px rgba(0,0,0,0.45)}
-.job-card.is-active:hover{border-color:rgba(56,189,248,0.44);border-left-color:var(--cyan)}
 .job-card.is-waiting{background:linear-gradient(90deg,rgba(245,158,11,0.085) 0%,rgba(245,158,11,0.018) 28%,#12151e 65%);border-color:rgba(245,158,11,0.26);border-left:3px solid var(--amber);box-shadow:0 4px 18px rgba(0,0,0,0.38)}
-.job-card.is-waiting:hover{border-color:rgba(245,158,11,0.42);border-left-color:var(--amber)}
-.job-card.is-completed{background:linear-gradient(90deg,rgba(16,185,129,0.055) 0%,rgba(16,185,129,0.01) 24%,#0c0f14 55%);border-color:rgba(16,185,129,0.16);border-left:3px solid rgba(16,185,129,0.65)}
-.job-card.is-completed:hover{border-color:rgba(16,185,129,0.32);border-left-color:var(--accent)}
+.job-card.is-completed{background:linear-gradient(90deg,rgba(16,185,129,0.055) 0%,rgba(16,185,129,0.01) 24%,#0c0f14 55%);border-color:rgba(16,185,129,0.28);border-left:3px solid var(--accent)}
 .job-card.is-failed{background:linear-gradient(90deg,rgba(244,63,94,0.09) 0%,rgba(244,63,94,0.016) 28%,#131117 62%);border-color:rgba(244,63,94,0.28);border-left:3px solid var(--rose)}
-.job-card.is-failed:hover{border-color:rgba(244,63,94,0.44);border-left-color:var(--rose)}
 .job-card.is-cancelled{background:#0b0d12;border-color:rgba(255,255,255,0.06);border-left:3px solid var(--text-3);opacity:0.82}
-.job-card.is-cancelled:hover{opacity:1;border-color:var(--border-strong);border-left-color:var(--text-3)}
 .job-card.is-selected{border-color:rgba(56,189,248,0.68);border-left-color:var(--cyan);background:linear-gradient(90deg,rgba(56,189,248,0.14) 0%,rgba(56,189,248,0.04) 40%,#131a26 100%)}
 @keyframes job-card-enter{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}
 @keyframes job-card-flash{0%{box-shadow:inset 0 0 0 1px rgba(56,189,248,0.62),0 6px 24px rgba(56,189,248,0.14)}100%{box-shadow:inset 0 0 0 0 rgba(56,189,248,0),0 6px 22px rgba(0,0,0,0.45)}}
