@@ -3,6 +3,9 @@ import { createD1RestDatabase } from './d1-rest.ts';
 import type { AppContext, Env } from './env.ts';
 
 declare const process: { env: Record<string, string | undefined> };
+declare const __SQUASH_BUILD_ID__: string | undefined;
+
+const SQUASH_BUILD_ID = typeof __SQUASH_BUILD_ID__ === 'string' && __SQUASH_BUILD_ID__ !== 'dev' ? __SQUASH_BUILD_ID__ : '';
 
 const VERCEL_CTX_SYMBOL = Symbol.for('@vercel/request-context');
 
@@ -52,6 +55,8 @@ function getEnv(): Env {
     TG_WEBHOOK_SECRET: (e.TG_WEBHOOK_SECRET || '').trim() || undefined,
     APP_BASE_URL: (e.APP_BASE_URL || '').trim() || undefined,
     EDGE_WORKER_URL: (e.EDGE_WORKER_URL || '').trim() || undefined,
+    MEDIA_GITHUB_REPO: (e.MEDIA_GITHUB_REPO || '').trim() || undefined,
+    MEDIA_GITHUB_TOKEN: (e.MEDIA_GITHUB_TOKEN || '').trim() || undefined,
     PAYLOAD_SECRET: (e.PAYLOAD_SECRET || '').trim(),
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || '').trim(),
     SESSION_SECRET: (e.SESSION_SECRET || '').trim(),
@@ -134,6 +139,16 @@ export default {
         Promise.allSettled(bgTasks),
         new Promise((r) => setTimeout(r, 12_000)),
       ]);
+    }
+
+    if (SQUASH_BUILD_ID) {
+      const headers = new Headers(response.headers);
+      headers.set('X-Squash-Build', SQUASH_BUILD_ID);
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
     }
 
     return response;

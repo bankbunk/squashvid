@@ -13383,6 +13383,7 @@ function createD1RestDatabase(cfg) {
 }
 
 // functions/_lib/vercel-entry.ts
+var SQUASH_BUILD_ID = true ? "d23dad2d591d" : "";
 var VERCEL_CTX_SYMBOL = Symbol.for("@vercel/request-context");
 function getVercelWaitUntil() {
   const holder = globalThis[VERCEL_CTX_SYMBOL];
@@ -13421,6 +13422,8 @@ function getEnv() {
     TG_WEBHOOK_SECRET: (e.TG_WEBHOOK_SECRET || "").trim() || void 0,
     APP_BASE_URL: (e.APP_BASE_URL || "").trim() || void 0,
     EDGE_WORKER_URL: (e.EDGE_WORKER_URL || "").trim() || void 0,
+    MEDIA_GITHUB_REPO: (e.MEDIA_GITHUB_REPO || "").trim() || void 0,
+    MEDIA_GITHUB_TOKEN: (e.MEDIA_GITHUB_TOKEN || "").trim() || void 0,
     PAYLOAD_SECRET: (e.PAYLOAD_SECRET || "").trim(),
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || "").trim(),
     SESSION_SECRET: (e.SESSION_SECRET || "").trim(),
@@ -13499,6 +13502,15 @@ var vercel_entry_default = {
         Promise.allSettled(bgTasks),
         new Promise((r) => setTimeout(r, 12e3))
       ]);
+    }
+    if (SQUASH_BUILD_ID) {
+      const headers = new Headers(response.headers);
+      headers.set("X-Squash-Build", SQUASH_BUILD_ID);
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers
+      });
     }
     return response;
   }

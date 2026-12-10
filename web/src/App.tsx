@@ -27,7 +27,17 @@ import type {
   TelegramRecipientOption,
   ToastLevel,
 } from '@shared/types.ts';
-import { api, ApiError, VERIFY_NEEDED_EVENT, VERIFY_OK_EVENT, type BunkrHealth, type RepoInfo } from './lib/api.ts';
+import {
+  api,
+  ApiError,
+  getClientBuildId,
+  NEW_BUILD_EVENT,
+  reportObservedBuildId,
+  VERIFY_NEEDED_EVENT,
+  VERIFY_OK_EVENT,
+  type BunkrHealth,
+  type RepoInfo,
+} from './lib/api.ts';
 import { fmtBytes } from './lib/format.ts';
 import { LoginView } from './components/LoginView.tsx';
 import { ComposerView } from './components/ComposerView.tsx';
@@ -41,7 +51,31 @@ type NavPage = 'new' | 'jobs' | 'vault' | 'settings';
 
 const VALID_PAGES = new Set<NavPage>(['new', 'jobs', 'vault', 'settings']);
 const TAB_STORAGE_KEY = 'squash_active_tab';
+const RESTORE_FILTER_KEY = 'squash_restore_filter';
+const RELOADED_BUILD_KEY = 'squash_auto_reloaded_build';
 const MIN_SPLASH_MS = 3000;
+
+function readInitialStatusFilter(): string {
+  if (typeof window === 'undefined') return 'all';
+  try {
+    const raw = window.sessionStorage.getItem(RESTORE_FILTER_KEY);
+    if (!raw) return 'all';
+    window.sessionStorage.removeItem(RESTORE_FILTER_KEY);
+    const parsed = JSON.parse(raw) as { filter?: string; at?: number };
+    if (
+      parsed &&
+      typeof parsed.filter === 'string' &&
+      ['all', 'active', 'completed', 'failed'].includes(parsed.filter) &&
+      typeof parsed.at === 'number' &&
+      Date.now() - parsed.at < 30_000
+    ) {
+      return parsed.filter;
+    }
+  } catch {
+    /* ignore */
+  }
+  return 'all';
+}
 
 function normalizePage(raw: string | null | undefined): NavPage | null {
   if (!raw) return null;
@@ -141,8 +175,9 @@ export function App() {
   const [recheckingBunkr, setRecheckingBunkr] = useState(false);
   const [recheckingSeedbox, setRecheckingSeedbox] = useState(false);
   const [jobsHydrated, setJobsHydrated] = useState(false);
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState(readInitialStatusFilter);
   const [searchQuery, setSearchQuery] = useState('');
+  const [pendingUpdateBuild, setPendingUpdateBuild] = useState<string | null>(null);
   const [prefillUrl, setPrefillUrl] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [liveAnnounce, setLiveAnnounce] = useState('');
@@ -158,6 +193,9 @@ export function App() {
   const consecutivePollErrorsRef = useRef(0);
   const wakingDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const justAddedClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reloadingForUpdateRef = useRef(false);
+  const pendingUpdateBuildRef = useRef<string | null>(null);
+  pendingUpdateBuildRef.current = pendingUpdateBuild;
   const justAddedFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const batchFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skipNextTabWakeRef = useRef(false);
@@ -534,6 +572,115 @@ export function App() {
     return () => clearInterval(t);
   }, [authState, hasLiveWork, verifyNeeded, isOnline, loadJobs]);
 
+  // Listen for newer deployed frontend build IDs reported via X-Squash-Build header or /version.json
+  useEffect(() => {
+    const onNewBuild = (ev: Event) => {
+      const nextBuild = String((ev as CustomEvent<{ buildId?: string }>).detail?.buildId || '').trim();
+      const localBuild = getClientBuildId();
+      if (!nextBuild || !localBuild || nextBuild === localBuild) return;
+      try {
+        if (window.sessionStorage.getItem(RELOADED_BUILD_KEY) === nextBuild) return;
+      } catch {
+        /* ignore */
+      }
+      setPendingUpdateBuild((prev) => (prev === nextBuild ? prev : nextBuild));
+    };
+    window.addEventListener(NEW_BUILD_EVENT, onNewBuild);
+    return () => window.removeEventListener(NEW_BUILD_EVENT, onNewBuild);
+  }, []);
+
+  const canSafeAutoReload = useCallback((): boolean => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    if (!navigator.onLine) return false;
+    // Never interrupt work on New Job (Composer) or Settings
+    if (page !== 'jobs' && page !== 'vault') return false;
+    // Never close an open PreviewLightbox, Modal, or overflow menu popover
+    if (document.querySelector('dialog[open]')) return false;
+    try {
+      if (document.querySelector('[popover]:popover-open')) return false;
+    } catch {
+      /* ignore */
+    }
+    // Never wipe active search text, focused input, or bulk selections
+    if (searchQuery.trim().length > 0) return false;
+    const activeTag = document.activeElement?.tagName || '';
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return false;
+    if (document.querySelector('.job-select-chk:checked')) return false;
+    return true;
+  }, [page, searchQuery]);
+
+  const performVersionReload = useCallback(
+    async (targetBuild: string, opts?: { manual?: boolean }) => {
+      if (reloadingForUpdateRef.current) return;
+      if (!navigator.onLine) return;
+      if (!opts?.manual && !canSafeAutoReload()) return;
+      try {
+        if (!opts?.manual && window.sessionStorage.getItem(RELOADED_BUILD_KEY) === targetBuild) return;
+      } catch {
+        /* ignore */
+      }
+      reloadingForUpdateRef.current = true;
+      try {
+        // Verify edge actually serves the new index.html before reloading (prevents any stale-cache loop)
+        if (!opts?.manual) {
+          const r = await fetch(`/?_v=${encodeURIComponent(targetBuild)}`, { cache: 'no-store' });
+          if (!r.ok) {
+            reloadingForUpdateRef.current = false;
+            return;
+          }
+          const html = await r.text();
+          if (!html.includes(`content="${targetBuild}"`)) {
+            reloadingForUpdateRef.current = false;
+            return;
+          }
+        }
+        try {
+          window.sessionStorage.setItem(RELOADED_BUILD_KEY, targetBuild);
+          window.sessionStorage.setItem(
+            RESTORE_FILTER_KEY,
+            JSON.stringify({ filter: statusFilter, at: Date.now() }),
+          );
+        } catch {
+          /* ignore */
+        }
+        window.location.reload();
+      } catch {
+        reloadingForUpdateRef.current = false;
+      }
+    },
+    [canSafeAutoReload, statusFilter],
+  );
+
+  // Auto-apply pending update after 5s of user idle when safely viewing Jobs or Vault
+  useEffect(() => {
+    if (!pendingUpdateBuild) return;
+    if (page !== 'jobs' && page !== 'vault') return;
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (!document.hidden && pendingUpdateBuildRef.current === pendingUpdateBuild) {
+          void performVersionReload(pendingUpdateBuild);
+        }
+      }, 5000);
+    };
+
+    armIdleTimer();
+    const bump = () => armIdleTimer();
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+    window.addEventListener('wheel', bump, { passive: true });
+    window.addEventListener('touchstart', bump, { passive: true });
+    return () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+      window.removeEventListener('wheel', bump);
+      window.removeEventListener('touchstart', bump);
+    };
+  }, [pendingUpdateBuild, page, performVersionReload]);
+
   // Always-on tab visibility & browser online/offline listeners while authenticated
   useEffect(() => {
     if (authState !== 'authed') return;
@@ -544,6 +691,25 @@ export function App() {
       }
       const hiddenDur = hiddenAtRef.current ? Date.now() - hiddenAtRef.current : 0;
       hiddenAtRef.current = null;
+      // If a newer deploy is already known and user is safely on Jobs/Vault, update immediately on tab return!
+      if (pendingUpdateBuildRef.current && canSafeAutoReload()) {
+        void performVersionReload(pendingUpdateBuildRef.current);
+        return;
+      }
+      // Fallback version check when returning after >=30s away (covers idle tabs with 0 active polls)
+      if (hiddenDur >= 30_000 && getClientBuildId()) {
+        void fetch(`/version.json?t=${Date.now()}`, { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d: { build?: string } | null) => {
+            if (d?.build) {
+              reportObservedBuildId(d.build);
+              if (d.build !== getClientBuildId() && canSafeAutoReload()) {
+                void performVersionReload(d.build);
+              }
+            }
+          })
+          .catch(() => {});
+      }
       if (page === 'jobs') {
         void triggerWakeupSync({
           force: hiddenDur >= 15_000 && hasLiveWork,
@@ -566,7 +732,7 @@ export function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [authState, page, hasLiveWork, triggerWakeupSync]);
+  }, [authState, page, hasLiveWork, triggerWakeupSync, canSafeAutoReload, performVersionReload]);
 
   // Trigger wake-up sync when switching into Jobs tab with stale data (e.g., returned on New Job then clicked Jobs)
   useEffect(() => {
@@ -898,6 +1064,16 @@ export function App() {
           </nav>
 
           <div className="topbar-meta">
+            {pendingUpdateBuild ? (
+              <button
+                type="button"
+                className="status-pill status-pill-btn status-pill-update"
+                onClick={() => void performVersionReload(pendingUpdateBuild, { manual: true })}
+                title="A newer version of Squash is live — click to reload now"
+              >
+                <RefreshCw size={10} /> update
+              </button>
+            ) : null}
             <button
               type="button"
               className="status-pill status-pill-btn hide-sm"

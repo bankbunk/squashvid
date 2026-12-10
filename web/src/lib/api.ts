@@ -34,6 +34,27 @@ export class ApiError extends Error {
 
 export const VERIFY_NEEDED_EVENT = 'squash:verify-needed';
 export const VERIFY_OK_EVENT = 'squash:verify-ok';
+export const NEW_BUILD_EVENT = 'squash:new-build';
+
+let cachedClientBuildId: string | null | undefined;
+export function getClientBuildId(): string | null {
+  if (cachedClientBuildId !== undefined) return cachedClientBuildId;
+  if (typeof document === 'undefined') return null;
+  const val = document.querySelector('meta[name="squash-build"]')?.getAttribute('content')?.trim() || '';
+  cachedClientBuildId = val && val !== 'dev' ? val : null;
+  return cachedClientBuildId;
+}
+
+let lastNotifiedBuildId: string | null = null;
+export function reportObservedBuildId(serverBuildId: string | null | undefined): void {
+  const srv = (serverBuildId || '').trim();
+  const local = getClientBuildId();
+  if (!srv || !local || srv === 'dev' || srv === local || srv === lastNotifiedBuildId) return;
+  lastNotifiedBuildId = srv;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(NEW_BUILD_EVENT, { detail: { buildId: srv } }));
+  }
+}
 
 async function req<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -72,6 +93,8 @@ async function req<T>(url: string, init?: RequestInit, timeoutMs?: number): Prom
   } finally {
     if (timer) clearTimeout(timer);
   }
+  const srvBuild = res.headers.get('X-Squash-Build');
+  if (srvBuild) reportObservedBuildId(srvBuild);
   const ctype = (res.headers.get('content-type') || '').toLowerCase();
   const mitigated = (res.headers.get('x-vercel-mitigated') || '').toLowerCase();
   const rawText = await res.text();
