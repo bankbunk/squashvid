@@ -322,10 +322,10 @@ export function App() {
       if (!opts?.silent) setJobsLoading(true);
       if (opts?.wakeup) {
         if (wakingDelayTimerRef.current) clearTimeout(wakingDelayTimerRef.current);
-        // Delay 250ms before showing heartbeat / dimming so fast loads never flicker
+        // Delay 350ms before showing dimming / syncing hint so fast snapshots never flicker
         wakingDelayTimerRef.current = setTimeout(() => {
           if (jobsReqSeqRef.current === reqSeq) setWakingSync(true);
-        }, 250);
+        }, 350);
       }
 
       try {
@@ -500,20 +500,22 @@ export function App() {
   );
   const hasLiveWork = stats.activeJobs > 0 || hasActiveRelay;
 
-  // Two-phase wake-up sync: fast D1 snapshot first (~200ms) so progress bars update immediately,
+  // Two-phase wake-up sync: fast D1 snapshot first so progress bars update immediately,
   // followed quietly by GitHub/Seedbox reconciliation when active jobs or relays exist.
+  // Only show visual "syncing..." dimming when data is genuinely stale (>=60s) or after offline reconnect.
   const triggerWakeupSync = useCallback(
-    async (opts?: { force?: boolean }) => {
+    async (opts?: { force?: boolean; showIndicator?: boolean }) => {
       if (authState !== 'authed' || verifyNeeded) return;
       const staleMs = Date.now() - lastJobsFetchedAtRef.current;
       if (hasLiveWork) {
-        if (!opts?.force && staleMs < 12_000) return;
-        const ok = await loadJobs({ silent: true, fast: true, wakeup: true, supersede: true });
+        if (!opts?.force && staleMs < 15_000) return;
+        const shouldShowSync = Boolean(opts?.showIndicator || staleMs >= 60_000);
+        const ok = await loadJobs({ silent: true, fast: true, wakeup: shouldShowSync, supersede: true });
         if (ok && !document.hidden) {
           void loadJobs({ silent: true, reconcile: true });
         }
       } else if (opts?.force || staleMs >= 30_000) {
-        // Silent check (no heartbeat/dimming) so Telegram-started jobs appear automatically
+        // Silent check (no dimming) so Telegram-started jobs appear automatically
         void loadJobs({ silent: true, fast: true });
       }
     },
@@ -543,12 +545,15 @@ export function App() {
       const hiddenDur = hiddenAtRef.current ? Date.now() - hiddenAtRef.current : 0;
       hiddenAtRef.current = null;
       if (page === 'jobs') {
-        void triggerWakeupSync({ force: hiddenDur >= 10_000 && hasLiveWork });
+        void triggerWakeupSync({
+          force: hiddenDur >= 15_000 && hasLiveWork,
+          showIndicator: hiddenDur >= 60_000,
+        });
       }
     };
     const onOnline = () => {
       setIsOnline(true);
-      void triggerWakeupSync({ force: true });
+      void triggerWakeupSync({ force: true, showIndicator: true });
     };
     const onOffline = () => {
       setIsOnline(false);

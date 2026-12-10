@@ -1686,7 +1686,7 @@ export function JobsView({
                       />
                     )}
                     <div
-                      className={wakingSync ? 'row-between mono job-live-syncing' : 'row-between mono'}
+                      className={wakingSync && !deferredRetry ? 'row-between mono job-live-syncing' : 'row-between mono'}
                       style={{ fontSize: 11.5, color: 'var(--text-2)', flexWrap: 'wrap', gap: 8 }}
                     >
                       <span>
@@ -1698,7 +1698,7 @@ export function JobsView({
                         ) : (
                           stageText
                         )}
-                        {wakingSync ? (
+                        {wakingSync && !deferredRetry ? (
                           <span style={{ color: 'var(--cyan)', marginLeft: 8 }}>· syncing…</span>
                         ) : staleMin >= 3 ? (
                           <span style={{ color: '#fbbf24', marginLeft: 8 }} title="No heartbeat received recently — click Refresh to sync with GitHub Actions">

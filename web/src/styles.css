@@ -227,8 +227,7 @@ input[type='checkbox'][switch]:focus-visible{outline:2px solid var(--accent-brig
 .stage-seg.active.is-det{background:#1f2532}
 .stage-seg-fill{display:block;height:100%;background:var(--cyan);transition:width 260ms linear}
 .stage-seg.active.is-indet{background:var(--cyan)}
-@media (prefers-reduced-motion: no-preference){.stage-seg.active.is-indet{animation:stage-seg-pulse 2s ease-in-out infinite}.stage-steps.is-standby .stage-seg.active.is-indet{animation:stage-seg-pulse 3s ease-in-out infinite}}
-@keyframes stage-seg-pulse{0%,100%{opacity:0.38}50%{opacity:1}}
+@media (prefers-reduced-motion: no-preference){.stage-seg.active.is-indet{animation:pulse-opacity 1.1s ease-in-out infinite}}
 .stage-steps.is-standby .stage-seg.active.is-indet{background:var(--amber)}
 .stage-steps.is-standby .stage-lbl.active{color:var(--amber-bright,var(--amber))}
 .stage-lbl{font-family:var(--font-mono);font-size:9.5px;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
