@@ -172,6 +172,7 @@ export function App() {
   const [justAddedIds, setJustAddedIds] = useState<Set<string>>(() => new Set());
   const [batchFlash, setBatchFlash] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [retryingSync, setRetryingSync] = useState(false);
   const [recheckingBunkr, setRecheckingBunkr] = useState(false);
   const [recheckingSeedbox, setRecheckingSeedbox] = useState(false);
   const [jobsHydrated, setJobsHydrated] = useState(false);
@@ -191,6 +192,13 @@ export function App() {
   const jobsAbortRef = useRef<AbortController | null>(null);
   const lastJobsFetchedAtRef = useRef(0);
   const consecutivePollErrorsRef = useRef(0);
+  const jobsSyncErrorRef = useRef<string | null>(null);
+  jobsSyncErrorRef.current = jobsSyncError;
+  const syncStatusRef = useRef<'synced' | 'saving' | 'error'>(syncStatus);
+  syncStatusRef.current = syncStatus;
+  const retryingSyncRef = useRef(false);
+  const lastErrorRetryAtRef = useRef(0);
+  const errorRetryAttemptRef = useRef(0);
   const wakingDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const justAddedClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reloadingForUpdateRef = useRef(false);
@@ -367,20 +375,42 @@ export function App() {
       }
 
       try {
-        const res = await api.listJobs({
-          status: statusFilter,
-          q: searchQuery,
-          reconcile: opts?.fast ? false : (opts?.reconcile ?? true),
-          fast: opts?.fast,
-          signal: ctrl?.signal,
-          timeoutMs: opts?.fast ? 12_000 : 18_000,
-        });
+        const fetchOnce = () =>
+          api.listJobs({
+            status: statusFilter,
+            q: searchQuery,
+            reconcile: opts?.fast ? false : (opts?.reconcile ?? true),
+            fast: opts?.fast,
+            signal: ctrl?.signal,
+            timeoutMs: opts?.fast ? 12_000 : 18_000,
+          });
+        let res;
+        try {
+          res = await fetchOnce();
+        } catch (firstErr) {
+          const isAbort = firstErr instanceof DOMException && firstErr.name === 'AbortError' && ctrl?.signal.aborted;
+          const isAuthOrChallenge =
+            firstErr instanceof ApiError && (firstErr.isChallenge || firstErr.status === 401);
+          const isRetryableTransient =
+            !isAbort &&
+            !isAuthOrChallenge &&
+            (firstErr instanceof TypeError ||
+              (firstErr instanceof ApiError &&
+                (firstErr.status === 408 || firstErr.status === 502 || firstErr.status === 503 || firstErr.status === 504)));
+          if (!isRetryableTransient || jobsReqSeqRef.current !== reqSeq) throw firstErr;
+          // Single quick retry absorbs dropped idle HTTP/2 sockets after PC sleep / tab wake / proxy hiccups
+          await new Promise((r) => setTimeout(r, 450));
+          if (jobsReqSeqRef.current !== reqSeq || ctrl?.signal.aborted) return false;
+          res = await fetchOnce();
+        }
         if (jobsReqSeqRef.current !== reqSeq) return false;
 
         const nowMs = Date.now();
         lastJobsFetchedAtRef.current = nowMs;
         setLastJobsFetchedAt(nowMs);
+        setIsOnline(true);
         consecutivePollErrorsRef.current = 0;
+        errorRetryAttemptRef.current = 0;
         setJobsSyncError(null);
         setJobs(res.jobs);
         setStats(res.stats);
@@ -463,6 +493,10 @@ export function App() {
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthState('anon');
+      } else if (err instanceof ApiError && err.isChallenge) {
+        setVerifyNeeded(true);
+      } else {
+        setSyncStatus('error');
       }
     } finally {
       setBootstrapHydrated(true);
@@ -542,6 +576,52 @@ export function App() {
       (j.config.bunkrTransfer.status === 'queued' || j.config.bunkrTransfer.status === 'running'),
   );
   const hasLiveWork = stats.activeJobs > 0 || hasActiveRelay || hasActiveBunkrTransfer;
+
+  const handleRetrySync = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (retryingSyncRef.current) return;
+      retryingSyncRef.current = true;
+      setRetryingSync(true);
+      const hadError = Boolean(jobsSyncErrorRef.current || syncStatusRef.current === 'error' || !isOnline);
+      try {
+        if (!bootstrappedRef.current) {
+          await loadBootstrap();
+          if (bootstrappedRef.current && hadError && !opts?.silent) {
+            notify('Reconnected — synced', 'ok');
+          }
+          return;
+        }
+        if (syncStatusRef.current === 'error') {
+          setSyncStatus('saving');
+          try {
+            await api.saveComposerState(composerState);
+            setSyncStatus('synced');
+          } catch {
+            setSyncStatus('error');
+          }
+        }
+        // Phase 1: fast D1 snapshot proves API reachability & clears "api err" in ~150ms without waiting on Bunkr/Seedbox/GitHub
+        const fastOk = await loadJobs({
+          silent: true,
+          fast: true,
+          supersede: true,
+        });
+        if (fastOk) {
+          if (hadError && !opts?.silent) {
+            notify('Reconnected — API synced', 'ok');
+          }
+          // Phase 2: quietly reconcile live GitHub/Seedbox state in background
+          void loadJobs({ silent: true, reconcile: 'force' });
+        } else if (!opts?.silent) {
+          notify(jobsSyncErrorRef.current || 'Still unable to reach Squash API', 'err');
+        }
+      } finally {
+        retryingSyncRef.current = false;
+        setRetryingSync(false);
+      }
+    },
+    [composerState, isOnline, loadBootstrap, loadJobs, notify],
+  );
 
   // Two-phase wake-up sync: fast D1 snapshot first so progress bars update immediately,
   // followed quietly by GitHub/Seedbox reconciliation when active jobs or relays exist.
@@ -686,9 +766,17 @@ export function App() {
     };
   }, [pendingUpdateBuild, page, performVersionReload]);
 
-  // Always-on tab visibility & browser online/offline listeners while authenticated
+  // Always-on tab visibility, window focus & browser online/offline listeners while authenticated
   useEffect(() => {
     if (authState !== 'authed') return;
+    const retryErrorOnReturn = () => {
+      if (document.hidden || verifyNeeded) return;
+      if (!jobsSyncErrorRef.current && syncStatusRef.current !== 'error') return;
+      const now = Date.now();
+      if (now - lastErrorRetryAtRef.current < 2000) return;
+      lastErrorRetryAtRef.current = now;
+      void handleRetrySync({ silent: true });
+    };
     const onVisibility = () => {
       if (document.hidden) {
         hiddenAtRef.current = Date.now();
@@ -715,6 +803,11 @@ export function App() {
           })
           .catch(() => {});
       }
+      // Always auto-retry an active API/sync error on return, regardless of current tab or away duration
+      if (jobsSyncErrorRef.current || syncStatusRef.current === 'error') {
+        retryErrorOnReturn();
+        return;
+      }
       if (page === 'jobs') {
         void triggerWakeupSync({
           force: hiddenDur >= 15_000 && hasLiveWork,
@@ -722,22 +815,47 @@ export function App() {
         });
       }
     };
+    const onFocus = () => {
+      // Switching back from another window/monitor does not fire visibilitychange; auto-recover active errors immediately
+      retryErrorOnReturn();
+    };
     const onOnline = () => {
       setIsOnline(true);
-      void triggerWakeupSync({ force: true, showIndicator: true });
+      if (jobsSyncErrorRef.current || syncStatusRef.current === 'error') {
+        lastErrorRetryAtRef.current = Date.now();
+        void handleRetrySync({ silent: true });
+      } else {
+        void triggerWakeupSync({ force: true, showIndicator: true });
+      }
     };
     const onOffline = () => {
       setIsOnline(false);
     };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [authState, page, hasLiveWork, triggerWakeupSync, canSafeAutoReload, performVersionReload]);
+  }, [authState, page, hasLiveWork, verifyNeeded, handleRetrySync, triggerWakeupSync, canSafeAutoReload, performVersionReload]);
+
+  // Self-healing backoff auto-retry whenever API/sync is in error state (even when 0 jobs are active!)
+  useEffect(() => {
+    if (authState !== 'authed' || verifyNeeded || !isOnline) return;
+    if (!jobsSyncError && syncStatus !== 'error') return;
+    const delays = [8_000, 15_000, 30_000, 60_000];
+    const delay = delays[Math.min(errorRetryAttemptRef.current, delays.length - 1)];
+    const t = setTimeout(() => {
+      if (document.hidden) return;
+      errorRetryAttemptRef.current += 1;
+      void handleRetrySync({ silent: true });
+    }, delay);
+    return () => clearTimeout(t);
+  }, [authState, verifyNeeded, isOnline, jobsSyncError, syncStatus, retryingSync, handleRetrySync]);
 
   // Trigger wake-up sync when switching into Jobs tab with stale data (e.g., returned on New Job then clicked Jobs)
   useEffect(() => {
@@ -848,19 +966,6 @@ export function App() {
       setRecheckingBunkr(false);
     }
   }, [recheckingBunkr, notify]);
-
-  const handleRetrySync = useCallback(async () => {
-    if (syncStatus === 'error') {
-      setSyncStatus('saving');
-      try {
-        await api.saveComposerState(composerState);
-        setSyncStatus('synced');
-      } catch {
-        setSyncStatus('error');
-      }
-    }
-    await loadJobs({ silent: false, reconcile: 'force', supersede: true });
-  }, [syncStatus, composerState, loadJobs]);
 
   // Auto-save GUI composer state to Cloudflare D1 (debounced 900ms to prevent slider bursts)
   const handleComposerStateChange = useCallback((next: ComposerSavedState) => {
@@ -1083,19 +1188,27 @@ export function App() {
             ) : null}
             <button
               type="button"
-              className="status-pill status-pill-btn hide-sm"
+              className={`status-pill status-pill-btn hide-sm${!retryingSync && (!isOnline || jobsSyncError || syncStatus === 'error') ? ' status-pill-err' : ''}`}
+              disabled={retryingSync}
               onClick={() => void handleRetrySync()}
               title={
-                !isOnline
-                  ? 'Browser is offline — click to retry once connected'
-                  : jobsSyncError
-                    ? `API sync error: ${jobsSyncError} — click to retry`
-                    : syncStatus === 'error'
-                      ? 'Settings failed to save — click to retry'
-                      : 'All GUI settings & presets auto-save to Cloudflare D1 (click to force sync)'
+                retryingSync
+                  ? 'Retrying connection to Squash API…'
+                  : !isOnline
+                    ? 'Browser is offline — click to retry connection'
+                    : jobsSyncError
+                      ? `API sync error: ${jobsSyncError} — click to retry`
+                      : syncStatus === 'error'
+                        ? 'Settings failed to save — click to retry'
+                        : 'All GUI settings & presets auto-save to Cloudflare D1 (click to force sync)'
               }
             >
-              {!isOnline ? (
+              {retryingSync ? (
+                <>
+                  <Loader2 size={11} className="spin" style={{ color: 'var(--cyan)' }} />
+                  {!isOnline || jobsSyncError || syncStatus === 'error' ? 'retrying' : 'syncing'}
+                </>
+              ) : !isOnline ? (
                 <>
                   <span className="dot err" /> offline
                 </>

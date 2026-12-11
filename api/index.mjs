@@ -11982,18 +11982,26 @@ var onRequest = async (ctx) => {
       const isFast = url.searchParams.get("fast") === "1";
       const recParam = url.searchParams.get("reconcile");
       if (!isFast) {
+        const forceRec = recParam === "force";
+        const bgTasks = [
+          checkDeferredSeedboxJobs(env, { force: forceRec, source: "poll" }).catch(() => {
+          }),
+          checkDeferredRetryJobs(env, { force: forceRec, source: "poll" }).catch(() => {
+          }),
+          checkPendingBunkrTransfers(env, { force: forceRec, source: "poll" }).catch(() => {
+          })
+        ];
         if (recParam !== "0") {
-          await reconcileActiveJobs(env, { force: recParam === "force" }).catch(() => {
-          });
-          await maybeAutoPurgeOldRuns(env).catch(() => {
-          });
+          bgTasks.unshift(
+            reconcileActiveJobs(env, { force: forceRec }).catch(() => {
+            }),
+            maybeAutoPurgeOldRuns(env).catch(() => {
+            })
+          );
         }
-        await checkDeferredSeedboxJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
-        });
-        await checkDeferredRetryJobs(env, { force: recParam === "force", source: "poll" }).catch(() => {
-        });
-        await checkPendingBunkrTransfers(env, { force: recParam === "force", source: "poll" }).catch(() => {
-        });
+        const bgAll = Promise.allSettled(bgTasks);
+        ctx.waitUntil(bgAll);
+        await Promise.race([bgAll, new Promise((resolve) => setTimeout(resolve, 4500))]);
       }
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
@@ -14042,7 +14050,7 @@ function createD1RestDatabase(cfg) {
 }
 
 // functions/_lib/vercel-entry.ts
-var SQUASH_BUILD_ID = true ? "9aeb38a2d858" : "";
+var SQUASH_BUILD_ID = true ? "1fab83adfb90" : "";
 var VERCEL_CTX_SYMBOL = Symbol.for("@vercel/request-context");
 function getVercelWaitUntil() {
   const holder = globalThis[VERCEL_CTX_SYMBOL];

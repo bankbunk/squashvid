@@ -43,6 +43,8 @@ input:is(:autofill,:-webkit-autofill):focus-visible{outline:2px solid var(--acce
 .status-pill-btn:disabled{opacity:0.65;cursor:wait}
 .status-pill-update{border-color:rgba(16,185,129,0.5);background:var(--accent-dim);color:var(--accent-bright)}
 .status-pill-update:hover:not(:disabled){border-color:var(--accent);background:rgba(16,185,129,0.22);color:var(--text-1)}
+.status-pill-err{border-color:rgba(244,63,94,0.38);background:rgba(244,63,94,0.08);color:#fda4af}
+.status-pill-err:hover:not(:disabled){border-color:rgba(244,63,94,0.65);background:rgba(244,63,94,0.16);color:#fecdd3}
 .job-live-syncing{opacity:0.58;transition:opacity var(--t-med)}
 .dot{width:6px;height:6px;border-radius:50%;background:var(--text-3);flex-shrink:0}
 .dot.ok{background:var(--accent)}

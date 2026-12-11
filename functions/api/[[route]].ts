@@ -3415,14 +3415,23 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
       const isFast = url.searchParams.get('fast') === '1';
       const recParam = url.searchParams.get('reconcile');
       if (!isFast) {
+        const forceRec = recParam === 'force';
+        const bgTasks: Array<Promise<unknown>> = [
+          checkDeferredSeedboxJobs(env, { force: forceRec, source: 'poll' }).catch(() => {}),
+          checkDeferredRetryJobs(env, { force: forceRec, source: 'poll' }).catch(() => {}),
+          checkPendingBunkrTransfers(env, { force: forceRec, source: 'poll' }).catch(() => {}),
+        ];
         if (recParam !== '0') {
-          await reconcileActiveJobs(env, { force: recParam === 'force' }).catch(() => {});
-          await maybeAutoPurgeOldRuns(env).catch(() => {});
+          bgTasks.unshift(
+            reconcileActiveJobs(env, { force: forceRec }).catch(() => {}),
+            maybeAutoPurgeOldRuns(env).catch(() => {}),
+          );
         }
-        // Sync live Seedbox progress & auto-dispatch any deferred Seedbox or offline-source retry jobs
-        await checkDeferredSeedboxJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
-        await checkDeferredRetryJobs(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
-        await checkPendingBunkrTransfers(env, { force: recParam === 'force', source: 'poll' }).catch(() => {});
+        // Run external reconcilers in parallel with a hard 4.5s budget so slow Bunkr/Seedbox/GitHub
+        // responses never cause GET /api/jobs to time out and falsely trigger "api err" in the UI.
+        const bgAll = Promise.allSettled(bgTasks);
+        ctx.waitUntil(bgAll);
+        await Promise.race([bgAll, new Promise((resolve) => setTimeout(resolve, 4500))]);
       }
       const statusFilter = (url.searchParams.get('status') || 'all').toLowerCase();
       const q = (url.searchParams.get('q') || '').trim().toLowerCase();

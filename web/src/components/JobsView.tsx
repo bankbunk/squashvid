@@ -767,9 +767,22 @@ export function JobsView({
               </div>
               <div className="kpi-sub" aria-live="polite">
                 {syncError ? (
-                  <span style={{ color: 'var(--rose)' }} title={syncError}>
-                    Connection lost{lastSyncedAt ? ` · ${fmtRelativeTime(new Date(lastSyncedAt).toISOString())}` : ''}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void onRefresh()}
+                    title={`${syncError} — click to retry`}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      color: 'var(--rose)',
+                      font: 'inherit',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    Connection lost{lastSyncedAt ? ` · ${fmtRelativeTime(new Date(lastSyncedAt).toISOString())}` : ''} · retry
+                  </button>
                 ) : wakingSync ? (
                   <span style={{ color: 'var(--cyan)' }}>Updating progress…</span>
                 ) : stats.activeJobs > 0 ? (
