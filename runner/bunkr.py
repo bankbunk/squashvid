@@ -81,13 +81,23 @@ def guess_mime_type(file_path: str) -> str:
     return guessed or "application/octet-stream"
 
 
+def _split_ext_compound(name: str) -> tuple[str, str]:
+    """Split filename into (stem, ext), keeping compound archive extensions like .zip.001 intact."""
+    stem, ext = os.path.splitext(name)
+    if re.fullmatch(r"\.\d{3}", ext.lower()):
+        inner_stem, inner_ext = os.path.splitext(stem)
+        if inner_ext.lower() in (".zip", ".7z", ".rar", ".tar"):
+            return inner_stem, f"{inner_ext}{ext}"
+    return stem, ext
+
+
 def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().strip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
     if not cleaned:
         cleaned = "video.mp4"
-    # Keep filename under 180 chars preserving extension
-    stem, ext = os.path.splitext(cleaned)
+    # Keep filename under 180 chars preserving extension (including compound .zip.001)
+    stem, ext = _split_ext_compound(cleaned)
     if len(cleaned) > 180:
         stem = stem[: max(10, 180 - len(ext))].rstrip(" ._")
         cleaned = f"{stem}{ext}"
@@ -370,6 +380,7 @@ class BunkrClient:
         for attempt in range(1, max_attempts + 1):
             t0 = time.monotonic()
             extra = {"albumid": album_str} if album_str else None
+            uploaded_url: str | None = None
             try:
                 with open(file_path, "rb") as fh:
                     files = {"files[]": (file_name, fh, mime_type)}
@@ -383,11 +394,9 @@ class BunkrClient:
                     data = resp.json()
                     url = self._extract_url(data)
                     if url:
-                        elapsed = max(0.05, time.monotonic() - t0)
-                        if progress_cb:
-                            progress_cb(file_size, file_size, 1, 1, (file_size / 1_000_000) / elapsed)
-                        return url
-                    last_err = f"Missing URL in Bunkr response: {resp.text[:250]}"
+                        uploaded_url = url
+                    else:
+                        last_err = f"Missing URL in Bunkr response: {resp.text[:250]}"
                 elif resp.status_code in RETRYABLE_HTTP_CODES:
                     last_err = f"HTTP {resp.status_code} on {_node_host(current_url)}: {resp.text[:180]}"
                 else:
@@ -396,6 +405,12 @@ class BunkrClient:
                 raise
             except Exception as exc:
                 last_err = f"{_node_host(current_url)}: {exc}"
+
+            if uploaded_url:
+                elapsed = max(0.05, time.monotonic() - t0)
+                if progress_cb:
+                    progress_cb(file_size, file_size, 1, 1, (file_size / 1_000_000) / elapsed)
+                return uploaded_url
 
             if attempt < max_attempts:
                 prev = current_url

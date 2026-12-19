@@ -920,15 +920,20 @@ def _build_upload_caption(
     album_name: str | None,
     album_url: str | None,
 ) -> str:
-    pct = (
-        f" (−{((input_bytes - output_bytes) / input_bytes) * 100:.1f}%)"
-        if input_bytes and input_bytes > 0 and part_total == 1
-        else ""
-    )
     part_tag = f" (part {part_index}/{part_total})" if part_total > 1 else ""
+    if part_total > 1:
+        if input_bytes and input_bytes > 0 and part_index == 1:
+            size_txt = f"{_fmt_size(output_bytes)} (of {_fmt_size(input_bytes)} total)"
+        else:
+            size_txt = _fmt_size(output_bytes)
+    elif input_bytes and input_bytes > 0 and abs(input_bytes - output_bytes) >= max(1024, int(input_bytes * 0.002)):
+        pct = f" (−{((input_bytes - output_bytes) / input_bytes) * 100:.1f}%)"
+        size_txt = f"{_fmt_size(input_bytes)} → {_fmt_size(output_bytes)}{pct}"
+    else:
+        size_txt = _fmt_size(output_bytes)
     lines = [
         f"✅ <b>{html.escape(display_name[:180])}{part_tag}</b>",
-        f"📦 <code>{(_fmt_size(input_bytes) + ' → ') if (input_bytes and part_index == 1) else ''}{_fmt_size(output_bytes)}{pct}</code>{_fmt_wall(wall_sec)}",
+        f"📦 <code>{size_txt}</code>{_fmt_wall(wall_sec)}",
     ]
     if album_name:
         lines.append(f"📁 Album: <b>{html.escape(album_name[:80])}</b>")
