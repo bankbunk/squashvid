@@ -169,6 +169,8 @@ function isDiscFolderTorrent(files: InspectedFileItem[]): boolean {
 
 interface ComposerViewProps {
   role?: UserRole;
+  composerTarget?: 'owner' | 'shared';
+  onComposerTargetChange?: (t: 'owner' | 'shared') => void;
   ownerSettings?: OwnerWorkspaceSettings;
   state: ComposerSavedState;
   onStateChange: (next: ComposerSavedState) => void;
@@ -197,6 +199,8 @@ interface ComposerViewProps {
 
 export function ComposerView({
   role = 'shared',
+  composerTarget = 'owner',
+  onComposerTargetChange,
   ownerSettings,
   state,
   onStateChange,
@@ -279,18 +283,24 @@ export function ComposerView({
   const [tgStarting, setTgStarting] = useState(false);
   const [tgEditId, setTgEditId] = useState<string | null>(null);
   const [tgEditDraft, setTgEditDraft] = useState('');
-  const defaultVis: JobVisibility = role === 'owner' ? (ownerSettings?.defaultDispatchVisibility || 'private') : 'shared';
+  const isEditingShared = role === 'owner' && composerTarget === 'shared';
+  const defaultVis: JobVisibility =
+    role === 'owner'
+      ? isEditingShared
+        ? 'shared'
+        : ownerSettings?.defaultDispatchVisibility || 'private'
+      : 'shared';
   const [dispatchVisibility, setDispatchVisibility] = useState<JobVisibility>(defaultVis);
   const visTouchedRef = useRef(false);
+  const presetDetailsRef = useRef<HTMLDetailsElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const autoInspectedMagnetsRef = useRef<Set<string>>(new Set());
   const preflightRunIdRef = useRef(0);
 
   useEffect(() => {
-    if (!visTouchedRef.current) {
-      setDispatchVisibility(defaultVis);
-    }
-  }, [defaultVis]);
+    visTouchedRef.current = false;
+    setDispatchVisibility(defaultVis);
+  }, [composerTarget, defaultVis]);
 
   async function refreshTgInbox(silent = true) {
     if (!silent) setTgLoading(true);
@@ -1703,6 +1713,59 @@ export function ComposerView({
 
   return (
     <div className="stack-lg">
+      {role === 'owner' && onComposerTargetChange ? (
+        <div className={`owner-profile-bar${isEditingShared ? ' is-shared' : ''}`}>
+          <div className="row-wrap" style={{ gap: 10 }}>
+            <span className="dispatch-label mono">Editing Settings For</span>
+            <div className="segmented" role="group" aria-label="Composer profile target">
+              <button
+                type="button"
+                className={`seg-btn purple ${!isEditingShared ? 'active' : ''}`}
+                aria-pressed={!isEditingShared}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                onClick={() => onComposerTargetChange('owner')}
+              >
+                <Lock size={11} aria-hidden="true" />
+                My Composer
+              </button>
+              <button
+                type="button"
+                className={`seg-btn amber ${isEditingShared ? 'active' : ''}`}
+                aria-pressed={isEditingShared}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                onClick={() => {
+                  onComposerTargetChange('shared');
+                  requestAnimationFrame(() => {
+                    if (presetDetailsRef.current) presetDetailsRef.current.open = true;
+                  });
+                }}
+              >
+                <Users size={11} aria-hidden="true" />
+                Friend&apos;s Composer (Shared)
+              </button>
+            </div>
+          </div>
+          {isEditingShared ? (
+            <div className="row-wrap" style={{ gap: 8 }}>
+              <span className="mono" style={{ fontSize: 11.5, color: '#fcd34d' }}>
+                Changes to Preset, Encoder, Bunkr Album &amp; Parallel Runners auto-save to Shared
+              </span>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => onComposerTargetChange('owner')}
+              >
+                Back to Mine
+              </button>
+            </div>
+          ) : (
+            <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+              Changes stay separate from Shared · private albums unlocked
+            </span>
+          )}
+        </div>
+      ) : null}
+
       {bunkrHealth && !bunkrHealth.ok ? (
         <div className="alert warn">
           <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
@@ -2800,7 +2863,7 @@ export function ComposerView({
           );
         }
         return (
-          <details className="panel preset-disclosure">
+          <details ref={presetDetailsRef} className="panel preset-disclosure">
             <summary className="panel-head preset-summary">
               <div className="row-wrap" style={{ gap: 8, minWidth: 0, flex: 1 }}>
                 <span className="panel-title">

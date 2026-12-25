@@ -162,6 +162,7 @@ export function App() {
   }, []);
 
   const [role, setRole] = useState<UserRole>('shared');
+  const [composerEditTarget, setComposerEditTarget] = useState<'owner' | 'shared'>('owner');
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [composerState, setComposerState] = useState<ComposerSavedState>(DEFAULT_COMPOSER_STATE);
   const [ownerSettings, setOwnerSettings] = useState<OwnerWorkspaceSettings>(DEFAULT_OWNER_SETTINGS);
@@ -228,6 +229,7 @@ export function App() {
   const hiddenAtRef = useRef<number | null>(null);
   const pollTickRef = useRef(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sharedSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const toastSeq = useRef(1);
   const toastStackRef = useRef<HTMLDivElement | null>(null);
@@ -942,6 +944,7 @@ export function App() {
     (jobIds: string[]) => {
       markJustAddedIds(jobIds);
       skipNextTabWakeRef.current = true;
+      setComposerEditTarget('owner');
       setPage('jobs');
       setStatusFilter('all');
       setJobScopeFilter('all');
@@ -952,11 +955,17 @@ export function App() {
   );
 
   useEffect(() => {
+    if (page !== 'new') setComposerEditTarget('owner');
+  }, [page]);
+
+  useEffect(() => {
     return () => {
       if (wakingDelayTimerRef.current) clearTimeout(wakingDelayTimerRef.current);
       if (justAddedClearTimerRef.current) clearTimeout(justAddedClearTimerRef.current);
       if (justAddedFallbackTimerRef.current) clearTimeout(justAddedFallbackTimerRef.current);
       if (batchFlashTimerRef.current) clearTimeout(batchFlashTimerRef.current);
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (sharedSaveTimerRef.current) clearTimeout(sharedSaveTimerRef.current);
       if (jobsAbortRef.current) jobsAbortRef.current.abort();
     };
   }, []);
@@ -1017,6 +1026,22 @@ export function App() {
     }, 900);
   }, []);
 
+  // Auto-save Shared/Friend composer state when Owner switches to Friend's Composer on New Job
+  const handleSharedComposerDraftChange = useCallback((next: ComposerSavedState) => {
+    setSharedComposerState(next);
+    if (!bootstrappedRef.current) return;
+    setSyncStatus('saving');
+    if (sharedSaveTimerRef.current) clearTimeout(sharedSaveTimerRef.current);
+    sharedSaveTimerRef.current = setTimeout(async () => {
+      try {
+        await api.saveSharedComposerState(next);
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('error');
+      }
+    }, 900);
+  }, []);
+
   const refreshAlbums = useCallback(async () => {
     try {
       const res = await api.listAlbums();
@@ -1034,10 +1059,14 @@ export function App() {
     async (name: string, description: string, config: EncoderConfig) => {
       const res = await api.createPreset({ name, description, config });
       setCustomPresets((prev) => [res.preset, ...prev]);
-      handleComposerStateChange({ ...composerState, presetId: res.preset.id });
+      if (roleRef.current === 'owner' && composerEditTarget === 'shared') {
+        handleSharedComposerDraftChange({ ...sharedComposerState, presetId: res.preset.id });
+      } else {
+        handleComposerStateChange({ ...composerState, presetId: res.preset.id });
+      }
       notify(`Saved preset "${name}" to Cloudflare`, 'ok');
     },
-    [composerState, handleComposerStateChange, notify],
+    [composerEditTarget, composerState, sharedComposerState, handleComposerStateChange, handleSharedComposerDraftChange, notify],
   );
 
   const handleDeletePreset = useCallback(
@@ -1047,9 +1076,12 @@ export function App() {
       if (composerState.presetId === id) {
         handleComposerStateChange({ ...composerState, presetId: 'custom' });
       }
+      if (roleRef.current === 'owner' && sharedComposerState.presetId === id) {
+        handleSharedComposerDraftChange({ ...sharedComposerState, presetId: 'custom' });
+      }
       notify('Custom preset deleted', 'info');
     },
-    [composerState, handleComposerStateChange, notify],
+    [composerState, sharedComposerState, handleComposerStateChange, handleSharedComposerDraftChange, notify],
   );
 
   const handleSaveSettings = useCallback(async (next: AppSettings) => {
@@ -1096,6 +1128,7 @@ export function App() {
           ? job.config.sourceUrls.join('\n')
           : job.source_url;
       setPrefillUrl(tweakSource);
+      setComposerEditTarget('owner');
       handleComposerStateChange({
         ...composerState,
         presetId: job.preset_id,
@@ -1363,17 +1396,21 @@ export function App() {
             </div>
           </div>
         ) : null}
-        {page === 'new' ? (
+        {page === 'new' ? (() => {
+          const isEditingShared = role === 'owner' && composerEditTarget === 'shared';
+          return (
           <ComposerView
             role={role}
+            composerTarget={isEditingShared ? 'shared' : 'owner'}
+            onComposerTargetChange={role === 'owner' ? setComposerEditTarget : undefined}
             ownerSettings={ownerSettings}
-            state={composerState}
-            onStateChange={handleComposerStateChange}
+            state={isEditingShared ? sharedComposerState : composerState}
+            onStateChange={isEditingShared ? handleSharedComposerDraftChange : handleComposerStateChange}
             appSettings={appSettings}
             customPresets={customPresets}
             onCreatePreset={handleCreatePreset}
             onDeletePreset={handleDeletePreset}
-            albums={albums}
+            albums={isEditingShared ? albums.filter((a) => !a.isPrivate) : albums}
             onRefreshAlbums={refreshAlbums}
             onAlbumCreated={handleAlbumCreated}
             bunkrHealth={bunkrHealth}
@@ -1391,7 +1428,8 @@ export function App() {
             onDispatched={handleJobsDispatched}
             notify={notify}
           />
-        ) : page === 'jobs' ? (
+          );
+        })() : page === 'jobs' ? (
           <JobsView
             role={role}
             scopeFilter={jobScopeFilter}
@@ -1458,6 +1496,7 @@ export function App() {
               bootstrappedRef.current = false;
               roleRef.current = 'shared';
               setRole('shared');
+              setComposerEditTarget('owner');
               setOwnerSettings(DEFAULT_OWNER_SETTINGS);
               setSharedComposerState(DEFAULT_COMPOSER_STATE);
               setJobScopeFilter('all');
