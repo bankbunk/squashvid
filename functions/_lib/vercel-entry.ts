@@ -61,6 +61,7 @@ function getEnv(): Env {
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || '').trim(),
     SESSION_SECRET: (e.SESSION_SECRET || '').trim(),
     APP_PASSWORD_HASH: (e.APP_PASSWORD_HASH || '').trim(),
+    OWNER_PASSWORD_HASH: (e.OWNER_PASSWORD_HASH || '').trim() || undefined,
     SEEDBOX_QBT_URL: (e.SEEDBOX_QBT_URL || '').trim() || undefined,
     SEEDBOX_QBT_USER: (e.SEEDBOX_QBT_USER || '').trim() || undefined,
     SEEDBOX_QBT_PASS: (e.SEEDBOX_QBT_PASS || '').trim() || undefined,

@@ -168,6 +168,7 @@ interface DeferredJobRow {
   speed_text: string | null;
   created_at: string;
   updated_at: string;
+  visibility?: string | null;
 }
 
 export async function checkDeferredSeedboxJobs(
@@ -187,7 +188,7 @@ export async function checkDeferredSeedboxJobs(
 
   const { results } = await env.DB.prepare(
     `SELECT id, batch_id, title, selected_files, config_json, input_size_bytes,
-            stage_label, progress_pct, speed_text, created_at, updated_at
+            stage_label, progress_pct, speed_text, created_at, updated_at, visibility
      FROM jobs
      WHERE status = 'downloading'
        AND gh_run_id IS NULL
@@ -247,6 +248,7 @@ export async function checkDeferredSeedboxJobs(
           action: 'seedbox.missing',
           message: `Torrent removed from ${sbLabel} before "${row.title.slice(0, 70)}" completed`,
           entityId: row.id,
+          visibility: row.visibility === 'private' ? 'private' : 'shared',
           details: { hash },
         });
         failedCount += 1;
@@ -271,6 +273,7 @@ export async function checkDeferredSeedboxJobs(
         action: 'seedbox.torrent_error',
         message: `${sbLabel} torrent error (${st}) for "${row.title.slice(0, 70)}"`,
         entityId: row.id,
+        visibility: row.visibility === 'private' ? 'private' : 'shared',
         details: { hash, state: st },
       });
       failedCount += 1;
@@ -413,6 +416,7 @@ export async function checkDeferredSeedboxJobs(
         ids.length,
       ),
     );
+    const grpVisibility = grp.some((g) => g.row.visibility === 'private') ? 'private' : 'shared';
     try {
       const dispatched = await dispatchCompressWorkflow(env, ids, maxPar);
       await saveDispatchedRunInfo(env, ids, dispatched);
@@ -423,6 +427,7 @@ export async function checkDeferredSeedboxJobs(
         action: 'seedbox.ready_dispatch',
         message: `${sbLabel} reached 100% — auto-started ${ids.length} GitHub runner${ids.length === 1 ? '' : 's'} (${opts.source || 'watcher'})`,
         entityId: grp[0].row.batch_id || ids[0],
+        visibility: grpVisibility,
         details: { count: ids.length, runId: dispatched.runId, source: opts.source || 'watcher' },
       });
     } catch (err) {
@@ -449,6 +454,7 @@ export async function checkDeferredSeedboxJobs(
         action: 'seedbox.dispatch_retry_later',
         message: `${sbLabel} ready (100%) but GitHub dispatch failed (${msg.slice(0, 140)}) — will auto-retry on next tick`,
         entityId: grp[0].row.batch_id || ids[0],
+        visibility: grpVisibility,
       });
     }
   }

@@ -152,13 +152,18 @@ function diskFlags(sizeBytes: number | null | undefined, isArchive = false) {
   };
 }
 
-async function findDuplicate(env: Env, normalizedUrl: string): Promise<PreflightItemResult['duplicateJob']> {
+async function findDuplicate(
+  env: Env,
+  normalizedUrl: string,
+  allowPrivate = true,
+): Promise<PreflightItemResult['duplicateJob']> {
   const hash = await sha256Hex(normalizedUrl);
+  const visAnd = allowPrivate ? '' : "AND COALESCE(j.visibility, 'shared') = 'shared'";
   const row = await env.DB.prepare(
     `SELECT j.id, j.title, j.completed_at, j.preset_name, j.album_url,
             (SELECT f.url FROM job_files f WHERE f.job_id = j.id ORDER BY f.part_index ASC LIMIT 1) AS first_url
      FROM jobs j
-     WHERE j.source_url_hash = ? AND j.status = 'completed'
+     WHERE j.source_url_hash = ? AND j.status = 'completed' ${visAnd}
      ORDER BY j.completed_at DESC LIMIT 1`,
   )
     .bind(hash)
@@ -215,6 +220,7 @@ export interface PreflightOptions {
   cookie?: string;
   sourceOverride?: SourceType;
   gofileTokens?: string[];
+  allowPrivate?: boolean;
 }
 
 export async function runPreflightForUrl(
@@ -228,7 +234,7 @@ export async function runPreflightForUrl(
   }
 
   const sourceType = classifySourceUrl(trimmed, opts.sourceOverride || 'auto');
-  const duplicateJob = await findDuplicate(env, trimmed);
+  const duplicateJob = await findDuplicate(env, trimmed, opts.allowPrivate !== false);
 
   // Magnet URI
   if (sourceType === 'magnet') {

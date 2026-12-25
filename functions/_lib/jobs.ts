@@ -39,9 +39,10 @@ export async function cancelJobCleanly(
   env: Env,
   jobId: string,
   source: 'web' | 'telegram' = 'web',
+  allowPrivate = true,
 ): Promise<CancelJobResult> {
   const row = await env.DB.prepare(
-    'SELECT id, title, batch_id, gh_run_id, gh_run_url, status, config_json, created_at FROM jobs WHERE id = ?',
+    'SELECT id, title, batch_id, gh_run_id, gh_run_url, status, config_json, created_at, visibility FROM jobs WHERE id = ?',
   )
     .bind(jobId)
     .first<{
@@ -53,9 +54,10 @@ export async function cancelJobCleanly(
       status: string;
       config_json: string | null;
       created_at: string;
+      visibility?: string | null;
     }>();
 
-  if (!row) {
+  if (!row || (!allowPrivate && row.visibility === 'private')) {
     return {
       found: false,
       ghCancelled: false,
@@ -169,6 +171,7 @@ export async function cancelJobCleanly(
     action: 'job.cancel',
     message: `Cancelled "${row.title.slice(0, 80)}"${ghCancelled ? ' (stopped GitHub run)' : otherActiveSiblings > 0 ? ` (${otherActiveSiblings} sibling job(s) kept running)` : ''}${seedboxCleaned ? ' · removed Seedbox download' : ''}`,
     entityId: row.id,
+    visibility: row.visibility === 'private' ? 'private' : 'shared',
     details: {
       source,
       runId,

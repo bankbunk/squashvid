@@ -6,9 +6,36 @@ import type {
   JobFileRecord,
   JobPreviewItem,
   JobRecord,
+  JobScopeFilter,
+  JobVisibility,
+  OwnerWorkspaceSettings,
+  UserRole,
 } from '../../shared/types.ts';
 import { BASE_ENCODER_CONFIG, DEFAULT_APP_SETTINGS, DEFAULT_COMPOSER_STATE } from '../../shared/presets.ts';
 import { safeJsonParse } from './env.ts';
+
+export const DEFAULT_OWNER_SETTINGS: OwnerWorkspaceSettings = {
+  defaultPresetId: 'asmr-av1-essential',
+  defaultAlbumId: '',
+  defaultAlbumName: '',
+  defaultDispatchVisibility: 'private',
+};
+
+let visibilitySchemaReady = false;
+
+export async function ensureVisibilitySchema(env: Env): Promise<void> {
+  if (visibilitySchemaReady) return;
+  const statements = [
+    "ALTER TABLE jobs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'",
+    'CREATE INDEX IF NOT EXISTS idx_jobs_visibility_created ON jobs(visibility, created_at DESC)',
+    "ALTER TABLE activity_logs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'",
+    'CREATE INDEX IF NOT EXISTS idx_activity_logs_vis_created ON activity_logs(visibility, created_at DESC)',
+  ];
+  for (const sql of statements) {
+    await env.DB.prepare(sql).run().catch(() => {});
+  }
+  visibilitySchemaReady = true;
+}
 
 export async function getSessionVersion(env: Env): Promise<number> {
   const row = await env.DB.prepare('SELECT session_version FROM auth_meta WHERE id = 1').first<{ session_version: number }>();
@@ -22,14 +49,111 @@ export async function bumpSessionVersion(env: Env): Promise<number> {
   return getSessionVersion(env);
 }
 
+export async function getRoleSessionVersions(env: Env): Promise<{ owner: number; shared: number }> {
+  const [sharedRow, ownerRow] = await Promise.all([
+    env.DB.prepare('SELECT session_version FROM auth_meta WHERE id = 1').first<{ session_version: number }>(),
+    env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_session_version'").first<{ value_json: string }>(),
+  ]);
+  const ownerNum = ownerRow ? Number(safeJsonParse<number>(ownerRow.value_json, 1)) : 1;
+  return {
+    shared: sharedRow?.session_version ?? 1,
+    owner: Number.isInteger(ownerNum) && ownerNum >= 1 ? ownerNum : 1,
+  };
+}
+
+export async function getRoleSessionVersion(env: Env, role: UserRole): Promise<number> {
+  if (role === 'shared') return getSessionVersion(env);
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_session_version'").first<{ value_json: string }>();
+  const num = row ? Number(safeJsonParse<number>(row.value_json, 1)) : 1;
+  return Number.isInteger(num) && num >= 1 ? num : 1;
+}
+
+export async function bumpRoleSessionVersion(env: Env, role: UserRole): Promise<number> {
+  if (role === 'shared') return bumpSessionVersion(env);
+  const cur = await getRoleSessionVersion(env, 'owner');
+  const next = cur + 1;
+  await saveSettingKey(env, 'owner_session_version', next);
+  return next;
+}
+
+export async function getOwnerPasswordHash(env: Env): Promise<string> {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_password_hash'")
+    .first<{ value_json: string }>()
+    .catch(() => null);
+  const stored = row ? String(safeJsonParse<string>(row.value_json, '') || '').trim() : '';
+  if (stored.startsWith('pbkdf2_sha256:')) return stored;
+  return (env.OWNER_PASSWORD_HASH || '').trim();
+}
+
+export async function getOwnerSettings(env: Env): Promise<OwnerWorkspaceSettings> {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_settings'").first<{ value_json: string }>();
+  if (!row) return { ...DEFAULT_OWNER_SETTINGS };
+  const parsed = safeJsonParse<Partial<OwnerWorkspaceSettings>>(row.value_json, {});
+  return {
+    ...DEFAULT_OWNER_SETTINGS,
+    ...parsed,
+    defaultDispatchVisibility: parsed.defaultDispatchVisibility === 'shared' ? 'shared' : 'private',
+  };
+}
+
+export async function getPrivateBunkrAlbumIds(env: Env): Promise<Set<string>> {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'private_bunkr_albums'")
+    .first<{ value_json: string }>()
+    .catch(() => null);
+  if (!row) return new Set();
+  const arr = safeJsonParse<unknown[]>(row.value_json, []);
+  const out = new Set<string>();
+  if (Array.isArray(arr)) {
+    for (const item of arr) {
+      const clean = String(item || '').trim();
+      if (clean) out.add(clean);
+    }
+  }
+  return out;
+}
+
+export async function setPrivateBunkrAlbumIds(env: Env, ids: Iterable<string>): Promise<string[]> {
+  const clean = Array.from(new Set(Array.from(ids, (x) => String(x || '').trim()).filter(Boolean)));
+  await saveSettingKey(env, 'private_bunkr_albums', clean);
+  return clean;
+}
+
+export async function addPrivateBunkrAlbumId(env: Env, albumId: string): Promise<string[]> {
+  const cleanId = String(albumId || '').trim();
+  const cur = await getPrivateBunkrAlbumIds(env);
+  if (cleanId) cur.add(cleanId);
+  return setPrivateBunkrAlbumIds(env, cur);
+}
+
+export async function setBunkrAlbumPrivacy(env: Env, albumId: string, isPrivate: boolean): Promise<string[]> {
+  const cleanId = String(albumId || '').trim();
+  const cur = await getPrivateBunkrAlbumIds(env);
+  if (cleanId) {
+    if (isPrivate) cur.add(cleanId);
+    else cur.delete(cleanId);
+  }
+  return setPrivateBunkrAlbumIds(env, cur);
+}
+
 export async function getAppSettings(env: Env): Promise<AppSettings> {
   const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'app_settings'").first<{ value_json: string }>();
   if (!row) return { ...DEFAULT_APP_SETTINGS };
   return { ...DEFAULT_APP_SETTINGS, ...safeJsonParse<Partial<AppSettings>>(row.value_json, {}) };
 }
 
-export async function getComposerState(env: Env): Promise<ComposerSavedState> {
-  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'composer_state'").first<{ value_json: string }>();
+export function composerStateKeyForRole(role: UserRole): string {
+  return role === 'owner' ? 'composer_state_owner' : 'composer_state';
+}
+
+export async function getComposerState(env: Env, role: UserRole = 'shared'): Promise<ComposerSavedState> {
+  const primaryKey = composerStateKeyForRole(role);
+  let row = await env.DB.prepare('SELECT value_json FROM settings WHERE key = ?')
+    .bind(primaryKey)
+    .first<{ value_json: string }>();
+  // First boot for Owner: inherit current shared Composer defaults as a clean starting point
+  if (!row && role === 'owner') {
+    row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'composer_state'").first<{ value_json: string }>();
+  }
   if (!row) return { ...DEFAULT_COMPOSER_STATE, config: { ...DEFAULT_COMPOSER_STATE.config } };
   const parsed = safeJsonParse<Partial<ComposerSavedState>>(row.value_json, {});
   return {
@@ -55,9 +179,11 @@ export function hydrateJobRow(
   previewItems?: JobPreviewItem[],
   previewMeta?: { thumbUrl?: string | null; fullUrl?: string | null; frames?: number | null } | null,
 ): JobRecord {
+  const visibility: JobVisibility = row.visibility === 'private' ? 'private' : 'shared';
   return {
     id: String(row.id),
     batch_id: (row.batch_id as string | null) ?? null,
+    visibility,
     title: String(row.title || 'Video'),
     source_url: String(row.source_url || ''),
     source_type: String(row.source_type || 'direct') as JobRecord['source_type'],
@@ -107,8 +233,26 @@ export function hydrateJobRow(
   };
 }
 
-export async function getDashboardStats(env: Env, budget = 2000): Promise<DashboardStats> {
+export async function getDashboardStats(
+  env: Env,
+  budget = 2000,
+  scope: JobScopeFilter = 'all',
+): Promise<DashboardStats> {
+  await ensureVisibilitySchema(env);
   const monthPrefix = new Date().toISOString().slice(0, 7); // YYYY-MM
+  const visClause =
+    scope === 'private'
+      ? "WHERE visibility = 'private'"
+      : scope === 'shared'
+        ? "WHERE COALESCE(visibility, 'shared') = 'shared'"
+        : '';
+  const minVisAnd =
+    scope === 'private'
+      ? "AND visibility = 'private'"
+      : scope === 'shared'
+        ? "AND COALESCE(visibility, 'shared') = 'shared'"
+        : '';
+
   const agg = await env.DB.prepare(
     `SELECT
       COUNT(*) AS total_jobs,
@@ -117,7 +261,7 @@ export async function getDashboardStats(env: Env, budget = 2000): Promise<Dashbo
       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_jobs,
       SUM(CASE WHEN status = 'completed' THEN COALESCE(input_size_bytes, 0) ELSE 0 END) AS total_in,
       SUM(CASE WHEN status = 'completed' THEN COALESCE(output_size_bytes, 0) ELSE 0 END) AS total_out
-     FROM jobs`,
+     FROM jobs ${visClause}`,
   ).first<{
     total_jobs: number;
     active_jobs: number;
@@ -131,7 +275,7 @@ export async function getDashboardStats(env: Env, budget = 2000): Promise<Dashbo
   const minAgg = await env.DB.prepare(
     `SELECT COALESCE(SUM(CAST((COALESCE(gh_duration_sec, 0) + 59) / 60 AS INTEGER)), 0) AS mins
      FROM jobs
-     WHERE created_at LIKE ? AND gh_duration_sec IS NOT NULL AND gh_duration_sec > 0`,
+     WHERE created_at LIKE ? ${minVisAnd} AND gh_duration_sec IS NOT NULL AND gh_duration_sec > 0`,
   )
     .bind(`${monthPrefix}%`)
     .first<{ mins: number }>();

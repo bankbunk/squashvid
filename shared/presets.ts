@@ -347,7 +347,7 @@ export function chooseDefaultTorrentPackMode(
   }
   const totalVidBytes = selVideos.reduce((a, f) => a + (f.sizeBytes || 0), 0);
   const bigVidCount = selVideos.filter((f) => (f.sizeBytes || 0) >= SMALL_FILE_THRESHOLD_BYTES).length;
-  if (bigVidCount >= 1 && (opts?.useSeedbox || (opts?.isPublicRepo && !opts?.isPrivate))) {
+  if (selVideos.length >= 1 && (opts?.useSeedbox || (opts?.isPublicRepo && !opts?.isPrivate))) {
     return 'parallel';
   }
   if (totalVidBytes > 0 && totalVidBytes <= AUTO_STREAMING_MAX_VIDEO_BYTES && bigVidCount <= 2) {
@@ -358,16 +358,17 @@ export function chooseDefaultTorrentPackMode(
 
 /**
  * Splits checked files across parallel matrix runners:
- * - Each file >= 200 MB (or unknown size) gets its own dedicated runner VM.
- * - Small files (< 200 MB) are packed together (<= 1.5 GB & <= 12 files per runner)
- *   to avoid wasting VM boot time and per-job minute rounding.
- * - A single lone < 200 MB file piggybacks onto the smallest big runner (if <= 3.5 GB).
+ * - When `oneVideoPerRunner` is true (albums & public repos), every video file gets its own
+ *   dedicated 1:1 runner VM regardless of size, while small non-video files stay grouped.
+ * - Otherwise, each file >= 200 MB (or unknown size) gets its own runner VM and small files
+ *   (< 200 MB) are packed together (<= 1.5 GB & <= 12 files per runner).
+ * - Multi-volume split archives (.part1.rar, .z01/.zip, .001) are always pinned together on 1 runner.
  */
 export function packFilesIntoRunners(
   allFiles: InspectedFileItem[],
   selectedIds: Set<string>,
   smallThresholdBytes = SMALL_FILE_THRESHOLD_BYTES,
-  opts?: { mode?: TorrentPackMode; noCompress?: boolean; packAllZip?: boolean },
+  opts?: { mode?: TorrentPackMode; noCompress?: boolean; packAllZip?: boolean; oneVideoPerRunner?: boolean },
 ): { groups: PackedRunnerGroup[]; smallGroupedTotal: number; maxSingleFileBytes: number; streamingWarning?: string } {
   const selected = allFiles.filter((f) => selectedIds.has(f.id));
   if (selected.length === 0) return { groups: [], smallGroupedTotal: 0, maxSingleFileBytes: 0 };
@@ -474,11 +475,14 @@ export function packFilesIntoRunners(
     return { groups, smallGroupedTotal: 0, maxSingleFileBytes };
   }
 
-  // 3. Max Parallel (1 dedicated runner per large file; small <200 MB files grouped together)
+  // 3. Max Parallel (1 dedicated runner per video when oneVideoPerRunner=true, or per >=200 MB file; small files grouped)
+  const oneVideoPerRunner = Boolean(opts?.oneVideoPerRunner) && !noCompress;
   const big: InspectedFileItem[] = [];
   const small: InspectedFileItem[] = [];
   for (const f of standaloneSelected) {
-    if (typeof f.sizeBytes === 'number' && f.sizeBytes > 0 && f.sizeBytes < smallThresholdBytes) {
+    if (oneVideoPerRunner && f.isVideo) {
+      big.push(f);
+    } else if (typeof f.sizeBytes === 'number' && f.sizeBytes > 0 && f.sizeBytes < smallThresholdBytes) {
       small.push(f);
     } else {
       big.push(f);
@@ -501,6 +505,7 @@ export function packFilesIntoRunners(
     let bestSize = Infinity;
     for (let i = 0; i < groups.length; i++) {
       if (groups[i].splitArchive) continue;
+      if (oneVideoPerRunner && groups[i].files.some((gf) => gf.isVideo)) continue;
       const sz = groups[i].totalBytes;
       if (typeof sz === 'number' && sz > 0 && sz <= LONE_SMALL_MERGE_MAX_BIG && sz < bestSize) {
         bestSize = sz;

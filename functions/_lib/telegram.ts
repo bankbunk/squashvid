@@ -5,7 +5,15 @@ import { bunkrCreateAlbum, bunkrListAlbums } from './bunkr.ts';
 import { cancelWorkflowRun, dispatchCompressWorkflow, isRunnerWorkflowName, listRecentRuns } from './github.ts';
 import { cancelJobCleanly, saveDispatchedRunInfo } from './jobs.ts';
 import { logActivity } from './activity.ts';
-import { getAppSettings, getComposerState, getDashboardStats, saveSettingKey } from './db.ts';
+import {
+  addPrivateBunkrAlbumId,
+  ensureVisibilitySchema,
+  getAppSettings,
+  getComposerState,
+  getDashboardStats,
+  getPrivateBunkrAlbumIds,
+  saveSettingKey,
+} from './db.ts';
 import { classifySourceUrl, filenameFromUrl } from './preflight.ts';
 import {
   ARCHIVE_EXTENSIONS,
@@ -31,6 +39,7 @@ import type {
   BunkrAlbum,
   DeliveryMode,
   EncoderConfig,
+  JobVisibility,
   PresetDefinition,
   SourceType,
   TelegramAllowedUser,
@@ -80,6 +89,7 @@ export interface TelegramBotState {
   newAlbumName: string;
   newAlbumPublic: boolean;
   delivery: DeliveryMode;
+  visibility?: JobVisibility;
   maxParallel: number;
   autoStart: boolean;
   awaitingInput: AwaitingInput | null;
@@ -154,14 +164,22 @@ export interface TgUpdate {
 export interface TelegramRuntimeHooks {
   waitUntil?: (promise: Promise<unknown>) => void;
   reconcileActiveJobs: (env: Env, opts?: { force?: boolean }) => Promise<void>;
-  retryFailedBatch: (env: Env) => Promise<{ ok: boolean; jobIds: string[]; batchId: string | null; skipped: number; error?: string }>;
+  retryFailedBatch: (
+    env: Env,
+    opts?: { allowPrivate?: boolean },
+  ) => Promise<{ ok: boolean; jobIds: string[]; batchId: string | null; skipped: number; error?: string }>;
   purgeCompletedRuns: (env: Env) => Promise<{ deleted: number; failed: number; remaining: number }>;
   listCustomPresets: (env: Env) => Promise<PresetDefinition[]>;
-  retryJobById: (env: Env, jobId: string) => Promise<{ ok: boolean; newJobId?: string; error?: string; title?: string }>;
+  retryJobById: (
+    env: Env,
+    jobId: string,
+    opts?: { allowPrivate?: boolean },
+  ) => Promise<{ ok: boolean; newJobId?: string; error?: string; title?: string }>;
   reassignJobAlbum: (
     env: Env,
     jobId: string,
     album: { id: string | null; name: string | null; url: string | null },
+    opts?: { allowPrivate?: boolean },
   ) => Promise<{ ok: boolean; status?: string; error?: string }>;
 }
 
@@ -676,15 +694,24 @@ function formatAllowedUserDisplay(u: TelegramAllowedUser): string {
   return `${name}${extra}`;
 }
 
-export async function listTelegramInbox(env: Env, chatId?: string): Promise<TelegramInboxItem[]> {
+export async function listTelegramInbox(
+  env: Env,
+  chatIdOrOpts?: string | { chatId?: string; excludeChatId?: string },
+): Promise<TelegramInboxItem[]> {
   await ensureTelegramInboxTable(env);
+  const chatId = typeof chatIdOrOpts === 'string' ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === 'object' ? chatIdOrOpts?.excludeChatId : undefined;
   const stmt = chatId
     ? env.DB.prepare(
         "SELECT * FROM telegram_inbox WHERE status = 'queued' AND chat_id = ? ORDER BY created_at ASC LIMIT ?",
       ).bind(String(chatId), MAX_INBOX_ITEMS)
-    : env.DB.prepare(
-        "SELECT * FROM telegram_inbox WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?",
-      ).bind(MAX_INBOX_ITEMS);
+    : excludeChatId
+      ? env.DB.prepare(
+          "SELECT * FROM telegram_inbox WHERE status = 'queued' AND chat_id != ? ORDER BY created_at ASC LIMIT ?",
+        ).bind(String(excludeChatId), MAX_INBOX_ITEMS)
+      : env.DB.prepare(
+          "SELECT * FROM telegram_inbox WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?",
+        ).bind(MAX_INBOX_ITEMS);
   const { results } = await stmt.all<Record<string, unknown>>();
   const rows = (results || []).map(hydrateInboxRow);
   if (!chatId && rows.length > 0) {
@@ -706,47 +733,76 @@ export async function renameTelegramInboxItem(
   env: Env,
   id: string,
   customName: string,
-  chatId?: string,
+  chatIdOrOpts?: string | { chatId?: string; excludeChatId?: string },
 ): Promise<boolean> {
   await ensureTelegramInboxTable(env);
   const clean = customName.trim().slice(0, 160) || null;
+  const chatId = typeof chatIdOrOpts === 'string' ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === 'object' ? chatIdOrOpts?.excludeChatId : undefined;
   const res = chatId
     ? await env.DB.prepare(
         "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND chat_id = ? AND status = 'queued'",
       )
         .bind(clean, id, String(chatId))
         .run()
-    : await env.DB.prepare(
-        "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND status = 'queued'",
-      )
-        .bind(clean, id)
-        .run();
+    : excludeChatId
+      ? await env.DB.prepare(
+          "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND chat_id != ? AND status = 'queued'",
+        )
+          .bind(clean, id, String(excludeChatId))
+          .run()
+      : await env.DB.prepare(
+          "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND status = 'queued'",
+        )
+          .bind(clean, id)
+          .run();
   return Boolean(res.meta?.changes);
 }
 
-export async function removeTelegramInboxItem(env: Env, id: string, chatId?: string): Promise<boolean> {
+export async function removeTelegramInboxItem(
+  env: Env,
+  id: string,
+  chatIdOrOpts?: string | { chatId?: string; excludeChatId?: string },
+): Promise<boolean> {
   await ensureTelegramInboxTable(env);
+  const chatId = typeof chatIdOrOpts === 'string' ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === 'object' ? chatIdOrOpts?.excludeChatId : undefined;
   const res = chatId
     ? await env.DB.prepare(
         "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND chat_id = ? AND status = 'queued'",
       )
         .bind(id, String(chatId))
         .run()
-    : await env.DB.prepare(
-        "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND status = 'queued'",
-      )
-        .bind(id)
-        .run();
+    : excludeChatId
+      ? await env.DB.prepare(
+          "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND chat_id != ? AND status = 'queued'",
+        )
+          .bind(id, String(excludeChatId))
+          .run()
+      : await env.DB.prepare(
+          "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND status = 'queued'",
+        )
+          .bind(id)
+          .run();
   return Boolean(res.meta?.changes);
 }
 
-export async function clearTelegramInbox(env: Env, chatId?: string): Promise<number> {
+export async function clearTelegramInbox(
+  env: Env,
+  chatIdOrOpts?: string | { chatId?: string; excludeChatId?: string },
+): Promise<number> {
   await ensureTelegramInboxTable(env);
+  const chatId = typeof chatIdOrOpts === 'string' ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === 'object' ? chatIdOrOpts?.excludeChatId : undefined;
   const res = chatId
     ? await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued' AND chat_id = ?")
         .bind(String(chatId))
         .run()
-    : await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued'").run();
+    : excludeChatId
+      ? await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued' AND chat_id != ?")
+          .bind(String(excludeChatId))
+          .run()
+      : await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued'").run();
   return Number(res.meta?.changes || 0);
 }
 
@@ -777,6 +833,7 @@ async function getBotState(env: Env, chatId?: string, isOwner = true): Promise<T
       newAlbumName: String(p.newAlbumName || ''),
       newAlbumPublic: Boolean(p.newAlbumPublic),
       delivery: p.delivery === 'telegram' || p.delivery === 'both' ? p.delivery : 'bunkr',
+      visibility: isOwner ? (p.visibility === 'shared' ? 'shared' : 'private') : 'shared',
       maxParallel: MAX_PARALLEL_RUNNERS,
       autoStart: Boolean(p.autoStart),
       awaitingInput: p.awaitingInput || null,
@@ -805,6 +862,7 @@ async function getBotState(env: Env, chatId?: string, isOwner = true): Promise<T
       newAlbumName: '',
       newAlbumPublic: false,
       delivery: 'both',
+      visibility: 'shared',
       maxParallel: MAX_PARALLEL_RUNNERS,
       autoStart: false,
       awaitingInput: null,
@@ -818,8 +876,8 @@ async function getBotState(env: Env, chatId?: string, isOwner = true): Promise<T
     return initUser;
   }
 
-  // First boot for owner: initialize seamlessly from web Composer's saved defaults
-  const comp = await getComposerState(env);
+  // First boot for owner: initialize seamlessly from Owner's web Composer defaults
+  const comp = await getComposerState(env, 'owner');
   let albumName = '';
   let albumUrl = '';
   let albumCache: CachedAlbumLite[] = [];
@@ -857,6 +915,7 @@ async function getBotState(env: Env, chatId?: string, isOwner = true): Promise<T
     newAlbumName: comp.newAlbumName || '',
     newAlbumPublic: Boolean(comp.newAlbumPublic),
     delivery: comp.config.delivery || 'bunkr',
+    visibility: 'private',
     maxParallel: MAX_PARALLEL_RUNNERS,
     autoStart: false,
     awaitingInput: null,
@@ -874,18 +933,26 @@ async function saveBotState(env: Env, state: TelegramBotState): Promise<void> {
   await saveSettingKey(env, state.stateKey || BOT_STATE_KEY, state);
 }
 
-async function getAlbumsCached(env: Env, state: TelegramBotState, force = false): Promise<CachedAlbumLite[]> {
+async function getAlbumsCached(
+  env: Env,
+  state: TelegramBotState,
+  force = false,
+  isOwner = true,
+): Promise<CachedAlbumLite[]> {
+  const privateIds = isOwner ? new Set<string>() : await getPrivateBunkrAlbumIds(env);
   if (!force && state.albumCache.length > 0 && Date.now() - state.albumCacheAt < ALBUM_CACHE_TTL_MS) {
-    return state.albumCache;
+    return isOwner ? state.albumCache : state.albumCache.filter((a) => !privateIds.has(a.id));
   }
   const raw = await bunkrListAlbums(env);
-  const mapped: CachedAlbumLite[] = raw.map((a) => ({
-    id: String(a.id),
-    name: a.name,
-    url: a.url,
-    uploads: a.uploads,
-    public: a.public,
-  }));
+  const mapped: CachedAlbumLite[] = raw
+    .filter((a) => isOwner || !privateIds.has(String(a.id)))
+    .map((a) => ({
+      id: String(a.id),
+      name: a.name,
+      url: a.url,
+      uploads: a.uploads,
+      public: a.public,
+    }));
   state.albumCache = mapped;
   state.albumCacheAt = Date.now();
   if (state.albumMode === 'existing' && state.albumId) {
@@ -893,6 +960,11 @@ async function getAlbumsCached(env: Env, state: TelegramBotState, force = false)
     if (match) {
       state.albumName = match.name;
       state.albumUrl = match.url;
+    } else if (!isOwner && privateIds.has(state.albumId)) {
+      state.albumMode = 'none';
+      state.albumId = '';
+      state.albumName = '';
+      state.albumUrl = '';
     }
   }
   await saveBotState(env, state);
@@ -1000,7 +1072,9 @@ export async function dispatchTelegramInbox(
     rememberCreatedAlbumInBot?: boolean;
     replyToMessageId?: number | null;
     chatId?: string;
+    excludeChatId?: string;
     isOwner?: boolean;
+    visibility?: JobVisibility;
   },
 ): Promise<{
   jobIds: string[];
@@ -1009,14 +1083,15 @@ export async function dispatchTelegramInbox(
   createdAlbum: BunkrAlbum | null;
   titles: string[];
 }> {
-  await ensureTelegramInboxTable(env);
-  const allQueued = await listTelegramInbox(env, opts.chatId);
+  await Promise.all([ensureTelegramInboxTable(env), ensureVisibilitySchema(env)]);
+  const allQueued = await listTelegramInbox(env, { chatId: opts.chatId, excludeChatId: opts.excludeChatId });
   const wanted = opts.itemIds?.length ? new Set(opts.itemIds) : null;
   const items = wanted ? allQueued.filter((it) => wanted.has(it.id)) : allQueued;
   if (!items.length) {
     throw new Error('No queued Telegram inbox items to start.');
   }
 
+  const jobVisibility: JobVisibility = opts.visibility === 'private' ? 'private' : 'shared';
   const delivery: DeliveryMode = opts.config.delivery || 'bunkr';
   const needsBunkr = delivery === 'bunkr' || delivery === 'both';
 
@@ -1028,7 +1103,14 @@ export async function dispatchTelegramInbox(
   if (needsBunkr) {
     const mode = opts.albumMode || 'none';
     if (mode === 'existing' && opts.albumId) {
-      albumId = String(opts.albumId);
+      const requestedAlbumId = String(opts.albumId);
+      if (opts.isOwner === false) {
+        const privSet = await getPrivateBunkrAlbumIds(env);
+        if (privSet.has(requestedAlbumId)) {
+          throw new Error('Selected Bunkr album is not available.');
+        }
+      }
+      albumId = requestedAlbumId;
       albumName = opts.albumName || null;
       albumUrl = opts.albumUrl || null;
       if (!albumName || !albumUrl) {
@@ -1055,6 +1137,10 @@ export async function dispatchTelegramInbox(
       albumId = String(created.id);
       albumName = created.name;
       albumUrl = created.url;
+      if (jobVisibility === 'private') {
+        await addPrivateBunkrAlbumId(env, albumId).catch(() => {});
+        createdAlbum = { ...created, isPrivate: true };
+      }
     }
   }
 
@@ -1227,8 +1313,8 @@ export async function dispatchTelegramInbox(
     await env.DB.prepare(
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
        progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-       selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+       selected_files, inspection_id, input_size_bytes, destination, visibility, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         jobId,
@@ -1249,6 +1335,7 @@ export async function dispatchTelegramInbox(
         item.inspection_id || null,
         item.size_bytes ?? null,
         delivery,
+        jobVisibility,
         ts,
         ts,
       )
@@ -1314,6 +1401,7 @@ export async function dispatchTelegramInbox(
         action: 'telegram.dispatch',
         message: `Dispatched ${immediateJobIds.length} Telegram inbox job${immediateJobIds.length === 1 ? '' : 's'} (cap ${Math.min(maxParallel, immediateJobIds.length)}×)${deferredJobIds.length > 0 ? ` · ${deferredJobIds.length} waiting on Seedbox` : ''}`,
         entityId: batchId || immediateJobIds[0] || null,
+        visibility: jobVisibility,
         details: { count: immediateJobIds.length, deferred: deferredJobIds.length, maxParallel: Math.min(maxParallel, immediateJobIds.length), runId: dispatched.runId },
       });
     } catch (err) {
@@ -1332,6 +1420,7 @@ export async function dispatchTelegramInbox(
         action: 'telegram.dispatch_failed',
         message: `Telegram dispatch failed (${immediateJobIds.length} job(s)): ${msg}`,
         entityId: batchId || immediateJobIds[0] || null,
+        visibility: jobVisibility,
       });
       throw new Error(msg);
     }
@@ -1342,6 +1431,7 @@ export async function dispatchTelegramInbox(
       action: 'seedbox.deferred',
       message: `Staged ${deferredJobIds.length} Telegram torrent${deferredJobIds.length === 1 ? '' : 's'} on Seedbox — GitHub runner will auto-start at 100%`,
       entityId: batchId || deferredJobIds[0] || null,
+      visibility: jobVisibility,
       details: { deferred: deferredJobIds.length },
     });
   }
@@ -1389,9 +1479,10 @@ async function removeDuplicateInboxItems(env: Env, chatId: string): Promise<numb
   return Number(res.meta?.changes || 0);
 }
 
-async function countActiveJobs(env: Env): Promise<number> {
+async function countActiveJobs(env: Env, allowPrivate = true): Promise<number> {
+  const visAnd = allowPrivate ? '' : "AND COALESCE(visibility, 'shared') = 'shared'";
   const row = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM jobs WHERE status NOT IN ('completed','failed','cancelled')",
+    `SELECT COUNT(*) AS n FROM jobs WHERE status NOT IN ('completed','failed','cancelled') ${visAnd}`,
   ).first<{ n: number }>();
   return Number(row?.n || 0);
 }
@@ -1468,9 +1559,16 @@ function buildMainPanel(
   lines.push(`<code>${escHtml(summarizeShortConfig(config))}</code>`);
   lines.push(`🗂 Album: ${albumSummaryText(state)}`);
   const overflowCount = Math.max(0, items.length - MAX_PARALLEL_RUNNERS);
+  const isOwnerState = !state.stateKey || state.stateKey === BOT_STATE_KEY;
+  const effVis: JobVisibility = isOwnerState ? (state.visibility === 'shared' ? 'shared' : 'private') : 'shared';
   lines.push(
     `📤 Dest: <b>${deliveryBadge(state.delivery)}</b> · ⚡ <b>Max (${MAX_PARALLEL_RUNNERS}) runners</b>${overflowCount > 0 ? ` <i>(+${overflowCount} auto-queued)</i>` : ''}${state.autoStart ? ' · 🚀 <b>Auto-start ON</b>' : ''}`,
   );
+  if (isOwnerState) {
+    lines.push(
+      `👁 History: <b>${effVis === 'private' ? '🔒 Private (Owner only)' : '👥 Shared'}</b>`,
+    );
+  }
 
   const kb: TgInlineButton[][] = [];
   if (items.length > 0) {
@@ -1494,6 +1592,9 @@ function buildMainPanel(
   const row3: TgInlineButton[] = [
     { text: `📤 ${state.delivery === 'both' ? 'Both' : state.delivery === 'telegram' ? 'Telegram' : 'Bunkr'}`, callback_data: 'p:dest' },
   ];
+  if (isOwnerState) {
+    row3.push({ text: effVis === 'private' ? '🔒 Private' : '👥 Shared', callback_data: 'p:vis' });
+  }
   if (items.length > 0) {
     row3.push({ text: `✏️ Items (${items.length})`, callback_data: 'p:items:0' });
     row3.push({ text: '🗑 Clear', callback_data: items.length > 1 ? 'p:clr' : 'p:clr:ok' });
@@ -1749,11 +1850,14 @@ function buildItemsMenu(items: TelegramInboxItem[], page: number): { text: strin
   return { text: lines.join('\n'), keyboard: kb };
 }
 
-async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgInlineButton[][] }> {
+async function buildStatusView(env: Env, allowPrivate = true): Promise<{ text: string; keyboard: TgInlineButton[][] }> {
+  const visAnd = allowPrivate ? '' : "AND COALESCE(visibility, 'shared') = 'shared'";
+  const visAndJ = allowPrivate ? '' : "AND COALESCE(j.visibility, 'shared') = 'shared'";
+  const visAndJ2 = allowPrivate ? '' : "AND COALESCE(j2.visibility, 'shared') = 'shared'";
   const { results: allActive } = await env.DB.prepare(
     `SELECT id, title, status, stage_label, progress_pct, speed_text, eta_sec, album_name, input_size_bytes
      FROM jobs
-     WHERE status NOT IN ('completed','failed','cancelled')
+     WHERE status NOT IN ('completed','failed','cancelled') ${visAnd}
      ORDER BY progress_pct DESC, created_at ASC LIMIT 60`,
   ).all<Record<string, unknown>>();
 
@@ -1763,9 +1867,11 @@ async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgIn
      FROM jobs j
      WHERE j.status = 'failed'
        AND j.created_at >= ?
+       ${visAndJ}
        AND NOT EXISTS (
          SELECT 1 FROM jobs j2
          WHERE j2.source_url_hash = j.source_url_hash
+           ${visAndJ2}
            AND j2.status NOT IN ('failed','cancelled')
        )
      ORDER BY j.updated_at DESC LIMIT 20`,
@@ -1877,24 +1983,25 @@ async function buildStatusView(env: Env): Promise<{ text: string; keyboard: TgIn
 
   kb.push([
     { text: '🔄 Refresh', callback_data: 'p:stat' },
-    { text: '🧹 Clean GH Runs', callback_data: 'p:clean' },
+    ...(allowPrivate ? [{ text: '🧹 Clean GH Runs', callback_data: 'p:clean' }] : []),
     { text: '⬅ Inbox', callback_data: 'p:main' },
   ]);
 
   return { text: lines.join('\n'), keyboard: kb };
 }
 
-async function buildRecentView(env: Env): Promise<{ text: string; keyboard: TgInlineButton[][] }> {
+async function buildRecentView(env: Env, allowPrivate = true): Promise<{ text: string; keyboard: TgInlineButton[][] }> {
+  const visAnd = allowPrivate ? '' : "AND COALESCE(j.visibility, 'shared') = 'shared'";
   const { results } = await env.DB.prepare(
     `SELECT j.id, j.title, j.input_size_bytes, j.output_size_bytes, j.album_name, j.album_url, j.destination,
             (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
      FROM jobs j
-     WHERE j.status = 'completed'
+     WHERE j.status = 'completed' ${visAnd}
      ORDER BY j.completed_at DESC LIMIT 8`,
   ).all<Record<string, unknown>>();
 
   const settings = await getAppSettings(env);
-  const stats = await getDashboardStats(env, settings.monthlyMinuteBudget);
+  const stats = await getDashboardStats(env, settings.monthlyMinuteBudget, allowPrivate ? 'all' : 'shared');
 
   const lines = [
     `📜 <b>Recent Completed</b> · Total saved: <b>${fmtSize(stats.totalSavedBytes)}</b> (${stats.savedPct}%)`,
@@ -2235,13 +2342,15 @@ function extractUrlsWithNames(text: string): Array<{ url: string; customName: st
 async function checkDuplicate(
   env: Env,
   hashInput: string,
+  allowPrivate = true,
 ): Promise<{ isDup: boolean; url: string | null }> {
   const hash = await sha256Hex(hashInput);
+  const visAnd = allowPrivate ? '' : "AND COALESCE(j.visibility, 'shared') = 'shared'";
   const existing = await env.DB.prepare(
     `SELECT j.album_url,
             (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
      FROM jobs j
-     WHERE j.source_url_hash = ? AND j.status = 'completed'
+     WHERE j.source_url_hash = ? AND j.status = 'completed' ${visAnd}
      ORDER BY j.completed_at DESC LIMIT 1`,
   )
     .bind(hash)
@@ -2446,7 +2555,7 @@ export async function handleTelegramWebhook(
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
 
-  await ensureTelegramInboxTable(env);
+  await Promise.all([ensureTelegramInboxTable(env), ensureVisibilitySchema(env)]);
 
   let activeChatId = ownerId;
   try {
@@ -2618,7 +2727,7 @@ async function handleMessage(
           getBotState(env, ownerId, isOwner),
           hooks.listCustomPresets(env),
           listTelegramInbox(env, ownerId),
-          countActiveJobs(env),
+          countActiveJobs(env, isOwner),
         ]);
         const allPresets = [...BUILTIN_PRESETS, ...customPresets];
         const view = buildMainPanel(
@@ -2635,6 +2744,7 @@ async function handleMessage(
 
     // Ultra-fast 1-batch D1 check (queued inbox + completed duplicate check in ONE HTTP round-trip!)
     const uniqHash = await sha256Hex(`tg:uniq:${mediaInfo.media.file_unique_id}`);
+    const dupVisAnd = isOwner ? '' : "AND COALESCE(j.visibility, 'shared') = 'shared'";
     const batchRes = await env.DB.batch([
       env.DB.prepare(
         "SELECT id, message_id, file_unique_id, title, created_at FROM telegram_inbox WHERE chat_id = ? AND status = 'queued' ORDER BY created_at DESC LIMIT ?",
@@ -2643,7 +2753,7 @@ async function handleMessage(
         `SELECT j.album_url,
                 (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
          FROM jobs j
-         WHERE j.source_url_hash = ? AND j.status = 'completed'
+         WHERE j.source_url_hash = ? AND j.status = 'completed' ${dupVisAnd}
          ORDER BY j.completed_at DESC LIMIT 1`,
       ).bind(uniqHash),
     ]);
@@ -2682,7 +2792,7 @@ async function handleMessage(
           getBotState(env, ownerId, isOwner),
           hooks.listCustomPresets(env),
           listTelegramInbox(env, ownerId),
-          countActiveJobs(env),
+          countActiveJobs(env, isOwner),
         ]);
         const allPresets = [...BUILTIN_PRESETS, ...customPresets];
         const view = buildMainPanel(
@@ -2799,7 +2909,7 @@ async function handleMessage(
     state.awaitingInput = null;
 
     if (cmd === '/start' || cmd === '/menu' || cmd === '/panel' || cmd === '/inbox') {
-      const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+      const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
       const view = buildMainPanel(items, state, allPresets, undefined, activeCnt);
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
@@ -2874,7 +2984,7 @@ async function handleMessage(
       let albums: CachedAlbumLite[] = [];
       let errMsg: string | undefined;
       try {
-        albums = await getAlbumsCached(env, state, false);
+        albums = await getAlbumsCached(env, state, false, isOwner);
       } catch (e) {
         errMsg = e instanceof Error ? e.message : 'Failed to load Bunkr albums';
       }
@@ -2894,18 +3004,18 @@ async function handleMessage(
 
     if (cmd === '/status') {
       await hooks.reconcileActiveJobs(env, { force: true }).catch(() => {});
-      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { forceNew: true });
+      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { forceNew: true });
       return;
     }
 
     if (cmd === '/recent') {
-      await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env), { forceNew: true });
+      await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env, isOwner), { forceNew: true });
       return;
     }
 
     if (cmd === '/stats') {
       const settings = await getAppSettings(env);
-      const stats = await getDashboardStats(env, settings.monthlyMinuteBudget);
+      const stats = await getDashboardStats(env, settings.monthlyMinuteBudget, isOwner ? 'all' : 'shared');
       const txt = [
         '📈 <b>Squash Compression Stats</b>',
         '',
@@ -2946,7 +3056,7 @@ async function handleMessage(
     }
 
     if (cmd === '/sync') {
-      await syncStateFromWebComposer(env, state);
+      await syncStateFromWebComposer(env, state, isOwner);
       const items = await listTelegramInbox(env, ownerId);
       const view = buildMainPanel(items, state, allPresets, '🔄 Synced preset, album & runners from Squash web app');
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
@@ -3012,7 +3122,7 @@ async function handleMessage(
     }
 
     if (cmd === '/cancel' && arg) {
-      const res = await cancelJobFromBot(env, arg.trim());
+      const res = await cancelJobFromBot(env, arg.trim(), isOwner);
       await tgApi(botToken, 'sendMessage', { chat_id: ownerId, text: res });
       return;
     }
@@ -3116,7 +3226,7 @@ async function handleMessage(
       }
       const stype = classifySourceUrl(entry.url, 'auto');
       const title = filenameFromUrl(entry.url);
-      const dup = await checkDuplicate(env, entry.url);
+      const dup = await checkDuplicate(env, entry.url, isOwner);
       const id = randomId('tgi');
       await env.DB.prepare(
         `INSERT INTO telegram_inbox
@@ -3137,7 +3247,7 @@ async function handleMessage(
       const [freshState, updated, activeCnt] = await Promise.all([
         getBotState(env, ownerId, isOwner),
         listTelegramInbox(env, ownerId),
-        countActiveJobs(env),
+        countActiveJobs(env, isOwner),
       ]);
       freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
       if (
@@ -3169,8 +3279,8 @@ async function handleMessage(
   });
 }
 
-async function syncStateFromWebComposer(env: Env, state: TelegramBotState): Promise<void> {
-  const comp = await getComposerState(env);
+async function syncStateFromWebComposer(env: Env, state: TelegramBotState, isOwner = true): Promise<void> {
+  const comp = await getComposerState(env, isOwner ? 'owner' : 'shared');
   state.presetId = comp.presetId || 'asmr-av1-essential';
   state.crfOverride = null;
   state.speedOverride = null;
@@ -3184,7 +3294,7 @@ async function syncStateFromWebComposer(env: Env, state: TelegramBotState): Prom
   state.maxParallel = MAX_PARALLEL_RUNNERS;
   if (comp.config.delivery) state.delivery = comp.config.delivery;
   if (state.albumMode === 'existing' && state.albumId) {
-    const albums = await getAlbumsCached(env, state, true).catch(() => state.albumCache);
+    const albums = await getAlbumsCached(env, state, true, isOwner).catch(() => state.albumCache);
     const found = albums.find((a) => a.id === state.albumId);
     state.albumName = found?.name || '';
     state.albumUrl = found?.url || '';
@@ -3195,8 +3305,8 @@ async function syncStateFromWebComposer(env: Env, state: TelegramBotState): Prom
   await saveBotState(env, state);
 }
 
-async function cancelJobFromBot(env: Env, jobId: string): Promise<string> {
-  const res = await cancelJobCleanly(env, jobId, 'telegram');
+async function cancelJobFromBot(env: Env, jobId: string, allowPrivate = true): Promise<string> {
+  const res = await cancelJobCleanly(env, jobId, 'telegram', allowPrivate);
   if (!res.found) return 'Job not found.';
   if (res.alreadyDone) return `Job already ${res.status}.`;
   const parts: string[] = [];
@@ -3229,6 +3339,7 @@ async function triggerBotBatchStart(
   }
 
   const isOwner = !state.stateKey || state.stateKey === BOT_STATE_KEY;
+  const effVis: JobVisibility = isOwner ? (state.visibility === 'shared' ? 'shared' : 'private') : 'shared';
   const { preset, config } = resolveEffectiveConfig(state, allPresets);
   const launched = await dispatchTelegramInbox(env, {
     itemIds: opts?.itemIds,
@@ -3246,6 +3357,7 @@ async function triggerBotBatchStart(
     replyToMessageId: state.lastMessageId,
     chatId: ownerId,
     isOwner,
+    visibility: effVis,
   });
 
   // Reload bot state in case newly created album was remembered
@@ -3338,15 +3450,28 @@ async function handleCallback(
 
   if (data === 'p:main') {
     state.awaitingInput = null;
-    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, undefined, activeCnt), { editMessageId: msgId });
     await answer();
     return;
   }
 
+  if (data === 'p:vis') {
+    if (!isOwner) {
+      await answer('Shared history mode', false);
+      return;
+    }
+    state.visibility = state.visibility === 'shared' ? 'private' : 'shared';
+    await saveBotState(env, state);
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
+    await answer(state.visibility === 'private' ? '🔒 Private (Owner only)' : '👥 Shared history');
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, undefined, activeCnt), { editMessageId: msgId });
+    return;
+  }
+
   if (data === 'p:rmdups') {
     const removed = await removeDuplicateInboxItems(env, ownerId);
-    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
     await answer(removed > 0 ? `Removed ${removed} duplicate${removed === 1 ? '' : 's'}` : 'No duplicates in inbox');
     await showOrEditPanel(
       env,
@@ -3376,7 +3501,7 @@ async function handleCallback(
     let albums: CachedAlbumLite[] = [];
     let errMsg: string | undefined;
     try {
-      albums = await getAlbumsCached(env, state, false);
+      albums = await getAlbumsCached(env, state, false, isOwner);
     } catch (e) {
       errMsg = e instanceof Error ? e.message : 'Failed to fetch albums';
     }
@@ -3389,7 +3514,7 @@ async function handleCallback(
     let albums: CachedAlbumLite[] = [];
     let errMsg: string | undefined;
     try {
-      albums = await getAlbumsCached(env, state, true);
+      albums = await getAlbumsCached(env, state, true, isOwner);
       await answer(`Loaded ${albums.length} album(s)`);
     } catch (e) {
       errMsg = e instanceof Error ? e.message : 'Refresh failed';
@@ -3688,7 +3813,7 @@ async function handleCallback(
 
   // Sync from web Composer
   if (data === 'p:sync') {
-    await syncStateFromWebComposer(env, state);
+    await syncStateFromWebComposer(env, state, isOwner);
     await answer('Synced from Squash web app');
     const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, '🔄 Synced defaults from web app'), {
@@ -3745,16 +3870,16 @@ async function handleCallback(
   // Status / Recent / Clean runs / Cancel / Retry / Live Move Album
   if (data === 'p:stat') {
     await hooks.reconcileActiveJobs(env, { force: true }).catch(() => {});
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     await answer('Refreshed');
     return;
   }
 
   if (data === 'p:retryfail') {
-    const res = await hooks.retryFailedBatch(env);
+    const res = await hooks.retryFailedBatch(env, { allowPrivate: isOwner });
     if (res.ok) {
       await answer(`🔁 Retrying ${res.jobIds.length} failed job(s) in 1 batch`);
-      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     } else {
       await answer(res.error || 'No failed jobs to retry', true);
     }
@@ -3762,7 +3887,7 @@ async function handleCallback(
   }
 
   if (data === 'p:recent') {
-    await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env, isOwner), { editMessageId: msgId });
     await answer();
     return;
   }
@@ -3813,15 +3938,15 @@ async function handleCallback(
 
   if (data.startsWith('p:cancel:')) {
     const jid = data.slice(9);
-    const msg = await cancelJobFromBot(env, jid);
+    const msg = await cancelJobFromBot(env, jid, isOwner);
     await answer(msg);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
 
   if (data.startsWith('retry:')) {
     const jid = data.slice(6);
-    const res = await hooks.retryJobById(env, jid);
+    const res = await hooks.retryJobById(env, jid, { allowPrivate: isOwner });
     if (res.ok) {
       await answer(`🔁 Retrying ${trunc(res.title || jid, 30)}`);
       await tgApi(botToken, 'sendMessage', {
@@ -3837,7 +3962,7 @@ async function handleCallback(
   }
 
   if (data === 'p:canall') {
-    const activeCnt = await countActiveJobs(env);
+    const activeCnt = await countActiveJobs(env, isOwner);
     if (activeCnt === 0) {
       await answer('No active jobs to cancel');
       return;
@@ -3863,21 +3988,24 @@ async function handleCallback(
   }
 
   if (data === 'p:canall:ok') {
+    const visAnd = isOwner ? '' : "AND COALESCE(visibility, 'shared') = 'shared'";
     const { results: activeRows } = await env.DB.prepare(
-      "SELECT id, gh_run_id, config_json FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100",
+      `SELECT id, gh_run_id, config_json FROM jobs WHERE status NOT IN ('completed','failed','cancelled') ${visAnd} LIMIT 100`,
     ).all<{ id: string; gh_run_id: number | null; config_json: string | null }>();
     const rows = activeRows || [];
     const runIdSet = new Set<number>(
       rows.map((r) => r.gh_run_id).filter((x): x is number => typeof x === 'number' && x > 0),
     );
-    // Also cancel any active/queued Runner runs whose gh_run_id wasn't backfilled yet
-    const recent = await listRecentRuns(env, 15).catch(() => []);
-    for (const rr of recent) {
-      if (
-        isRunnerWorkflowName(rr.name) &&
-        ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(rr.status)
-      ) {
-        runIdSet.add(rr.id);
+    // Only sweep orphan GH runs when owner cancels all (never touch owner runs from a shared account)
+    if (isOwner) {
+      const recent = await listRecentRuns(env, 15).catch(() => []);
+      for (const rr of recent) {
+        if (
+          isRunnerWorkflowName(rr.name) &&
+          ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(rr.status)
+        ) {
+          runIdSet.add(rr.id);
+        }
       }
     }
     await Promise.all(Array.from(runIdSet).map((rid) => cancelWorkflowRun(env, rid).catch(() => false)));
@@ -3895,18 +4023,19 @@ async function handleCallback(
       category: 'telegram',
       action: 'job.cancel_all',
       message: `Cancelled all ${rows.length} active job${rows.length === 1 ? '' : 's'} via Telegram (${runIdSet.size} GitHub run(s) stopped)`,
+      visibility: isOwner ? 'private' : 'shared',
       details: { jobs: rows.length, runs: runIdSet.size },
     });
     await answer(`Cancelled ${rows.length} job(s)`);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
 
   if (data.startsWith('p:moveall:')) {
     const page = Number(data.slice(10)) || 0;
     const [albums, activeCnt] = await Promise.all([
-      getAlbumsCached(env, state, false).catch(() => state.albumCache),
-      countActiveJobs(env),
+      getAlbumsCached(env, state, false, isOwner).catch(() => state.albumCache),
+      countActiveJobs(env, isOwner),
     ]);
     const perPage = 6;
     const totalPages = Math.max(1, Math.ceil(albums.length / perPage));
@@ -3938,6 +4067,13 @@ async function handleCallback(
 
   if (data.startsWith('p:maset:')) {
     const target = data.slice(8);
+    if (!isOwner && target !== 'none') {
+      const privSet = await getPrivateBunkrAlbumIds(env);
+      if (privSet.has(target)) {
+        await answer('Album not available', true);
+        return;
+      }
+    }
     const album =
       target === 'none'
         ? { id: null, name: null, url: null }
@@ -3945,16 +4081,17 @@ async function handleCallback(
             const f = state.albumCache.find((a) => a.id === target);
             return { id: target, name: f?.name || `Album #${target}`, url: f?.url || null };
           })();
+    const visAnd = isOwner ? '' : "AND COALESCE(visibility, 'shared') = 'shared'";
     const { results: activeRows } = await env.DB.prepare(
-      "SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100",
+      `SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') ${visAnd} LIMIT 100`,
     ).all<{ id: string }>();
     let moved = 0;
     for (const r of activeRows || []) {
-      const res = await hooks.reassignJobAlbum(env, r.id, album);
+      const res = await hooks.reassignJobAlbum(env, r.id, album, { allowPrivate: isOwner });
       if (res.ok) moved++;
     }
     await answer(`Moved ${moved} active job(s) → ${album.name || 'No Album'}`);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
 
@@ -3962,7 +4099,7 @@ async function handleCallback(
     const parts = data.split(':');
     const jid = parts[2];
     const page = Number(parts[3]) || 0;
-    const albums = await getAlbumsCached(env, state, false).catch(() => state.albumCache);
+    const albums = await getAlbumsCached(env, state, false, isOwner).catch(() => state.albumCache);
     const perPage = 6;
     const totalPages = Math.max(1, Math.ceil(albums.length / perPage));
     const p = Math.max(0, Math.min(totalPages - 1, page));
@@ -3995,6 +4132,13 @@ async function handleCallback(
     const parts = data.split(':');
     const jid = parts[2];
     const target = parts[3];
+    if (!isOwner && target !== 'none') {
+      const privSet = await getPrivateBunkrAlbumIds(env);
+      if (privSet.has(target)) {
+        await answer('Album not available', true);
+        return;
+      }
+    }
     const album =
       target === 'none'
         ? { id: null, name: null, url: null }
@@ -4002,9 +4146,9 @@ async function handleCallback(
             const f = state.albumCache.find((a) => a.id === target);
             return { id: target, name: f?.name || `Album #${target}`, url: f?.url || null };
           })();
-    const res = await hooks.reassignJobAlbum(env, jid, album);
+    const res = await hooks.reassignJobAlbum(env, jid, album, { allowPrivate: isOwner });
     await answer(res.ok ? `Moved to ${album.name || 'No Album'}` : res.error || 'Could not move', !res.ok);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
 
@@ -4285,11 +4429,14 @@ export async function reassignSingleJobAlbum(
   env: Env,
   jobId: string,
   album: { id: string | null; name: string | null; url: string | null },
+  opts?: { allowPrivate?: boolean },
 ): Promise<{ ok: boolean; status?: string; error?: string }> {
-  const row = await env.DB.prepare('SELECT id, status FROM jobs WHERE id = ?')
+  const row = await env.DB.prepare('SELECT id, status, visibility FROM jobs WHERE id = ?')
     .bind(jobId)
-    .first<{ id: string; status: string }>();
-  if (!row) return { ok: false, error: 'Job not found' };
+    .first<{ id: string; status: string; visibility?: string | null }>();
+  if (!row || (opts?.allowPrivate === false && row.visibility === 'private')) {
+    return { ok: false, error: 'Job not found' };
+  }
   if (['completed', 'failed', 'cancelled'].includes(row.status)) {
     return { ok: false, error: `Job already ${row.status}` };
   }

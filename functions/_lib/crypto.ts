@@ -1,3 +1,5 @@
+import type { UserRole } from '../../shared/types.ts';
+
 const te = new TextEncoder();
 const td = new TextDecoder();
 
@@ -59,6 +61,18 @@ export async function hmacSha256Hex(secret: string, message: Uint8Array | string
   return toHex(sig);
 }
 
+export async function hashPassword(password: string, iterations = 100000): Promise<string> {
+  const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+  const salt = toHex(saltBytes);
+  const baseKey = await crypto.subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: te.encode(salt), iterations },
+    baseKey,
+    256,
+  );
+  return `pbkdf2_sha256:${iterations}:${salt}:${toHex(derived)}`;
+}
+
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.trim().split(':');
   if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') {
@@ -116,14 +130,19 @@ export const COOKIE_MAX_AGE_SEC = 400 * 24 * 60 * 60; // 34,560,000s (Chromium m
 const TOKEN_TTL_SEC = 10 * 365 * 24 * 60 * 60; // 10y inner TTL (re-issued on sliding refresh)
 
 interface SessionPayload {
-  v: number; // session_version from D1 auth_meta
+  v: number; // role session_version from D1
+  r?: UserRole; // omitted on legacy tokens -> treated as 'shared'
   iat: number;
   exp: number;
 }
 
-export async function createSessionToken(sessionVersion: number, secret: string): Promise<string> {
+export async function createSessionToken(
+  sessionVersion: number,
+  secret: string,
+  role: UserRole = 'shared',
+): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  const payload: SessionPayload = { v: sessionVersion, iat: now, exp: now + TOKEN_TTL_SEC };
+  const payload: SessionPayload = { v: sessionVersion, r: role, iat: now, exp: now + TOKEN_TTL_SEC };
   const body = toBase64Url(te.encode(JSON.stringify(payload)));
   const sig = await hmacSha256Hex(secret, body);
   return `${body}.${sig}`;
@@ -131,24 +150,26 @@ export async function createSessionToken(sessionVersion: number, secret: string)
 
 export async function verifySessionToken(
   token: string | null | undefined,
-  expectedVersion: number,
+  expectedVersion: number | { owner: number; shared: number },
   secret: string,
-): Promise<{ valid: boolean; needsRefresh: boolean }> {
-  if (!token || !token.includes('.')) return { valid: false, needsRefresh: false };
+): Promise<{ valid: boolean; needsRefresh: boolean; role: UserRole }> {
+  if (!token || !token.includes('.')) return { valid: false, needsRefresh: false, role: 'shared' };
   const [body, sig] = token.split('.', 2);
-  if (!body || !sig) return { valid: false, needsRefresh: false };
+  if (!body || !sig) return { valid: false, needsRefresh: false, role: 'shared' };
   const expectedSig = await hmacSha256Hex(secret, body);
-  if (!timingSafeEqualStr(sig, expectedSig)) return { valid: false, needsRefresh: false };
+  if (!timingSafeEqualStr(sig, expectedSig)) return { valid: false, needsRefresh: false, role: 'shared' };
   try {
     const parsed = JSON.parse(td.decode(fromBase64Url(body))) as SessionPayload;
     const now = Math.floor(Date.now() / 1000);
-    if (parsed.v !== expectedVersion) return { valid: false, needsRefresh: false };
-    if (typeof parsed.exp !== 'number' || parsed.exp < now) return { valid: false, needsRefresh: false };
+    const role: UserRole = parsed.r === 'owner' ? 'owner' : 'shared';
+    const targetVer = typeof expectedVersion === 'number' ? expectedVersion : expectedVersion[role];
+    if (parsed.v !== targetVer) return { valid: false, needsRefresh: false, role: 'shared' };
+    if (typeof parsed.exp !== 'number' || parsed.exp < now) return { valid: false, needsRefresh: false, role: 'shared' };
     // Refresh sliding cookie if older than 24 hours so every active day resets the 400-day timer!
     const needsRefresh = now - (parsed.iat || 0) >= 86400;
-    return { valid: true, needsRefresh };
+    return { valid: true, needsRefresh, role };
   } catch {
-    return { valid: false, needsRefresh: false };
+    return { valid: false, needsRefresh: false, role: 'shared' };
   }
 }
 

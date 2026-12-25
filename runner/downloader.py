@@ -996,6 +996,47 @@ def _cleanup_aria2_partials(out_dir: str, pre_existing: set[str]) -> None:
             pass
 
 
+def _sanitize_out_name(out_name: str | None) -> str | None:
+    if not out_name:
+        return None
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", out_name).strip().strip(".")
+    return safe or None
+
+
+def _disambiguate_out_name(out_dir: str, out_name: str | None, *, allow_aria2_resume: bool = False) -> str | None:
+    """Ensure a new download never silently overwrites an already-completed file with the same name in out_dir."""
+    safe = _sanitize_out_name(out_name)
+    if not safe:
+        return None
+    target = os.path.join(out_dir, safe)
+    if not os.path.exists(target):
+        return safe
+    if allow_aria2_resume and os.path.exists(target + ".aria2"):
+        return safe
+    # Preserve compound extensions like .tar.gz / .part1.rar when adding numeric suffixes
+    low = safe.lower()
+    stem, ext = os.path.splitext(safe)
+    for compound in (".tar.gz", ".tar.xz", ".tar.bz2"):
+        if low.endswith(compound):
+            stem = safe[: -len(compound)]
+            ext = safe[-len(compound) :]
+            break
+    else:
+        m_part = re.search(r"(\.part\d+\.rar)$", safe, re.I)
+        if m_part:
+            stem = safe[: m_part.start()]
+            ext = m_part.group(1)
+    idx = 2
+    while True:
+        cand = f"{stem} ({idx}){ext}"
+        cand_path = os.path.join(out_dir, cand)
+        if not os.path.exists(cand_path):
+            return cand
+        if allow_aria2_resume and os.path.exists(cand_path + ".aria2"):
+            return cand
+        idx += 1
+
+
 def _resolve_stream_filename(resp: requests.Response, out_name: str | None) -> str:
     fname = out_name
     if not fname:
@@ -1150,7 +1191,9 @@ def _stream_download_resumable(
                 raise RuntimeError(last_error)
 
             if not dest:
-                dest = os.path.join(out_dir, _resolve_stream_filename(resp, out_name))
+                raw_name = _resolve_stream_filename(resp, out_name)
+                unique_name = _disambiguate_out_name(out_dir, raw_name, allow_aria2_resume=False) or raw_name
+                dest = os.path.join(out_dir, unique_name)
 
             if status == 206 and done > 0:
                 cr_start, cr_total = _parse_content_range(resp.headers.get("Content-Range", ""))
@@ -1274,6 +1317,8 @@ def _run_aria2_http(
     _ensure_apt_tool("aria2c", "aria2")
     os.makedirs(out_dir, exist_ok=True)
     pre_existing = set(os.listdir(out_dir))
+    safe_out = _disambiguate_out_name(out_dir, out_name, allow_aria2_resume=True)
+    resuming_aria2 = bool(safe_out and os.path.exists(os.path.join(out_dir, safe_out + ".aria2")))
     cmd = [
         "aria2c",
         "--dir", out_dir,
@@ -1291,12 +1336,11 @@ def _run_aria2_http(
         "--summary-interval=2",
         "--console-log-level=warn",
         "--download-result=hide",
-        "--allow-overwrite=true",
     ]
-    if out_name:
-        safe_out = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", out_name).strip().strip(".")
-        if safe_out:
-            cmd.extend(["--out", safe_out])
+    if resuming_aria2:
+        cmd.append("--allow-overwrite=true")
+    if safe_out:
+        cmd.extend(["--out", safe_out])
     if cookies_file:
         cmd.extend(["--load-cookies", cookies_file])
     for k, v in headers.items():
@@ -1368,7 +1412,7 @@ def _run_aria2_http(
         fb_url,
         out_dir,
         fb_headers,
-        out_name=out_name,
+        out_name=safe_out or out_name,
         progress_cb=progress_cb,
         refresh_url_fn=refresh_url_fn,
         cancel_check=cancel_check,

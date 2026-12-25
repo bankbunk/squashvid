@@ -1,6 +1,6 @@
 import type { Env } from './env.ts';
 import { nowIso, randomId, safeJsonParse } from './env.ts';
-import type { ActivityLogCategory, ActivityLogEntry, ActivityLogLevel } from '../../shared/types.ts';
+import type { ActivityLogCategory, ActivityLogEntry, ActivityLogLevel, JobVisibility } from '../../shared/types.ts';
 
 export const ACTIVITY_LOG_RETENTION_DAYS = 14;
 const ACTIVITY_LOG_MAX_ROWS = 5000;
@@ -25,12 +25,15 @@ export async function ensureActivityLogTable(env: Env): Promise<void> {
         action TEXT NOT NULL,
         message TEXT NOT NULL,
         entity_id TEXT,
-        details_json TEXT
+        details_json TEXT,
+        visibility TEXT NOT NULL DEFAULT 'shared'
       )`,
     ),
     env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(created_at DESC)'),
     env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_activity_logs_cat_created ON activity_logs(category, created_at DESC)'),
   ]);
+  await env.DB.prepare("ALTER TABLE activity_logs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'").run().catch(() => {});
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_activity_logs_vis_created ON activity_logs(visibility, created_at DESC)').run().catch(() => {});
   tableReady = true;
 }
 
@@ -92,6 +95,7 @@ export async function logActivity(
     message: string;
     entityId?: string | null;
     details?: Record<string, unknown> | null;
+    visibility?: JobVisibility;
   },
 ): Promise<void> {
   try {
@@ -105,12 +109,13 @@ export async function logActivity(
     const message = String(entry.message || '').replace(/\s+/g, ' ').trim().slice(0, 420);
     const entityId = entry.entityId ? String(entry.entityId).trim().slice(0, 96) : null;
     const detailsJson = sanitizeDetails(entry.details);
+    const visibility: JobVisibility = entry.visibility === 'private' ? 'private' : 'shared';
 
     await env.DB.prepare(
-      `INSERT INTO activity_logs (id, created_at, level, category, action, message, entity_id, details_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO activity_logs (id, created_at, level, category, action, message, entity_id, details_json, visibility)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-      .bind(id, ts, level, category, action, message, entityId, detailsJson)
+      .bind(id, ts, level, category, action, message, entityId, detailsJson, visibility)
       .run();
 
     if (Date.now() - lastPruneMs >= PRUNE_INTERVAL_MS) {
@@ -128,6 +133,7 @@ export async function listActivityLogs(
     level?: string;
     q?: string;
     limit?: number;
+    allowPrivate?: boolean;
   } = {},
 ): Promise<{ logs: ActivityLogEntry[]; retentionDays: number; totalCount: number }> {
   await ensureActivityLogTable(env);
@@ -135,6 +141,9 @@ export async function listActivityLogs(
 
   const clauses: string[] = ['created_at >= ?'];
   const binds: unknown[] = [cutoffIso()];
+  if (!opts.allowPrivate) {
+    clauses.push("COALESCE(visibility, 'shared') = 'shared'");
+  }
 
   const cat = String(opts.category || '').trim().toLowerCase();
   if (cat && cat !== 'all') {
@@ -160,7 +169,7 @@ export async function listActivityLogs(
 
   const [rowsRes, countRow] = await Promise.all([
     env.DB.prepare(
-      `SELECT id, created_at, level, category, action, message, entity_id, details_json
+      `SELECT id, created_at, level, category, action, message, entity_id, details_json, visibility
        FROM activity_logs ${whereSql}
        ORDER BY created_at DESC LIMIT ?`,
     )
@@ -180,6 +189,7 @@ export async function listActivityLogs(
     message: String(r.message || ''),
     entity_id: r.entity_id ? String(r.entity_id) : null,
     details: r.details_json ? safeJsonParse<Record<string, unknown> | null>(String(r.details_json), null) : null,
+    visibility: r.visibility === 'private' ? 'private' : 'shared',
   }));
 
   return {
@@ -189,8 +199,10 @@ export async function listActivityLogs(
   };
 }
 
-export async function clearActivityLogs(env: Env): Promise<number> {
+export async function clearActivityLogs(env: Env, allowPrivate = true): Promise<number> {
   await ensureActivityLogTable(env);
-  const res = await env.DB.prepare('DELETE FROM activity_logs').run();
+  const res = allowPrivate
+    ? await env.DB.prepare('DELETE FROM activity_logs').run()
+    : await env.DB.prepare("DELETE FROM activity_logs WHERE COALESCE(visibility, 'shared') = 'shared'").run();
   return Number((res.meta as { changes?: number } | undefined)?.changes || 0);
 }

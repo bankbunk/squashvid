@@ -51,6 +51,7 @@ export interface TorrentFileBrowserProps {
   editingNameKey: string | null;
   onEditingNameKeyChange: (key: string | null) => void;
   showTorrentControls?: boolean;
+  isPublicRepo?: boolean;
   isPrivate?: boolean;
   trackerTier?: TorrentTrackerTier;
   trackerLabel?: string | null;
@@ -128,6 +129,7 @@ export function TorrentFileBrowser({
   editingNameKey,
   onEditingNameKeyChange,
   showTorrentControls = false,
+  isPublicRepo = false,
   isPrivate = false,
   trackerTier,
   trackerLabel = null,
@@ -347,8 +349,9 @@ export function TorrentFileBrowser({
         mode: showTorrentControls ? packMode : 'parallel',
         noCompress: showTorrentControls ? noCompress : false,
         packAllZip: showTorrentControls ? noCompress && packZip : false,
+        oneVideoPerRunner: !showTorrentControls || Boolean(isPublicRepo),
       }),
-    [files, selectedIds, showTorrentControls, packMode, noCompress, packZip],
+    [files, selectedIds, showTorrentControls, packMode, noCompress, packZip, isPublicRepo],
   );
 
   const renamedCount = useMemo(
@@ -839,7 +842,11 @@ export function TorrentFileBrowser({
                     className={`seg-btn accent ${packMode === 'parallel' ? 'active' : ''}`}
                     style={{ padding: '3px 8px', fontSize: 11 }}
                     onClick={() => onPackModeChange?.('parallel')}
-                    title="1/Video (recommended): 1 dedicated runner per >=200 MB video for full 5h budget, max quality, and individual previews"
+                    title={
+                      isPublicRepo
+                        ? '1/Video (recommended): 1 dedicated runner per video for max parallel speed, full 5h budget, and individual previews'
+                        : '1/Video (recommended): 1 dedicated runner per >=200 MB video for full 5h budget, max quality, and individual previews'
+                    }
                   >
                     1/Video
                   </button>

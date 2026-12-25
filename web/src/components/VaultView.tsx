@@ -9,13 +9,15 @@ import {
   FolderPlus,
   HardDrive,
   Loader2,
+  Lock,
   RefreshCw,
   Search,
   Send,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
-import type { BunkrAlbum, BunkrUploadFile, TelegramRecipientOption } from '@shared/types.ts';
+import type { BunkrAlbum, BunkrUploadFile, TelegramRecipientOption, UserRole } from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 import { copyToClipboard, fmtBytes, fmtUnixTime, formatBunkrAlbumUrl } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
@@ -25,7 +27,9 @@ import { TelegramRecipientModal } from './TelegramRecipientModal.tsx';
 const PAGE_SIZE = 25;
 
 interface VaultViewProps {
+  role?: UserRole;
   albums: BunkrAlbum[];
+  onAlbumsChange?: (next: BunkrAlbum[]) => void;
   albumsLoading?: boolean;
   onRefreshAlbums: () => Promise<void>;
   telegramRecipients?: TelegramRecipientOption[];
@@ -36,7 +40,9 @@ interface VaultViewProps {
 }
 
 export function VaultView({
+  role = 'shared',
   albums,
+  onAlbumsChange,
   albumsLoading = false,
   onRefreshAlbums,
   telegramRecipients = [],
@@ -58,7 +64,9 @@ export function VaultView({
   const [albumName, setAlbumName] = useState('');
   const [albumDesc, setAlbumDesc] = useState('');
   const [albumPublic, setAlbumPublic] = useState(false);
+  const [albumOwnerPrivate, setAlbumOwnerPrivate] = useState(role === 'owner');
   const [creatingAlbum, setCreatingAlbum] = useState(false);
+  const [togglingAlbumId, setTogglingAlbumId] = useState<number | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<BunkrUploadFile | null>(null);
   const [vaultPreview, setVaultPreview] = useState<CustomLightboxPreview | null>(null);
@@ -140,17 +148,49 @@ export function VaultView({
     if (!albumName.trim()) return;
     setCreatingAlbum(true);
     try {
-      await api.createAlbum({ name: albumName.trim(), description: albumDesc.trim(), public: albumPublic });
-      notify(`Created album "${albumName.trim()}"`, 'ok');
+      await api.createAlbum({
+        name: albumName.trim(),
+        description: albumDesc.trim(),
+        public: albumPublic,
+        isPrivate: role === 'owner' ? albumOwnerPrivate : false,
+      });
+      notify(
+        role === 'owner' && albumOwnerPrivate
+          ? `Created private album "${albumName.trim()}"`
+          : `Created album "${albumName.trim()}"`,
+        'ok',
+      );
       setAlbumName('');
       setAlbumDesc('');
       setAlbumPublic(false);
+      setAlbumOwnerPrivate(role === 'owner');
       setNewAlbumOpen(false);
       await onRefreshAlbums();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to create album', 'err');
     } finally {
       setCreatingAlbum(false);
+    }
+  }
+
+  async function handleToggleAlbumPrivacy(album: BunkrAlbum) {
+    if (togglingAlbumId !== null) return;
+    const nextPriv = !album.isPrivate;
+    setTogglingAlbumId(album.id);
+    try {
+      await api.setAlbumPrivacy(album.id, nextPriv);
+      onAlbumsChange?.(albums.map((a) => (a.id === album.id ? { ...a, isPrivate: nextPriv } : a)));
+      notify(
+        nextPriv
+          ? `Album "${album.name}" is now Private (hidden from Shared account)`
+          : `Album "${album.name}" is now visible to Shared account`,
+        'ok',
+      );
+      void onRefreshAlbums();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not update album visibility', 'err');
+    } finally {
+      setTogglingAlbumId(null);
     }
   }
 
@@ -182,6 +222,7 @@ export function VaultView({
         albumName: alb?.name || null,
         albumUrl: alb?.url || null,
         recipients: recipientIds,
+        visibility: role === 'owner' ? 'private' : 'shared',
       });
       notify(
         `Queued "${(tgTarget.original || tgTarget.name).slice(0, 50)}" → Telegram (${recipientIds.length} user${recipientIds.length === 1 ? '' : 's'})`,
@@ -249,7 +290,14 @@ export function VaultView({
             <a href="https://dash.bunkr.cr/dashboard" target="_blank" rel="noreferrer" className="btn btn-sm">
               Dashboard <ExternalLink size={11} />
             </a>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => setNewAlbumOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => {
+                setAlbumOwnerPrivate(role === 'owner');
+                setNewAlbumOpen(true);
+              }}
+            >
               <FolderPlus size={13} /> New Album
             </button>
           </div>
@@ -301,18 +349,28 @@ export function VaultView({
                         <span className="vault-album-name" title={a.name}>
                           {a.name}
                         </span>
-                        <span
-                          className={`badge ${a.public === false ? 'rose' : a.download ? 'amber' : 'green'}`}
-                          title={
-                            a.public === false
-                              ? 'Album link disabled on Bunkr'
-                              : a.download
-                                ? 'Publicly listed on bunkr-albums.io'
-                                : 'Unlisted — accessible via direct link, hidden from bunkr-albums.io'
-                          }
-                        >
-                          {a.public === false ? 'link off' : a.download ? 'listed' : 'unlisted'}
-                        </span>
+                        <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                          {role === 'owner' && a.isPrivate ? (
+                            <span
+                              className="badge purple"
+                              title="Private to Owner — hidden from Shared account"
+                            >
+                              <Lock size={9} aria-hidden="true" /> private
+                            </span>
+                          ) : null}
+                          <span
+                            className={`badge ${a.public === false ? 'rose' : a.download ? 'amber' : 'green'}`}
+                            title={
+                              a.public === false
+                                ? 'Album link disabled on Bunkr'
+                                : a.download
+                                  ? 'Publicly listed on bunkr-albums.io'
+                                  : 'Unlisted — accessible via direct link, hidden from bunkr-albums.io'
+                            }
+                          >
+                            {a.public === false ? 'link off' : a.download ? 'listed' : 'unlisted'}
+                          </span>
+                        </div>
                       </div>
                       <div className="mono vault-album-meta">
                         <span>
@@ -338,6 +396,32 @@ export function VaultView({
                       <a href={formatBunkrAlbumUrl(a.url)} target="_blank" rel="noreferrer" className="btn btn-xs" style={{ flex: 1 }}>
                         Open <ExternalLink size={10} />
                       </a>
+                      {role === 'owner' ? (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={togglingAlbumId === a.id}
+                          aria-label={
+                            a.isPrivate
+                              ? `Make "${a.name}" visible to Shared account`
+                              : `Hide "${a.name}" from Shared account`
+                          }
+                          title={
+                            a.isPrivate
+                              ? 'Make album & its uploads visible to Shared account'
+                              : 'Hide album & its uploads from Shared account'
+                          }
+                          onClick={() => void handleToggleAlbumPrivacy(a)}
+                        >
+                          {togglingAlbumId === a.id ? (
+                            <Loader2 size={10} className="spin" aria-hidden="true" />
+                          ) : a.isPrivate ? (
+                            <Unlock size={10} aria-hidden="true" />
+                          ) : (
+                            <Lock size={10} aria-hidden="true" />
+                          )}
+                        </button>
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -403,7 +487,7 @@ export function VaultView({
               <option value="none">No album</option>
               {albums.map((a) => (
                 <option key={a.id} value={String(a.id)}>
-                  {a.name}
+                  {a.isPrivate ? '🔒 ' : ''}{a.name}
                 </option>
               ))}
             </select>
@@ -551,7 +635,7 @@ export function VaultView({
                               title={`Filter by album "${alb.name}"`}
                               onClick={() => setAlbumFilter((cur) => (cur === String(alb.id) ? 'all' : String(alb.id)))}
                             >
-                              {alb.name}
+                              {alb.isPrivate ? '🔒 ' : ''}{alb.name}
                             </button>
                           ) : (
                             <span style={{ color: 'var(--text-3)' }}>—</span>
@@ -685,6 +769,16 @@ export function VaultView({
           <input type="checkbox" checked={albumPublic} onChange={(e) => setAlbumPublic(e.target.checked)} />
           <span>List publicly on bunkr-albums.io (leave off for unlisted accessible link)</span>
         </label>
+        {role === 'owner' ? (
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={albumOwnerPrivate}
+              onChange={(e) => setAlbumOwnerPrivate(e.target.checked)}
+            />
+            <span>Private to Owner (hide this album &amp; its uploads from Shared account)</span>
+          </label>
+        ) : null}
       </Modal>
 
       <TelegramRecipientModal

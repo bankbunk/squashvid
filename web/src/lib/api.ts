@@ -9,6 +9,9 @@ import type {
   EncoderConfig,
   InspectedFileItem,
   JobRecord,
+  JobScopeFilter,
+  JobVisibility,
+  OwnerWorkspaceSettings,
   PreflightItemResult,
   PresetDefinition,
   SeedboxHealth,
@@ -20,6 +23,7 @@ import type {
   TelegramInboxItem,
   TelegramRecipientOption,
   TorrentTrackerTier,
+  UserRole,
 } from '@shared/types.ts';
 
 export class ApiError extends Error {
@@ -166,8 +170,12 @@ export interface GofileTokensResponse {
 export interface BootstrapResponse {
   ok: true;
   appName: string;
+  role: UserRole;
   appSettings: AppSettings;
   composerState: ComposerSavedState;
+  ownerSettings?: OwnerWorkspaceSettings;
+  sharedComposerState?: ComposerSavedState;
+  privateAlbumIds?: string[];
   customPresets: PresetDefinition[];
   albums: BunkrAlbum[];
   stats: DashboardStats;
@@ -198,17 +206,23 @@ export interface InspectionResponse {
 }
 
 export const api = {
-  authStatus: () => req<{ authenticated: boolean; appName: string }>('/api/auth/status'),
+  authStatus: () =>
+    req<{ authenticated: boolean; appName: string; role?: UserRole; ownerPasswordConfigured?: boolean }>('/api/auth/status'),
   login: (password: string) =>
-    req<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
+    req<{ ok: boolean; authenticated: boolean; role?: UserRole }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ password }),
     }),
   logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  logoutAll: (includeCurrent = false) =>
-    req<{ ok: boolean; loggedOut: boolean }>('/api/auth/logout-all', {
+  logoutAll: (includeCurrent = false, targetRole?: 'self' | 'shared' | 'all') =>
+    req<{ ok: boolean; loggedOut: boolean; revokedRole?: string }>('/api/auth/logout-all', {
       method: 'POST',
-      body: JSON.stringify({ includeCurrent }),
+      body: JSON.stringify({ includeCurrent, ...(targetRole ? { targetRole } : {}) }),
+    }),
+  updateOwnerPassword: (currentPassword: string, newPassword: string) =>
+    req<{ ok: boolean }>('/api/auth/owner-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
     }),
 
   bootstrap: () => req<BootstrapResponse>('/api/bootstrap'),
@@ -219,10 +233,22 @@ export const api = {
       body: JSON.stringify(state),
     }),
 
+  saveSharedComposerState: (state: Partial<ComposerSavedState>) =>
+    req<{ ok: boolean; state: ComposerSavedState }>('/api/composer-state/shared', {
+      method: 'PUT',
+      body: JSON.stringify(state),
+    }),
+
   saveSettings: (settings: Partial<AppSettings>) =>
     req<{ ok: boolean; settings: AppSettings }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
+    }),
+
+  saveOwnerSettings: (ownerSettings: Partial<OwnerWorkspaceSettings>) =>
+    req<{ ok: boolean; ownerSettings: OwnerWorkspaceSettings }>('/api/settings/owner', {
+      method: 'PUT',
+      body: JSON.stringify(ownerSettings),
     }),
 
   createPreset: (payload: { name: string; description?: string; badge?: string; config: EncoderConfig }) =>
@@ -274,6 +300,7 @@ export const api = {
 
   listJobs: (params?: {
     status?: string;
+    scope?: JobScopeFilter;
     q?: string;
     reconcile?: boolean | 'force';
     fast?: boolean;
@@ -282,12 +309,18 @@ export const api = {
   }) => {
     const qs = new URLSearchParams();
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.scope && params.scope !== 'all') qs.set('scope', params.scope);
     if (params?.q?.trim()) qs.set('q', params.q.trim());
     if (params?.fast) qs.set('fast', '1');
     else if (params?.reconcile === false) qs.set('reconcile', '0');
     else if (params?.reconcile === 'force') qs.set('reconcile', 'force');
     const s = qs.toString();
-    return req<{ ok: boolean; jobs: JobRecord[]; stats: DashboardStats }>(
+    return req<{
+      ok: boolean;
+      jobs: JobRecord[];
+      stats: DashboardStats;
+      scopeCounts?: { all: number; private: number; shared: number };
+    }>(
       `/api/jobs${s ? '?' + s : ''}`,
       params?.signal ? { signal: params.signal } : undefined,
       params?.timeoutMs ?? 15_000,
@@ -331,6 +364,7 @@ export const api = {
     newAlbumName?: string;
     newAlbumPublic?: boolean;
     maxParallel: number;
+    visibility?: JobVisibility;
   }) =>
     req<{
       ok: boolean;
@@ -341,6 +375,12 @@ export const api = {
       createdAlbum?: BunkrAlbum | null;
       warnings?: string[];
     }>('/api/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+
+  setJobVisibility: (id: string, visibility: JobVisibility) =>
+    req<{ ok: boolean; id: string; visibility: JobVisibility }>(
+      `/api/jobs/${encodeURIComponent(id)}/visibility`,
+      { method: 'PATCH', body: JSON.stringify({ visibility }) },
+    ),
 
   updateJobsAlbum: (payload: {
     jobIds: string[];
@@ -435,6 +475,7 @@ export const api = {
     albumName?: string | null;
     albumUrl?: string | null;
     recipients: string[];
+    visibility?: JobVisibility;
   }) =>
     req<{ ok: boolean; jobId: string; recipients: string[] }>('/api/bunkr/uploads/send-telegram', {
       method: 'POST',
@@ -484,8 +525,13 @@ export const api = {
   deleteGofileToken: (id: string) =>
     req<{ ok: boolean }>(`/api/gofile/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listAlbums: () => req<{ ok: boolean; albums: BunkrAlbum[] }>('/api/bunkr/albums'),
-  createAlbum: (payload: { name: string; description?: string; public?: boolean }) =>
+  createAlbum: (payload: { name: string; description?: string; public?: boolean; isPrivate?: boolean }) =>
     req<{ ok: boolean; album: BunkrAlbum }>('/api/bunkr/albums', { method: 'POST', body: JSON.stringify(payload) }),
+  setAlbumPrivacy: (id: number | string, isPrivate: boolean) =>
+    req<{ ok: boolean; id: string; isPrivate: boolean; privateAlbumIds: string[] }>(
+      `/api/bunkr/albums/${encodeURIComponent(String(id))}/privacy`,
+      { method: 'PATCH', body: JSON.stringify({ isPrivate }) },
+    ),
 
   listUploads: (page = 0) =>
     req<{ ok: boolean; files: BunkrUploadFile[]; count: number; basedomain: string }>(
@@ -598,6 +644,7 @@ export const api = {
     newAlbumPublic?: boolean;
     maxParallel: number;
     cookies?: string;
+    visibility?: JobVisibility;
   }) =>
     req<{
       ok: boolean;

@@ -17,6 +17,16 @@ export type SourceType =
   | 'telegram';
 
 export type DeliveryMode = 'bunkr' | 'telegram' | 'both';
+export type UserRole = 'owner' | 'shared';
+export type JobVisibility = 'shared' | 'private';
+export type JobScopeFilter = 'all' | 'private' | 'shared';
+
+export interface OwnerWorkspaceSettings {
+  defaultPresetId: string;
+  defaultAlbumId: string;
+  defaultAlbumName: string;
+  defaultDispatchVisibility: JobVisibility;
+}
 
 export interface TelegramSourceMeta {
   chatId: string;
@@ -472,6 +482,7 @@ export interface JobFileRecord {
 export interface JobRecord {
   id: string;
   batch_id?: string | null;
+  visibility?: JobVisibility;
   title: string;
   source_url: string;
   source_type: SourceType;
@@ -578,6 +589,7 @@ export interface BunkrAlbum {
   uploads?: number;
   size?: number;
   url: string;
+  isPrivate?: boolean;
 }
 
 export interface BunkrUploadFile {
@@ -621,6 +633,7 @@ export interface ActivityLogEntry {
   message: string;
   entity_id: string | null;
   details: Record<string, unknown> | null;
+  visibility?: JobVisibility;
 }
 
 export type ToastLevel = 'ok' | 'err' | 'warn' | 'info';

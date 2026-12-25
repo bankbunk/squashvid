@@ -22,10 +22,13 @@ import type {
   DashboardStats,
   EncoderConfig,
   JobRecord,
+  JobScopeFilter,
+  OwnerWorkspaceSettings,
   PresetDefinition,
   SeedboxHealth,
   TelegramRecipientOption,
   ToastLevel,
+  UserRole,
 } from '@shared/types.ts';
 import {
   api,
@@ -123,6 +126,13 @@ const EMPTY_STATS: DashboardStats = {
   monthMinuteBudget: 2000,
 };
 
+const DEFAULT_OWNER_SETTINGS: OwnerWorkspaceSettings = {
+  defaultPresetId: 'asmr-av1-essential',
+  defaultAlbumId: '',
+  defaultAlbumName: '',
+  defaultDispatchVisibility: 'private',
+};
+
 export function App() {
   const [authState, setAuthState] = useState<'checking' | 'anon' | 'authed'>('checking');
   const [splashMinDone, setSplashMinDone] = useState(false);
@@ -151,8 +161,11 @@ export function App() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  const [role, setRole] = useState<UserRole>('shared');
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [composerState, setComposerState] = useState<ComposerSavedState>(DEFAULT_COMPOSER_STATE);
+  const [ownerSettings, setOwnerSettings] = useState<OwnerWorkspaceSettings>(DEFAULT_OWNER_SETTINGS);
+  const [sharedComposerState, setSharedComposerState] = useState<ComposerSavedState>(DEFAULT_COMPOSER_STATE);
   const [syncStatus, setSyncStatus] = useState<'synced' | 'saving' | 'error'>('synced');
   const [customPresets, setCustomPresets] = useState<PresetDefinition[]>([]);
   const [albums, setAlbums] = useState<BunkrAlbum[]>([]);
@@ -177,12 +190,17 @@ export function App() {
   const [recheckingSeedbox, setRecheckingSeedbox] = useState(false);
   const [jobsHydrated, setJobsHydrated] = useState(false);
   const [statusFilter, setStatusFilter] = useState(readInitialStatusFilter);
+  const [jobScopeFilter, setJobScopeFilter] = useState<JobScopeFilter>('all');
+  const [scopeCounts, setScopeCounts] = useState<{ all: number; private: number; shared: number } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingUpdateBuild, setPendingUpdateBuild] = useState<string | null>(null);
   const [prefillUrl, setPrefillUrl] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [liveAnnounce, setLiveAnnounce] = useState('');
   const [verifyNeeded, setVerifyNeeded] = useState(false);
+
+  const roleRef = useRef<UserRole>(role);
+  roleRef.current = role;
 
   const bootstrappedRef = useRef(false);
   const startupRanRef = useRef(false);
@@ -378,6 +396,7 @@ export function App() {
         const fetchOnce = () =>
           api.listJobs({
             status: statusFilter,
+            scope: roleRef.current === 'owner' ? jobScopeFilter : undefined,
             q: searchQuery,
             reconcile: opts?.fast ? false : (opts?.reconcile ?? true),
             fast: opts?.fast,
@@ -414,6 +433,11 @@ export function App() {
         setJobsSyncError(null);
         setJobs(res.jobs);
         setStats(res.stats);
+        if (res.scopeCounts) {
+          setScopeCounts(res.scopeCounts);
+        } else if (roleRef.current !== 'owner') {
+          setScopeCounts(null);
+        }
 
         // Fire browser notification when a previously active job settles
         const prev = prevActiveIdsRef.current;
@@ -470,16 +494,21 @@ export function App() {
         }
       }
     },
-    [statusFilter, searchQuery, appSettings.browserNotifications, notify],
+    [statusFilter, jobScopeFilter, searchQuery, appSettings.browserNotifications, notify],
   );
 
   const loadBootstrap = useCallback(async () => {
     const jobsPromise = loadJobs({ silent: true, reconcile: true });
     try {
       const b = await api.bootstrap();
+      const nextRole: UserRole = b.role === 'owner' ? 'owner' : 'shared';
+      roleRef.current = nextRole;
+      setRole(nextRole);
       setAppName(b.appName || 'Squash');
       setAppSettings(b.appSettings);
       setComposerState(b.composerState);
+      if (b.ownerSettings) setOwnerSettings(b.ownerSettings);
+      if (b.sharedComposerState) setSharedComposerState(b.sharedComposerState);
       setCustomPresets(b.customPresets);
       setAlbums(b.albums);
       setStats(b.stats);
@@ -510,6 +539,10 @@ export function App() {
       const s = await api.authStatus();
       setAppName(s.appName || 'Squash');
       if (s.authenticated) {
+        if (s.role === 'owner' || s.role === 'shared') {
+          roleRef.current = s.role;
+          setRole(s.role);
+        }
         setAuthState('authed');
         void loadBootstrap();
       } else {
@@ -563,7 +596,7 @@ export function App() {
       void loadJobs({ silent: false, reconcile: false, fast: true, supersede: true });
     }, 350);
     return () => clearTimeout(t);
-  }, [authState, statusFilter, searchQuery, loadJobs]);
+  }, [authState, statusFilter, jobScopeFilter, searchQuery, loadJobs]);
 
   const hasActiveRelay = jobs.some(
     (j) =>
@@ -911,6 +944,7 @@ export function App() {
       skipNextTabWakeRef.current = true;
       setPage('jobs');
       setStatusFilter('all');
+      setJobScopeFilter('all');
       window.scrollTo({ top: 0, behavior: 'instant' });
       void loadJobs({ silent: false, fast: true, supersede: true });
     },
@@ -1024,6 +1058,21 @@ export function App() {
     setStats((s) => ({ ...s, monthMinuteBudget: res.settings.monthlyMinuteBudget }));
   }, []);
 
+  const handleSaveOwnerSettings = useCallback(async (next: OwnerWorkspaceSettings) => {
+    const res = await api.saveOwnerSettings(next);
+    setOwnerSettings(res.ownerSettings);
+  }, []);
+
+  const handleSaveSharedComposerState = useCallback(async (next: Partial<ComposerSavedState>) => {
+    const res = await api.saveSharedComposerState(next);
+    setSharedComposerState(res.state);
+  }, []);
+
+  const handleLogoutShared = useCallback(async () => {
+    await api.logoutAll(false, 'shared');
+    notify('Signed out all Shared account devices', 'ok');
+  }, [notify]);
+
   const handleLoadIntoComposer = useCallback(
     (job: JobRecord) => {
       const cleanCfg: EncoderConfig = { ...job.config };
@@ -1129,6 +1178,11 @@ export function App() {
             </div>
             <span>{appName}</span>
             <span className="brand-tag">{repoInfo?.isPrivate === false ? '4c · public' : '2c · private'}</span>
+            {role === 'owner' ? (
+              <span className="badge purple" title="Owner session — private history & personal workspace enabled">
+                owner
+              </span>
+            ) : null}
           </div>
 
           <nav className="primary-nav" aria-label="Workspace navigation">
@@ -1311,6 +1365,8 @@ export function App() {
         ) : null}
         {page === 'new' ? (
           <ComposerView
+            role={role}
+            ownerSettings={ownerSettings}
             state={composerState}
             onStateChange={handleComposerStateChange}
             appSettings={appSettings}
@@ -1337,6 +1393,10 @@ export function App() {
           />
         ) : page === 'jobs' ? (
           <JobsView
+            role={role}
+            scopeFilter={jobScopeFilter}
+            onScopeFilterChange={setJobScopeFilter}
+            scopeCounts={scopeCounts}
             jobs={jobs}
             stats={stats}
             isPrivateRepo={repoInfo?.isPrivate !== false}
@@ -1365,7 +1425,9 @@ export function App() {
           />
         ) : page === 'vault' ? (
           <VaultView
+            role={role}
             albums={albums}
+            onAlbumsChange={setAlbums}
             albumsLoading={!bootstrapHydrated}
             onRefreshAlbums={refreshAlbums}
             telegramRecipients={telegramRecipients}
@@ -1376,8 +1438,14 @@ export function App() {
           />
         ) : (
           <SettingsView
+            role={role}
             settings={appSettings}
             onSave={handleSaveSettings}
+            ownerSettings={ownerSettings}
+            onSaveOwnerSettings={handleSaveOwnerSettings}
+            sharedComposerState={sharedComposerState}
+            onSaveSharedComposerState={handleSaveSharedComposerState}
+            onLogoutShared={handleLogoutShared}
             customPresets={customPresets}
             albums={albums}
             bunkrHealth={bunkrHealth}
@@ -1388,6 +1456,12 @@ export function App() {
             onLogout={async () => {
               await api.logout();
               bootstrappedRef.current = false;
+              roleRef.current = 'shared';
+              setRole('shared');
+              setOwnerSettings(DEFAULT_OWNER_SETTINGS);
+              setSharedComposerState(DEFAULT_COMPOSER_STATE);
+              setJobScopeFilter('all');
+              setScopeCounts(null);
               setBootstrapHydrated(false);
               setJobsHydrated(false);
               setAuthState('anon');
@@ -1396,6 +1470,12 @@ export function App() {
               await api.logoutAll(inc);
               if (inc) {
                 bootstrappedRef.current = false;
+                roleRef.current = 'shared';
+                setRole('shared');
+                setOwnerSettings(DEFAULT_OWNER_SETTINGS);
+                setSharedComposerState(DEFAULT_COMPOSER_STATE);
+                setJobScopeFilter('all');
+                setScopeCounts(null);
                 setBootstrapHydrated(false);
                 setJobsHydrated(false);
                 setAuthState('anon');

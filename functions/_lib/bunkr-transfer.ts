@@ -102,6 +102,7 @@ interface TransferJobRow {
   release_tag: string | null;
   config_json: string;
   updated_at: string;
+  visibility?: string | null;
 }
 
 async function dispatchBunkrTransferForJob(
@@ -236,6 +237,7 @@ async function dispatchBunkrTransferForJob(
     action: 'bunkr.transfer_started',
     message: `Started private Release → Bunkr transfer for "${row.title.slice(0, 75)}" (${pendingAssets.length} file${pendingAssets.length === 1 ? '' : 's'})`,
     entityId: row.id,
+    visibility: row.visibility === 'private' ? 'private' : 'shared',
   }).catch(() => {});
 
   return { ok: true, transferId };
@@ -325,7 +327,7 @@ export async function checkPendingBunkrTransfers(
   const reconciled = await reconcileStaleBunkrTransfers(env, nowMs).catch(() => 0);
 
   const { results } = await env.DB.prepare(
-    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at
+    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at, visibility
      FROM jobs
      WHERE status = 'completed'
        AND release_tag IS NOT NULL
@@ -402,15 +404,16 @@ export async function checkPendingBunkrTransfers(
 export async function triggerBunkrTransferNow(
   env: Env,
   jobId: string,
+  allowPrivate = true,
 ): Promise<{ ok: boolean; transferId?: string; error?: string }> {
   const row = await env.DB.prepare(
-    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at
+    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at, visibility
      FROM jobs WHERE id = ?`,
   )
     .bind(jobId)
     .first<TransferJobRow>();
 
-  if (!row || !row.release_tag) {
+  if (!row || (!allowPrivate && row.visibility === 'private') || !row.release_tag) {
     return { ok: false, error: 'No pending GitHub Release fallback found on this job.' };
   }
   const cfg: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(row.config_json, {}) };

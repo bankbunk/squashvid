@@ -9,6 +9,7 @@ import {
   History,
   KeyRound,
   Loader2,
+  Lock,
   LogOut,
   Pencil,
   Plus,
@@ -27,20 +28,66 @@ import type {
   ActivityLogEntry,
   AppSettings,
   BunkrAlbum,
+  ComposerSavedState,
+  EncoderConfig,
+  JobVisibility,
+  OwnerWorkspaceSettings,
   PresetDefinition,
   SeedboxCleanupPolicy,
   SeedboxHealth,
   TelegramBotStatus,
   TelegramRecipientOption,
   ToastLevel,
+  UserRole,
 } from '@shared/types.ts';
 import { BUILTIN_PRESETS } from '@shared/presets.ts';
 import { api, type BunkrHealth, type GofileTokensResponse, type RepoInfo } from '../lib/api.ts';
 import { fmtBytes, fmtRelativeTime } from '../lib/format.ts';
 
+const SHARED_PRESET_ENCODING_KEYS: ReadonlyArray<keyof EncoderConfig> = [
+  'videoCodec',
+  'bitDepth',
+  'rateControl',
+  'crf',
+  'bitrateKbps',
+  'twoPass',
+  'targetSizeMb',
+  'encoderPreset',
+  'aqDarkBias',
+  'av1FilmGrain',
+  'encoderProfile',
+  'encoderLevel',
+  'container',
+  'faststart',
+  'extraVideoArgs',
+  'maxResolution',
+  'maxFps',
+  'fpsMode',
+  'denoise',
+  'deinterlace',
+  'trimStart',
+  'trimEnd',
+  'audioCodec',
+  'audioBitrateKbps',
+  'audioCopyIfSmaller',
+  'audioSampleRate',
+  'audioNormalize',
+  'keepSubtitles',
+  'embedYtdlpSubs',
+  'keepChapters',
+  'keepMetadata',
+  'sponsorBlock',
+];
+
 interface SettingsViewProps {
+  role?: UserRole;
   settings: AppSettings;
   onSave: (next: AppSettings) => Promise<void>;
+  ownerSettings?: OwnerWorkspaceSettings;
+  onSaveOwnerSettings?: (next: OwnerWorkspaceSettings) => Promise<void>;
+  sharedComposerState?: ComposerSavedState;
+  onSaveSharedComposerState?: (next: Partial<ComposerSavedState>) => Promise<void>;
+  onLogoutShared?: () => Promise<void>;
   customPresets: PresetDefinition[];
   albums: BunkrAlbum[];
   bunkrHealth: BunkrHealth | null;
@@ -55,8 +102,14 @@ interface SettingsViewProps {
 }
 
 export function SettingsView({
+  role = 'shared',
   settings,
   onSave,
+  ownerSettings,
+  onSaveOwnerSettings,
+  sharedComposerState,
+  onSaveSharedComposerState,
+  onLogoutShared,
   customPresets,
   albums,
   bunkrHealth: initialBunkr,
@@ -69,8 +122,39 @@ export function SettingsView({
   onRunsPurged,
   notify,
 }: SettingsViewProps) {
+  const isOwner = role === 'owner';
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
+  const [ownerDraft, setOwnerDraft] = useState<OwnerWorkspaceSettings>(
+    ownerSettings || {
+      defaultPresetId: 'asmr-av1-essential',
+      defaultAlbumId: '',
+      defaultAlbumName: '',
+      defaultDispatchVisibility: 'private',
+    },
+  );
+  const [savingOwner, setSavingOwner] = useState(false);
+  const [sharedAlbumMode, setSharedAlbumMode] = useState<'none' | 'existing' | 'auto_per_batch'>(
+    sharedComposerState?.albumMode === 'existing' || sharedComposerState?.albumMode === 'auto_per_batch'
+      ? sharedComposerState.albumMode
+      : 'none',
+  );
+  const [sharedAlbumId, setSharedAlbumId] = useState<string>(sharedComposerState?.albumId || '');
+  const [sharedPresetId, setSharedPresetId] = useState<string>(sharedComposerState?.presetId || 'asmr-av1-essential');
+  const [savingSharedComposer, setSavingSharedComposer] = useState(false);
+  const [revokingShared, setRevokingShared] = useState(false);
+
+  const [curPw, setCurPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [showCurPw, setShowCurPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [savingPw, setSavingPw] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwFieldError, setPwFieldError] = useState<'cur' | 'new' | 'confirm' | null>(null);
+  const curPwRef = useRef<HTMLInputElement | null>(null);
+  const newPwRef = useRef<HTMLInputElement | null>(null);
+  const confirmPwRef = useRef<HTMLInputElement | null>(null);
   const [bunkr, setBunkr] = useState<BunkrHealth | null>(initialBunkr);
   const [repo, setRepo] = useState<RepoInfo | null>(initialRepo);
   const [seedbox, setSeedbox] = useState<SeedboxHealth | null>(initialSeedbox);
@@ -105,12 +189,27 @@ export function SettingsView({
     setDraft(settings);
   }, [settings]);
 
+  useEffect(() => {
+    if (ownerSettings) setOwnerDraft(ownerSettings);
+  }, [ownerSettings]);
+
+  useEffect(() => {
+    if (!sharedComposerState) return;
+    setSharedAlbumMode(
+      sharedComposerState.albumMode === 'existing' || sharedComposerState.albumMode === 'auto_per_batch'
+        ? sharedComposerState.albumMode
+        : 'none',
+    );
+    setSharedAlbumId(sharedComposerState.albumId || '');
+    setSharedPresetId(sharedComposerState.presetId || 'asmr-av1-essential');
+  }, [sharedComposerState]);
+
   const loadHealth = useCallback(async () => {
     setCheckingHealth(true);
     try {
       const [res, tgRes, gfRes] = await Promise.all([
         api.systemHealth(),
-        api.telegramStatus().catch(() => null),
+        isOwner ? api.telegramStatus().catch(() => null) : Promise.resolve(null),
         api.listGofileTokens().catch(() => null),
       ]);
       if (gfRes?.ok) {
@@ -147,7 +246,7 @@ export function SettingsView({
     } finally {
       setCheckingHealth(false);
     }
-  }, [onSeedboxHealthChange]);
+  }, [isOwner, onSeedboxHealthChange, onTelegramRecipientsChange]);
 
   const loadLogs = useCallback(async () => {
     setLogsLoading(true);
@@ -219,6 +318,88 @@ export function SettingsView({
       notify(err instanceof Error ? err.message : 'Failed to save settings', 'err');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleSaveOwner() {
+    if (!onSaveOwnerSettings) return;
+    setSavingOwner(true);
+    try {
+      await onSaveOwnerSettings(ownerDraft);
+      notify('Owner personal defaults saved', 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to save Owner defaults', 'err');
+    } finally {
+      setSavingOwner(false);
+    }
+  }
+
+  async function handleSaveSharedComposer() {
+    if (!onSaveSharedComposerState) return;
+    setSavingSharedComposer(true);
+    try {
+      const matchedPreset = allPresets.find((p) => p.id === sharedPresetId);
+      let nextCfg: EncoderConfig | undefined;
+      if (matchedPreset && sharedComposerState?.config) {
+        const merged: EncoderConfig = { ...sharedComposerState.config };
+        for (const k of SHARED_PRESET_ENCODING_KEYS) {
+          (merged as unknown as Record<string, unknown>)[k] = matchedPreset.config[k];
+        }
+        nextCfg = merged;
+      }
+      await onSaveSharedComposerState({
+        albumMode: sharedAlbumMode,
+        albumId: sharedAlbumMode === 'existing' ? sharedAlbumId : '',
+        presetId: sharedPresetId,
+        ...(nextCfg ? { config: nextCfg } : {}),
+      });
+      notify("Updated Shared account's active Composer settings", 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to update Shared account's Composer", 'err');
+    } finally {
+      setSavingSharedComposer(false);
+    }
+  }
+
+  async function handleChangeOwnerPassword(e: FormEvent) {
+    e.preventDefault();
+    if (!curPw) {
+      setPwError('Enter your current Owner password.');
+      setPwFieldError('cur');
+      curPwRef.current?.focus();
+      return;
+    }
+    if (newPw.length < 6) {
+      setPwError('New Owner password must be at least 6 characters.');
+      setPwFieldError('new');
+      newPwRef.current?.focus();
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setPwError('New passwords do not match.');
+      setPwFieldError('confirm');
+      confirmPwRef.current?.focus();
+      return;
+    }
+    setPwError(null);
+    setPwFieldError(null);
+    setSavingPw(true);
+    try {
+      await api.updateOwnerPassword(curPw, newPw);
+      setCurPw('');
+      setNewPw('');
+      setConfirmPw('');
+      setShowCurPw(false);
+      setShowNewPw(false);
+      notify('Owner password updated (other Owner devices signed out)', 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update Owner password';
+      setPwError(msg);
+      setPwFieldError('cur');
+      curPwRef.current?.focus();
+      notify(msg, 'err');
+    } finally {
+      setSavingPw(false);
     }
   }
 
@@ -430,15 +611,164 @@ export function SettingsView({
   }
 
   const allPresets = [...BUILTIN_PRESETS, ...customPresets];
+  const sharedAlbums = albums.filter((a) => !a.isPrivate);
 
   return (
     <div className="stack-lg">
+      {/* Owner Personal Workspace & Shared Composer Override (Owner only) */}
+      {isOwner ? (
+        <section className="panel">
+          <div className="panel-head">
+            <h2 className="panel-title">
+              <Lock size={14} style={{ color: 'var(--purple)' }} />
+              Owner Personal Workspace
+              <span className="badge purple">private</span>
+            </h2>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={savingOwner}
+              onClick={() => void handleSaveOwner()}
+            >
+              {savingOwner ? <Loader2 size={13} className="spin" /> : <Save size={13} />}
+              Save Owner Defaults
+            </button>
+          </div>
+          <div className="panel-body stack-md">
+            <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
+              Your Composer settings (Bunkr album, preset, and delivery) are stored separately from the Shared account, so changing albums as Owner never changes them for your friend.
+            </div>
+
+            <div className="form-grid-3">
+              <div className="field">
+                <label htmlFor="own-preset" className="field-label">My Default Preset</label>
+                <select
+                  id="own-preset"
+                  className="select"
+                  value={ownerDraft.defaultPresetId}
+                  onChange={(e) => setOwnerDraft({ ...ownerDraft, defaultPresetId: e.target.value })}
+                >
+                  {allPresets.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
+                <label htmlFor="own-album" className="field-label">My Default Bunkr Album</label>
+                <select
+                  id="own-album"
+                  className="select"
+                  value={ownerDraft.defaultAlbumId}
+                  onChange={(e) => {
+                    const found = albums.find((a) => String(a.id) === e.target.value);
+                    setOwnerDraft({ ...ownerDraft, defaultAlbumId: e.target.value, defaultAlbumName: found?.name || '' });
+                  }}
+                >
+                  <option value="">None (root dashboard)</option>
+                  {albums.map((a) => (
+                    <option key={a.id} value={String(a.id)}>
+                      {a.isPrivate ? '🔒 ' : ''}{a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
+                <label htmlFor="own-vis" className="field-label">Default New Job Visibility</label>
+                <select
+                  id="own-vis"
+                  className="select"
+                  value={ownerDraft.defaultDispatchVisibility}
+                  onChange={(e) =>
+                    setOwnerDraft({
+                      ...ownerDraft,
+                      defaultDispatchVisibility: e.target.value === 'shared' ? 'shared' : ('private' as JobVisibility),
+                    })
+                  }
+                >
+                  <option value="private">🔒 Private (Owner only)</option>
+                  <option value="shared">👥 Shared (visible to both)</option>
+                </select>
+              </div>
+            </div>
+
+            <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }} className="stack-sm">
+              <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="row-wrap" style={{ gap: 6 }}>
+                  <Users size={13} style={{ color: 'var(--amber)' }} />
+                  <span style={{ fontWeight: 600, fontSize: 12.5 }}>Shared Account Active Composer</span>
+                  <span className="badge amber">friend&apos;s live controls</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={savingSharedComposer}
+                  onClick={() => void handleSaveSharedComposer()}
+                >
+                  {savingSharedComposer ? <Loader2 size={11} className="spin" /> : <Save size={11} />}
+                  Update Shared Composer
+                </button>
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                Change your friend&apos;s active Bunkr destination or preset without signing out or switching modes.
+              </div>
+              <div className="form-grid-3">
+                <div className="field">
+                  <label htmlFor="sh-preset" className="field-label">Shared Active Preset</label>
+                  <select
+                    id="sh-preset"
+                    className="select"
+                    value={sharedPresetId}
+                    onChange={(e) => setSharedPresetId(e.target.value)}
+                  >
+                    {allPresets.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="sh-alb-mode" className="field-label">Shared Album Mode</label>
+                  <select
+                    id="sh-alb-mode"
+                    className="select"
+                    value={sharedAlbumMode}
+                    onChange={(e) => setSharedAlbumMode(e.target.value as 'none' | 'existing' | 'auto_per_batch')}
+                  >
+                    <option value="none">No Album</option>
+                    <option value="existing">Existing Album</option>
+                    <option value="auto_per_batch">Auto Batch Album</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="sh-album" className="field-label">Shared Active Bunkr Album</label>
+                  <select
+                    id="sh-album"
+                    className="select"
+                    disabled={sharedAlbumMode !== 'existing'}
+                    value={sharedAlbumId}
+                    onChange={(e) => setSharedAlbumId(e.target.value)}
+                  >
+                    <option value="">None (root dashboard)</option>
+                    {sharedAlbums.map((a) => (
+                      <option key={a.id} value={String(a.id)}>{a.name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
       {/* Cloud-synced defaults */}
       <section className="panel">
         <div className="panel-head">
           <h2 className="panel-title">
             <Cloud size={14} />
-            Cloud-Synced Workspace Defaults
+            {isOwner ? 'Shared / Global Workspace Defaults' : 'Cloud-Synced Workspace Defaults'}
           </h2>
           <button type="button" className="btn btn-sm btn-primary" disabled={saving} onClick={() => void handleSave()}>
             {saving ? <Loader2 size={13} className="spin" /> : <Save size={13} />}
@@ -447,7 +777,9 @@ export function SettingsView({
         </div>
         <div className="panel-body stack-md">
           <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
-            All workspace preferences, composer encoder settings, and custom presets are stored in your private Cloudflare D1 database and automatically restored on any device when you sign in.
+            {isOwner
+              ? 'Global defaults shared across both accounts (including Seedbox rules, chunk size, and fallback behavior). Stored in Cloudflare D1.'
+              : 'All workspace preferences, composer encoder settings, and custom presets are stored in your private Cloudflare D1 database and automatically restored on any device when you sign in.'}
           </div>
 
           <div className="form-grid-4">
@@ -477,9 +809,16 @@ export function SettingsView({
                 }}
               >
                 <option value="">None (root dashboard)</option>
-                {albums.map((a) => (
+                {(isOwner ? sharedAlbums : albums).map((a) => (
                   <option key={a.id} value={String(a.id)}>{a.name}</option>
                 ))}
+                {isOwner &&
+                draft.defaultAlbumId &&
+                !sharedAlbums.some((a) => String(a.id) === String(draft.defaultAlbumId)) ? (
+                  <option value={draft.defaultAlbumId}>
+                    🔒 {draft.defaultAlbumName || `Album #${draft.defaultAlbumId}`} (private)
+                  </option>
+                ) : null}
               </select>
             </div>
 
@@ -699,17 +1038,19 @@ export function SettingsView({
             </span>
           </label>
 
-          <div className="field">
-            <label htmlFor="set-discord" className="field-label">Discord Webhook URL</label>
-            <input
-              id="set-discord"
-              type="url"
-              className="input mono"
-              placeholder="https://discord.com/api/webhooks/..."
-              value={draft.discordWebhookUrl}
-              onChange={(e) => setDraft({ ...draft, discordWebhookUrl: e.target.value })}
-            />
-          </div>
+          {isOwner ? (
+            <>
+              <div className="field">
+                <label htmlFor="set-discord" className="field-label">Discord Webhook URL</label>
+                <input
+                  id="set-discord"
+                  type="url"
+                  className="input mono"
+                  placeholder="https://discord.com/api/webhooks/..."
+                  value={draft.discordWebhookUrl}
+                  onChange={(e) => setDraft({ ...draft, discordWebhookUrl: e.target.value })}
+                />
+              </div>
 
           <div className="form-grid-2">
             <div className="field">
@@ -1073,6 +1414,8 @@ export function SettingsView({
               </div>
             </div>
           </div>
+            </>
+          ) : null}
         </div>
       </section>
 
@@ -1233,19 +1576,21 @@ export function SettingsView({
         <div className="panel-head">
           <h2 className="panel-title">
             <Server size={14} />
-            System Health &amp; Recent Runners
+            {isOwner ? 'System Health & Recent Runners' : 'System Health'}
           </h2>
           <div className="row-wrap" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={purgingRuns || checkingHealth}
-              onClick={() => void handlePurgeRuns()}
-              title="Delete all finished GitHub Actions workflow runs and logs immediately"
-            >
-              {purgingRuns ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
-              {purgingRuns ? 'Cleaning…' : 'Clean finished runs'}
-            </button>
+            {isOwner ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={purgingRuns || checkingHealth}
+                onClick={() => void handlePurgeRuns()}
+                title="Delete all finished GitHub Actions workflow runs and logs immediately"
+              >
+                {purgingRuns ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+                {purgingRuns ? 'Cleaning…' : 'Clean finished runs'}
+              </button>
+            ) : null}
             <button type="button" className="btn btn-sm" disabled={checkingHealth || purgingRuns} onClick={() => void loadHealth()}>
               <RefreshCw size={12} className={checkingHealth ? 'spin' : ''} /> Re-check
             </button>
@@ -1395,77 +1740,79 @@ export function SettingsView({
             );
           })() : null}
 
-          {checkingHealth && runs.length === 0 ? (
-            <div className="table-wrap" aria-busy="true" aria-label="Loading workflow runs">
-              <table className="data-table" aria-hidden="true">
-                <thead>
-                  <tr>
-                    <th>Workflow</th>
-                    <th>Status</th>
-                    <th>Started</th>
-                    <th style={{ textAlign: 'right' }}>Log</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[0, 1, 2].map((i) => (
-                    <tr key={i}>
-                      <td><div className="skel" style={{ width: `${48 + i * 12}%`, height: 12 }} /></td>
-                      <td><div className="skel" style={{ width: 66, height: 18 }} /></td>
-                      <td><div className="skel" style={{ width: 74, height: 12 }} /></td>
-                      <td><div className="skel" style={{ width: 42, height: 20, marginLeft: 'auto' }} /></td>
+          {isOwner ? (
+            checkingHealth && runs.length === 0 ? (
+              <div className="table-wrap" aria-busy="true" aria-label="Loading workflow runs">
+                <table className="data-table" aria-hidden="true">
+                  <thead>
+                    <tr>
+                      <th>Workflow</th>
+                      <th>Status</th>
+                      <th>Started</th>
+                      <th style={{ textAlign: 'right' }}>Log</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : runs.length > 0 ? (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Workflow</th>
-                    <th>Status</th>
-                    <th>Started</th>
-                    <th style={{ textAlign: 'right' }}>GitHub</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {runs.map((r) => (
-                    <tr key={r.id}>
-                      <td className="mono" style={{ fontSize: 12 }}>{r.name} #{r.id}</td>
-                      <td>
-                        <span
-                          className={`badge ${
-                            r.conclusion === 'success'
-                              ? 'green'
-                              : r.conclusion === 'failure'
-                                ? 'rose'
-                                : r.status !== 'completed'
-                                  ? 'cyan'
-                                  : ''
-                          }`}
-                        >
-                          {r.status === 'completed' ? r.conclusion || 'done' : r.status}
-                        </span>
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                        {fmtRelativeTime(r.created_at)}
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <a href={r.html_url} target="_blank" rel="noreferrer" className="btn btn-xs">
-                          Logs <ExternalLink size={10} />
-                        </a>
-                      </td>
+                  </thead>
+                  <tbody>
+                    {[0, 1, 2].map((i) => (
+                      <tr key={i}>
+                        <td><div className="skel" style={{ width: `${48 + i * 12}%`, height: 12 }} /></td>
+                        <td><div className="skel" style={{ width: 66, height: 18 }} /></td>
+                        <td><div className="skel" style={{ width: 74, height: 12 }} /></td>
+                        <td><div className="skel" style={{ width: 42, height: 20, marginLeft: 'auto' }} /></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : runs.length > 0 ? (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Workflow</th>
+                      <th>Status</th>
+                      <th>Started</th>
+                      <th style={{ textAlign: 'right' }}>GitHub</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-              No workflow runs currently stored on GitHub Actions.
-            </div>
-          )}
+                  </thead>
+                  <tbody>
+                    {runs.map((r) => (
+                      <tr key={r.id}>
+                        <td className="mono" style={{ fontSize: 12 }}>{r.name} #{r.id}</td>
+                        <td>
+                          <span
+                            className={`badge ${
+                              r.conclusion === 'success'
+                                ? 'green'
+                                : r.conclusion === 'failure'
+                                  ? 'rose'
+                                  : r.status !== 'completed'
+                                    ? 'cyan'
+                                    : ''
+                            }`}
+                          >
+                            {r.status === 'completed' ? r.conclusion || 'done' : r.status}
+                          </span>
+                        </td>
+                        <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                          {fmtRelativeTime(r.created_at)}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <a href={r.html_url} target="_blank" rel="noreferrer" className="btn btn-xs">
+                            Logs <ExternalLink size={10} />
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                No workflow runs currently stored on GitHub Actions.
+              </div>
+            )
+          ) : null}
         </div>
       </section>
 
@@ -1584,7 +1931,12 @@ export function SettingsView({
                           <span className={`badge ${lvlCls}`}>{entry.level}</span>
                         </td>
                         <td>
-                          <span className="badge">{entry.category}</span>
+                          <div className="row-wrap" style={{ gap: 4 }}>
+                            <span className="badge">{entry.category}</span>
+                            {isOwner && entry.visibility === 'private' ? (
+                              <span className="badge purple">private</span>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="log-col-msg">
                           <div>{entry.message}</div>
@@ -1615,18 +1967,179 @@ export function SettingsView({
             Session &amp; Security
           </h2>
         </div>
-        <div className="panel-body row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-2)', maxWidth: 520 }}>
-            Your login cookie uses a <strong>400-day auto-renewing sliding window</strong> (refreshed every active day), so this browser stays signed in virtually forever while keeping credentials encrypted server-side.
+        <div className="panel-body stack-md">
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-2)', maxWidth: 520 }}>
+              Your login cookie uses a <strong>400-day auto-renewing sliding window</strong> (refreshed every active day), so this browser stays signed in virtually forever while keeping credentials encrypted server-side.
+            </div>
+            <div className="row-wrap">
+              <button type="button" className="btn btn-sm" onClick={() => void onLogoutAll(false)}>
+                {isOwner ? 'Revoke my other devices' : 'Revoke other devices'}
+              </button>
+              {isOwner && onLogoutShared ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={revokingShared}
+                  onClick={async () => {
+                    if (!window.confirm('Sign out all devices logged into the Shared account?')) return;
+                    setRevokingShared(true);
+                    try {
+                      await onLogoutShared();
+                    } finally {
+                      setRevokingShared(false);
+                    }
+                  }}
+                >
+                  {revokingShared ? <Loader2 size={12} className="spin" /> : <Users size={12} />}
+                  Sign out Shared devices
+                </button>
+              ) : null}
+              <button type="button" className="btn btn-sm btn-danger" onClick={() => void onLogout()}>
+                <LogOut size={13} /> Sign out
+              </button>
+            </div>
           </div>
-          <div className="row-wrap">
-            <button type="button" className="btn btn-sm" onClick={() => void onLogoutAll(false)}>
-              Revoke other devices
-            </button>
-            <button type="button" className="btn btn-sm btn-danger" onClick={() => void onLogout()}>
-              <LogOut size={13} /> Sign out
-            </button>
-          </div>
+
+          {isOwner ? (
+            <form
+              aria-labelledby="owner-pw-title"
+              action="/api/auth/owner-password"
+              method="POST"
+              noValidate
+              onSubmit={(e) => void handleChangeOwnerPassword(e)}
+              className="stack-sm"
+              style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}
+            >
+              <div className="row-wrap" style={{ gap: 6 }}>
+                <KeyRound size={13} style={{ color: 'var(--purple)' }} />
+                <h3 id="owner-pw-title" style={{ margin: 0, fontSize: 12.5, fontWeight: 600 }}>
+                  Change Owner Password
+                </h3>
+              </div>
+              <div className="form-grid-3">
+                <div className="field">
+                  <label className="field-label" htmlFor="own-cur-pw">
+                    Current Owner Password <span aria-hidden="true">*</span>
+                  </label>
+                  <div className="row" style={{ gap: 6 }}>
+                    <input
+                      ref={curPwRef}
+                      id="own-cur-pw"
+                      name="currentPassword"
+                      type={showCurPw ? 'text' : 'password'}
+                      className="input"
+                      style={{ flex: 1, minWidth: 0 }}
+                      required
+                      autoComplete="current-password"
+                      enterKeyHint="next"
+                      aria-invalid={pwFieldError === 'cur' ? true : undefined}
+                      aria-describedby={pwError ? 'owner-pw-error owner-pw-help' : 'owner-pw-help'}
+                      value={curPw}
+                      onChange={(e) => {
+                        setCurPw(e.target.value);
+                        if (pwError) {
+                          setPwError(null);
+                          setPwFieldError(null);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-pressed={showCurPw}
+                      aria-label={showCurPw ? 'Hide current Owner password' : 'Show current Owner password'}
+                      onClick={() => setShowCurPw((v) => !v)}
+                    >
+                      {showCurPw ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label className="field-label" htmlFor="own-new-pw">
+                    New Owner Password <span aria-hidden="true">*</span>
+                  </label>
+                  <div className="row" style={{ gap: 6 }}>
+                    <input
+                      ref={newPwRef}
+                      id="own-new-pw"
+                      name="newPassword"
+                      type={showNewPw ? 'text' : 'password'}
+                      className="input"
+                      style={{ flex: 1, minWidth: 0 }}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      enterKeyHint="next"
+                      aria-invalid={pwFieldError === 'new' ? true : undefined}
+                      aria-describedby={pwError ? 'owner-pw-error owner-pw-help' : 'owner-pw-help'}
+                      value={newPw}
+                      onChange={(e) => {
+                        setNewPw(e.target.value);
+                        if (pwError) {
+                          setPwError(null);
+                          setPwFieldError(null);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-pressed={showNewPw}
+                      aria-label={showNewPw ? 'Hide new Owner password' : 'Show new Owner password'}
+                      onClick={() => setShowNewPw((v) => !v)}
+                    >
+                      {showNewPw ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label className="field-label" htmlFor="own-confirm-pw">
+                    Confirm New Password <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    ref={confirmPwRef}
+                    id="own-confirm-pw"
+                    name="confirmPassword"
+                    type={showNewPw ? 'text' : 'password'}
+                    className="input"
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    enterKeyHint="done"
+                    aria-invalid={pwFieldError === 'confirm' ? true : undefined}
+                    aria-describedby={pwError ? 'owner-pw-error owner-pw-help' : 'owner-pw-help'}
+                    value={confirmPw}
+                    onChange={(e) => {
+                      setConfirmPw(e.target.value);
+                      if (pwError) {
+                        setPwError(null);
+                        setPwFieldError(null);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+
+              {pwError ? (
+                <div id="owner-pw-error" role="alert" className="mono" style={{ fontSize: 11.5, color: 'var(--rose)' }}>
+                  {pwError}
+                </div>
+              ) : null}
+
+              <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div id="owner-pw-help" className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                  At least 6 characters and different from the Shared password. Stored as PBKDF2-SHA256 in D1; keeps this browser signed in and signs out other Owner devices.
+                </div>
+                <button type="submit" className="btn btn-sm btn-primary" disabled={savingPw}>
+                  {savingPw ? <Loader2 size={12} className="spin" /> : <Save size={12} />}
+                  {savingPw ? 'Updating…' : 'Update Owner Password'}
+                </button>
+              </div>
+            </form>
+          ) : null}
         </div>
       </section>
     </div>

@@ -112,6 +112,7 @@ interface DeferredRetryRow {
   source_type: string;
   config_json: string;
   updated_at: string;
+  visibility?: string | null;
 }
 
 export interface DeferredRetrySummary {
@@ -132,7 +133,7 @@ export async function checkDeferredRetryJobs(
   lastPollCheckMs = nowMs;
 
   const { results } = await env.DB.prepare(
-    `SELECT id, batch_id, title, source_url, source_type, config_json, updated_at
+    `SELECT id, batch_id, title, source_url, source_type, config_json, updated_at, visibility
      FROM jobs
      WHERE status = 'queued'
        AND gh_run_id IS NULL
@@ -242,6 +243,7 @@ export async function checkDeferredRetryJobs(
           action: 'job.deferred_retry_exhausted',
           message: `"${row.title.slice(0, 70)}" stayed unreachable after ${dr.maxAttempts} checks`,
           entityId: row.id,
+          visibility: row.visibility === 'private' ? 'private' : 'shared',
         }).catch(() => {});
         failed++;
       } else {
@@ -296,6 +298,7 @@ export async function checkDeferredRetryJobs(
         action: 'job.deferred_retry_dispatched',
         message: `"${row.title.slice(0, 70)}" came back online — auto-started runner (check ${dr.attempt}/${dr.maxAttempts})`,
         entityId: row.id,
+        visibility: row.visibility === 'private' ? 'private' : 'shared',
         details: { runId: disp.runId, attempt: dr.attempt, cdnHost: detectedHost },
       }).catch(() => {});
     } catch {
@@ -322,13 +325,14 @@ export async function checkDeferredRetryJobs(
 export async function triggerDeferredRetryNow(
   env: Env,
   jobId: string,
+  allowPrivate = true,
 ): Promise<{ ok: boolean; error?: string; runId?: number | null }> {
   const row = await env.DB.prepare(
-    `SELECT id, title, status, gh_run_id, config_json FROM jobs WHERE id = ?`,
+    `SELECT id, title, status, gh_run_id, config_json, visibility FROM jobs WHERE id = ?`,
   )
     .bind(jobId)
-    .first<{ id: string; title: string; status: string; gh_run_id: number | null; config_json: string }>();
-  if (!row) return { ok: false, error: 'Job not found' };
+    .first<{ id: string; title: string; status: string; gh_run_id: number | null; config_json: string; visibility?: string | null }>();
+  if (!row || (!allowPrivate && row.visibility === 'private')) return { ok: false, error: 'Job not found' };
   const cfg: EncoderConfig = { ...BASE_ENCODER_CONFIG, ...safeJsonParse<Partial<EncoderConfig>>(row.config_json, {}) };
   if (row.status !== 'queued' || row.gh_run_id || !cfg.deferredRetry?.active) {
     return { ok: false, error: 'Job is not waiting for auto-retry' };

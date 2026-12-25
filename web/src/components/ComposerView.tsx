@@ -12,6 +12,7 @@ import {
   Trash2,
   ExternalLink,
   Loader2,
+  Lock,
   AlertTriangle,
   CheckCircle2,
   HelpCircle,
@@ -25,6 +26,7 @@ import {
   X,
   RotateCcw,
   Send,
+  Users,
 } from 'lucide-react';
 import {
   BUILTIN_PRESETS,
@@ -41,6 +43,8 @@ import type {
   ComposerSavedState,
   EncoderConfig,
   InspectedFileItem,
+  JobVisibility,
+  OwnerWorkspaceSettings,
   PreflightItemResult,
   PresetDefinition,
   SeedboxCleanupPolicy,
@@ -53,6 +57,7 @@ import type {
   TelegramRecipientOption,
   TorrentDownloadEngine,
   TorrentTrackerTier,
+  UserRole,
 } from '@shared/types.ts';
 import { api, type BunkrHealth, type InspectionResponse } from '../lib/api.ts';
 import { compressIndices, fmtBytes, fmtDuration, formatBunkrAlbumUrl, sourceLabel, summarizeConfig } from '../lib/format.ts';
@@ -163,6 +168,8 @@ function isDiscFolderTorrent(files: InspectedFileItem[]): boolean {
 }
 
 interface ComposerViewProps {
+  role?: UserRole;
+  ownerSettings?: OwnerWorkspaceSettings;
   state: ComposerSavedState;
   onStateChange: (next: ComposerSavedState) => void;
   appSettings: AppSettings;
@@ -189,6 +196,8 @@ interface ComposerViewProps {
 }
 
 export function ComposerView({
+  role = 'shared',
+  ownerSettings,
   state,
   onStateChange,
   appSettings,
@@ -270,9 +279,18 @@ export function ComposerView({
   const [tgStarting, setTgStarting] = useState(false);
   const [tgEditId, setTgEditId] = useState<string | null>(null);
   const [tgEditDraft, setTgEditDraft] = useState('');
+  const defaultVis: JobVisibility = role === 'owner' ? (ownerSettings?.defaultDispatchVisibility || 'private') : 'shared';
+  const [dispatchVisibility, setDispatchVisibility] = useState<JobVisibility>(defaultVis);
+  const visTouchedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const autoInspectedMagnetsRef = useRef<Set<string>>(new Set());
   const preflightRunIdRef = useRef(0);
+
+  useEffect(() => {
+    if (!visTouchedRef.current) {
+      setDispatchVisibility(defaultVis);
+    }
+  }, [defaultVis]);
 
   async function refreshTgInbox(silent = true) {
     if (!silent) setTgLoading(true);
@@ -351,6 +369,7 @@ export function ComposerView({
         newAlbumPublic: state.newAlbumPublic,
         maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS))),
         cookies: cookies.trim() || undefined,
+        visibility: role === 'owner' ? dispatchVisibility : 'shared',
       });
       if (res.createdAlbum) onAlbumCreated?.(res.createdAlbum);
       if (state.albumMode === 'create_new' && res.album?.id) {
@@ -361,6 +380,8 @@ export function ComposerView({
           newAlbumName: '',
         });
       }
+      visTouchedRef.current = false;
+      setDispatchVisibility(defaultVis);
       await refreshTgInbox(true);
       notify(`Started ${res.jobIds.length} Telegram inbox job${res.jobIds.length === 1 ? '' : 's'}!`, 'ok');
       onDispatched(res.jobIds);
@@ -1280,6 +1301,7 @@ export function ComposerView({
             mode: isTorUrl ? uOpts.packMode : 'parallel',
             noCompress: isTorUrl ? uOpts.noCompress : false,
             packAllZip: isTorUrl ? uOpts.noCompress && uOpts.packZip : false,
+            oneVideoPerRunner: !isTorUrl || !isPrivateRepo,
           });
           if (maxSingleFileBytes > 55 * 1024 ** 3 && effEngine !== 'seedbox') continue;
         } else {
@@ -1299,6 +1321,7 @@ export function ComposerView({
           mode: isTorUrl ? uOpts.packMode : 'parallel',
           noCompress: isTorUrl ? uOpts.noCompress : false,
           packAllZip: isTorUrl ? uOpts.noCompress && uOpts.packZip : false,
+          oneVideoPerRunner: !isTorUrl || !isPrivateRepo,
         });
         for (const grp of groups) {
           const selNames = grp.files.map((gf) => gf.name);
@@ -1437,6 +1460,7 @@ export function ComposerView({
         mode: lt.packMode,
         noCompress: lt.noCompress,
         packAllZip: lt.noCompress && lt.packZip,
+        oneVideoPerRunner: !isPrivateRepo,
       });
       for (const grp of groups) {
         const selNames = grp.files.map((gf) => gf.name);
@@ -1513,7 +1537,7 @@ export function ComposerView({
       }
     }
     return out;
-  }, [parsedUrls, preflights, pastedSplitAnalysis, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames, seedboxDecisions]);
+  }, [parsedUrls, preflights, pastedSplitAnalysis, overrideErrors, remoteInspections, urlTorrentOpts, selectedByUrl, localTorrents, customNameByUrl, customFileNames, seedboxDecisions, isPrivateRepo]);
 
   function handleRequestDispatch(deliveryOverride?: DeliveryMode) {
     const effDelivery: DeliveryMode = deliveryOverride || state.config.delivery || 'bunkr';
@@ -1583,6 +1607,7 @@ export function ComposerView({
         newAlbumName: state.newAlbumName.trim() || undefined,
         newAlbumPublic: state.newAlbumPublic,
         maxParallel: Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS))),
+        visibility: role === 'owner' ? dispatchVisibility : 'shared',
       });
       if (res.createdAlbum) {
         onAlbumCreated?.(res.createdAlbum);
@@ -1593,6 +1618,7 @@ export function ComposerView({
           identifier: '',
           url: res.album.url || 'https://dash.bunkr.cr/dashboard',
           public: state.newAlbumPublic,
+          isPrivate: role === 'owner' && dispatchVisibility === 'private',
           uploads: 0,
           size: 0,
         });
@@ -1606,6 +1632,8 @@ export function ComposerView({
           newAlbumName: '',
         });
       }
+      visTouchedRef.current = false;
+      setDispatchVisibility(defaultVis);
       setUrlsText('');
       setPreflights([]);
       setLocalTorrents([]);
@@ -1715,6 +1743,12 @@ export function ComposerView({
               <Send size={14} />
               Telegram Bot Inbox
               <span className="badge cyan">{tgInbox.length} queued</span>
+              {role === 'owner' ? (
+                <span className={`badge ${dispatchVisibility === 'private' ? 'purple' : 'amber'}`}>
+                  {dispatchVisibility === 'private' ? <Lock size={9} aria-hidden="true" /> : <Users size={9} aria-hidden="true" />}
+                  {dispatchVisibility === 'private' ? 'Private' : 'Shared'}
+                </span>
+              ) : null}
               {tgInbox.length > 1 ? (() => {
                 const savedCap = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS)));
                 const effRunners = Math.min(savedCap, tgInbox.length);
@@ -2511,6 +2545,7 @@ export function ComposerView({
                           editingNameKey={editingNameKey}
                           onEditingNameKeyChange={setEditingNameKey}
                           showTorrentControls={isTorPf}
+                          isPublicRepo={!isPrivateRepo}
                           isPrivate={Boolean(rem?.is_private || pf.isPrivate)}
                           trackerTier={rem?.tracker_tier || pf.trackerTier || (rem?.is_private || pf.isPrivate ? 'private' : 'public')}
                           trackerLabel={rem?.tracker_label ?? pf.trackerLabel ?? null}
@@ -2669,6 +2704,7 @@ export function ComposerView({
                   editingNameKey={editingNameKey}
                   onEditingNameKeyChange={setEditingNameKey}
                   showTorrentControls
+                  isPublicRepo={!isPrivateRepo}
                   isPrivate={Boolean(lt.isPrivate)}
                   trackerTier={lt.trackerTier || (lt.isPrivate ? 'private' : 'public')}
                   trackerLabel={lt.trackerLabel ?? null}
@@ -3006,7 +3042,7 @@ export function ComposerView({
                         <option value="">Select album…</option>
                         {albums.map((a) => (
                           <option key={a.id} value={String(a.id)}>
-                            {a.name} ({a.uploads ?? 0} files)
+                            {a.isPrivate ? '🔒 ' : ''}{a.name} ({a.uploads ?? 0} files)
                           </option>
                         ))}
                       </select>
@@ -3054,11 +3090,47 @@ export function ComposerView({
                   {state.albumMode === 'auto_per_batch' ? (
                     <span className="dispatch-hint">
                       <FolderPlus size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
-                      Fresh private album named after first video
+                      {role === 'owner' && dispatchVisibility === 'private'
+                        ? 'Fresh private album named after first video'
+                        : 'Fresh album named after first video'}
                     </span>
                   ) : null}
                 </div>
               </div>
+
+              {role === 'owner' ? (
+                <div className="dispatch-vis-group">
+                  <span className="dispatch-label mono">History</span>
+                  <div className="segmented" role="group" aria-label="Job visibility">
+                    <button
+                      type="button"
+                      className={`seg-btn purple ${dispatchVisibility === 'private' ? 'active' : ''}`}
+                      aria-pressed={dispatchVisibility === 'private'}
+                      title="Private to Owner — hidden from Shared account history, Vault, and logs"
+                      onClick={() => {
+                        visTouchedRef.current = true;
+                        setDispatchVisibility('private');
+                      }}
+                    >
+                      <Lock size={11} aria-hidden="true" />
+                      Private
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn amber ${dispatchVisibility === 'shared' ? 'active' : ''}`}
+                      aria-pressed={dispatchVisibility === 'shared'}
+                      title="Shared — visible to both Owner and Shared accounts"
+                      onClick={() => {
+                        visTouchedRef.current = true;
+                        setDispatchVisibility('shared');
+                      }}
+                    >
+                      <Users size={11} aria-hidden="true" />
+                      Shared
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
               {dispatchItems.length > 1 || tgInbox.length > 1 ? (() => {
                 const savedCap = Math.max(1, Math.min(MAX_PARALLEL_RUNNERS, Math.round(state.maxParallel || MAX_PARALLEL_RUNNERS)));
@@ -3095,6 +3167,12 @@ export function ComposerView({
               <div className="dispatch-summary mono">
                 {dispatchItems.length > 0 ? (
                   <>
+                    {role === 'owner' ? (
+                      <span className={`badge ${dispatchVisibility === 'private' ? 'purple' : 'amber'}`}>
+                        {dispatchVisibility === 'private' ? <Lock size={9} aria-hidden="true" /> : <Users size={9} aria-hidden="true" />}
+                        {dispatchVisibility === 'private' ? 'Private' : 'Shared'}
+                      </span>
+                    ) : null}
                     <strong style={{ color: 'var(--text-1)' }}>{submitting ? 'Dispatching…' : actionLabel}</strong>
                     <span className="dispatch-sep" aria-hidden="true">·</span>
                     <span>{albumSummary}</span>

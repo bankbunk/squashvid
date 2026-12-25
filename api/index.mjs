@@ -92,6 +92,17 @@ async function hmacSha256Hex(secret, message) {
   const sig = await crypto.subtle.sign("HMAC", key, data);
   return toHex(sig);
 }
+async function hashPassword(password, iterations = 1e5) {
+  const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+  const salt = toHex(saltBytes);
+  const baseKey = await crypto.subtle.importKey("raw", te.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const derived = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: te.encode(salt), iterations },
+    baseKey,
+    256
+  );
+  return `pbkdf2_sha256:${iterations}:${salt}:${toHex(derived)}`;
+}
 async function verifyPassword(password, storedHash) {
   const parts = storedHash.trim().split(":");
   if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") {
@@ -142,28 +153,30 @@ async function decryptPayloadAesGcm(token, secretB64) {
 var SESSION_COOKIE_NAME = "squash_session";
 var COOKIE_MAX_AGE_SEC = 400 * 24 * 60 * 60;
 var TOKEN_TTL_SEC = 10 * 365 * 24 * 60 * 60;
-async function createSessionToken(sessionVersion, secret) {
+async function createSessionToken(sessionVersion, secret, role = "shared") {
   const now = Math.floor(Date.now() / 1e3);
-  const payload = { v: sessionVersion, iat: now, exp: now + TOKEN_TTL_SEC };
+  const payload = { v: sessionVersion, r: role, iat: now, exp: now + TOKEN_TTL_SEC };
   const body = toBase64Url(te.encode(JSON.stringify(payload)));
   const sig = await hmacSha256Hex(secret, body);
   return `${body}.${sig}`;
 }
 async function verifySessionToken(token, expectedVersion, secret) {
-  if (!token || !token.includes(".")) return { valid: false, needsRefresh: false };
+  if (!token || !token.includes(".")) return { valid: false, needsRefresh: false, role: "shared" };
   const [body, sig] = token.split(".", 2);
-  if (!body || !sig) return { valid: false, needsRefresh: false };
+  if (!body || !sig) return { valid: false, needsRefresh: false, role: "shared" };
   const expectedSig = await hmacSha256Hex(secret, body);
-  if (!timingSafeEqualStr(sig, expectedSig)) return { valid: false, needsRefresh: false };
+  if (!timingSafeEqualStr(sig, expectedSig)) return { valid: false, needsRefresh: false, role: "shared" };
   try {
     const parsed = JSON.parse(td.decode(fromBase64Url(body)));
     const now = Math.floor(Date.now() / 1e3);
-    if (parsed.v !== expectedVersion) return { valid: false, needsRefresh: false };
-    if (typeof parsed.exp !== "number" || parsed.exp < now) return { valid: false, needsRefresh: false };
+    const role = parsed.r === "owner" ? "owner" : "shared";
+    const targetVer = typeof expectedVersion === "number" ? expectedVersion : expectedVersion[role];
+    if (parsed.v !== targetVer) return { valid: false, needsRefresh: false, role: "shared" };
+    if (typeof parsed.exp !== "number" || parsed.exp < now) return { valid: false, needsRefresh: false, role: "shared" };
     const needsRefresh = now - (parsed.iat || 0) >= 86400;
-    return { valid: true, needsRefresh };
+    return { valid: true, needsRefresh, role };
   } catch {
-    return { valid: false, needsRefresh: false };
+    return { valid: false, needsRefresh: false, role: "shared" };
   }
 }
 function buildSessionCookieHeader(token, requestUrl) {
@@ -1487,12 +1500,17 @@ async function ensureActivityLogTable(env) {
         action TEXT NOT NULL,
         message TEXT NOT NULL,
         entity_id TEXT,
-        details_json TEXT
+        details_json TEXT,
+        visibility TEXT NOT NULL DEFAULT 'shared'
       )`
     ),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(created_at DESC)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_activity_logs_cat_created ON activity_logs(category, created_at DESC)")
   ]);
+  await env.DB.prepare("ALTER TABLE activity_logs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'").run().catch(() => {
+  });
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_activity_logs_vis_created ON activity_logs(visibility, created_at DESC)").run().catch(() => {
+  });
   tableReady = true;
 }
 var SECRET_KEY_RE = /(pass|token|secret|cookie|auth|key|sid)/i;
@@ -1550,10 +1568,11 @@ async function logActivity(env, entry) {
     const message = String(entry.message || "").replace(/\s+/g, " ").trim().slice(0, 420);
     const entityId = entry.entityId ? String(entry.entityId).trim().slice(0, 96) : null;
     const detailsJson = sanitizeDetails(entry.details);
+    const visibility = entry.visibility === "private" ? "private" : "shared";
     await env.DB.prepare(
-      `INSERT INTO activity_logs (id, created_at, level, category, action, message, entity_id, details_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(id, ts, level, category, action, message, entityId, detailsJson).run();
+      `INSERT INTO activity_logs (id, created_at, level, category, action, message, entity_id, details_json, visibility)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(id, ts, level, category, action, message, entityId, detailsJson, visibility).run();
     if (Date.now() - lastPruneMs >= PRUNE_INTERVAL_MS) {
       await pruneActivityLogs(env, false);
     }
@@ -1565,6 +1584,9 @@ async function listActivityLogs(env, opts = {}) {
   await pruneActivityLogs(env, false);
   const clauses = ["created_at >= ?"];
   const binds = [cutoffIso()];
+  if (!opts.allowPrivate) {
+    clauses.push("COALESCE(visibility, 'shared') = 'shared'");
+  }
   const cat = String(opts.category || "").trim().toLowerCase();
   if (cat && cat !== "all") {
     clauses.push("category = ?");
@@ -1587,7 +1609,7 @@ async function listActivityLogs(env, opts = {}) {
   const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const [rowsRes, countRow] = await Promise.all([
     env.DB.prepare(
-      `SELECT id, created_at, level, category, action, message, entity_id, details_json
+      `SELECT id, created_at, level, category, action, message, entity_id, details_json, visibility
        FROM activity_logs ${whereSql}
        ORDER BY created_at DESC LIMIT ?`
     ).bind(...binds, limit).all(),
@@ -1601,7 +1623,8 @@ async function listActivityLogs(env, opts = {}) {
     action: String(r.action || "event"),
     message: String(r.message || ""),
     entity_id: r.entity_id ? String(r.entity_id) : null,
-    details: r.details_json ? safeJsonParse(String(r.details_json), null) : null
+    details: r.details_json ? safeJsonParse(String(r.details_json), null) : null,
+    visibility: r.visibility === "private" ? "private" : "shared"
   }));
   return {
     logs,
@@ -1609,13 +1632,34 @@ async function listActivityLogs(env, opts = {}) {
     totalCount: Number(countRow?.n || logs.length)
   };
 }
-async function clearActivityLogs(env) {
+async function clearActivityLogs(env, allowPrivate = true) {
   await ensureActivityLogTable(env);
-  const res = await env.DB.prepare("DELETE FROM activity_logs").run();
+  const res = allowPrivate ? await env.DB.prepare("DELETE FROM activity_logs").run() : await env.DB.prepare("DELETE FROM activity_logs WHERE COALESCE(visibility, 'shared') = 'shared'").run();
   return Number(res.meta?.changes || 0);
 }
 
 // functions/_lib/db.ts
+var DEFAULT_OWNER_SETTINGS = {
+  defaultPresetId: "asmr-av1-essential",
+  defaultAlbumId: "",
+  defaultAlbumName: "",
+  defaultDispatchVisibility: "private"
+};
+var visibilitySchemaReady = false;
+async function ensureVisibilitySchema(env) {
+  if (visibilitySchemaReady) return;
+  const statements = [
+    "ALTER TABLE jobs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_visibility_created ON jobs(visibility, created_at DESC)",
+    "ALTER TABLE activity_logs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'",
+    "CREATE INDEX IF NOT EXISTS idx_activity_logs_vis_created ON activity_logs(visibility, created_at DESC)"
+  ];
+  for (const sql of statements) {
+    await env.DB.prepare(sql).run().catch(() => {
+    });
+  }
+  visibilitySchemaReady = true;
+}
 async function getSessionVersion(env) {
   const row = await env.DB.prepare("SELECT session_version FROM auth_meta WHERE id = 1").first();
   return row?.session_version ?? 1;
@@ -1626,13 +1670,93 @@ async function bumpSessionVersion(env) {
   ).run();
   return getSessionVersion(env);
 }
+async function getRoleSessionVersions(env) {
+  const [sharedRow, ownerRow] = await Promise.all([
+    env.DB.prepare("SELECT session_version FROM auth_meta WHERE id = 1").first(),
+    env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_session_version'").first()
+  ]);
+  const ownerNum = ownerRow ? Number(safeJsonParse(ownerRow.value_json, 1)) : 1;
+  return {
+    shared: sharedRow?.session_version ?? 1,
+    owner: Number.isInteger(ownerNum) && ownerNum >= 1 ? ownerNum : 1
+  };
+}
+async function getRoleSessionVersion(env, role) {
+  if (role === "shared") return getSessionVersion(env);
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_session_version'").first();
+  const num = row ? Number(safeJsonParse(row.value_json, 1)) : 1;
+  return Number.isInteger(num) && num >= 1 ? num : 1;
+}
+async function bumpRoleSessionVersion(env, role) {
+  if (role === "shared") return bumpSessionVersion(env);
+  const cur = await getRoleSessionVersion(env, "owner");
+  const next = cur + 1;
+  await saveSettingKey(env, "owner_session_version", next);
+  return next;
+}
+async function getOwnerPasswordHash(env) {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_password_hash'").first().catch(() => null);
+  const stored = row ? String(safeJsonParse(row.value_json, "") || "").trim() : "";
+  if (stored.startsWith("pbkdf2_sha256:")) return stored;
+  return (env.OWNER_PASSWORD_HASH || "").trim();
+}
+async function getOwnerSettings(env) {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'owner_settings'").first();
+  if (!row) return { ...DEFAULT_OWNER_SETTINGS };
+  const parsed = safeJsonParse(row.value_json, {});
+  return {
+    ...DEFAULT_OWNER_SETTINGS,
+    ...parsed,
+    defaultDispatchVisibility: parsed.defaultDispatchVisibility === "shared" ? "shared" : "private"
+  };
+}
+async function getPrivateBunkrAlbumIds(env) {
+  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'private_bunkr_albums'").first().catch(() => null);
+  if (!row) return /* @__PURE__ */ new Set();
+  const arr = safeJsonParse(row.value_json, []);
+  const out = /* @__PURE__ */ new Set();
+  if (Array.isArray(arr)) {
+    for (const item of arr) {
+      const clean = String(item || "").trim();
+      if (clean) out.add(clean);
+    }
+  }
+  return out;
+}
+async function setPrivateBunkrAlbumIds(env, ids) {
+  const clean = Array.from(new Set(Array.from(ids, (x) => String(x || "").trim()).filter(Boolean)));
+  await saveSettingKey(env, "private_bunkr_albums", clean);
+  return clean;
+}
+async function addPrivateBunkrAlbumId(env, albumId) {
+  const cleanId = String(albumId || "").trim();
+  const cur = await getPrivateBunkrAlbumIds(env);
+  if (cleanId) cur.add(cleanId);
+  return setPrivateBunkrAlbumIds(env, cur);
+}
+async function setBunkrAlbumPrivacy(env, albumId, isPrivate) {
+  const cleanId = String(albumId || "").trim();
+  const cur = await getPrivateBunkrAlbumIds(env);
+  if (cleanId) {
+    if (isPrivate) cur.add(cleanId);
+    else cur.delete(cleanId);
+  }
+  return setPrivateBunkrAlbumIds(env, cur);
+}
 async function getAppSettings(env) {
   const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'app_settings'").first();
   if (!row) return { ...DEFAULT_APP_SETTINGS };
   return { ...DEFAULT_APP_SETTINGS, ...safeJsonParse(row.value_json, {}) };
 }
-async function getComposerState(env) {
-  const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'composer_state'").first();
+function composerStateKeyForRole(role) {
+  return role === "owner" ? "composer_state_owner" : "composer_state";
+}
+async function getComposerState(env, role = "shared") {
+  const primaryKey = composerStateKeyForRole(role);
+  let row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(primaryKey).first();
+  if (!row && role === "owner") {
+    row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'composer_state'").first();
+  }
   if (!row) return { ...DEFAULT_COMPOSER_STATE, config: { ...DEFAULT_COMPOSER_STATE.config } };
   const parsed = safeJsonParse(row.value_json, {});
   return {
@@ -1648,9 +1772,11 @@ async function saveSettingKey(env, key, value) {
   ).bind(key, JSON.stringify(value)).run();
 }
 function hydrateJobRow(row, files, hasPreview = false, previewItems, previewMeta) {
+  const visibility = row.visibility === "private" ? "private" : "shared";
   return {
     id: String(row.id),
     batch_id: row.batch_id ?? null,
+    visibility,
     title: String(row.title || "Video"),
     source_url: String(row.source_url || ""),
     source_type: String(row.source_type || "direct"),
@@ -1696,8 +1822,11 @@ function hydrateJobRow(row, files, hasPreview = false, previewItems, previewMeta
     files
   };
 }
-async function getDashboardStats(env, budget = 2e3) {
+async function getDashboardStats(env, budget = 2e3, scope = "all") {
+  await ensureVisibilitySchema(env);
   const monthPrefix = (/* @__PURE__ */ new Date()).toISOString().slice(0, 7);
+  const visClause = scope === "private" ? "WHERE visibility = 'private'" : scope === "shared" ? "WHERE COALESCE(visibility, 'shared') = 'shared'" : "";
+  const minVisAnd = scope === "private" ? "AND visibility = 'private'" : scope === "shared" ? "AND COALESCE(visibility, 'shared') = 'shared'" : "";
   const agg = await env.DB.prepare(
     `SELECT
       COUNT(*) AS total_jobs,
@@ -1706,12 +1835,12 @@ async function getDashboardStats(env, budget = 2e3) {
       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_jobs,
       SUM(CASE WHEN status = 'completed' THEN COALESCE(input_size_bytes, 0) ELSE 0 END) AS total_in,
       SUM(CASE WHEN status = 'completed' THEN COALESCE(output_size_bytes, 0) ELSE 0 END) AS total_out
-     FROM jobs`
+     FROM jobs ${visClause}`
   ).first();
   const minAgg = await env.DB.prepare(
     `SELECT COALESCE(SUM(CAST((COALESCE(gh_duration_sec, 0) + 59) / 60 AS INTEGER)), 0) AS mins
      FROM jobs
-     WHERE created_at LIKE ? AND gh_duration_sec IS NOT NULL AND gh_duration_sec > 0`
+     WHERE created_at LIKE ? ${minVisAnd} AND gh_duration_sec IS NOT NULL AND gh_duration_sec > 0`
   ).bind(`${monthPrefix}%`).first();
   const totalIn = Number(agg?.total_in || 0);
   const totalOut = Number(agg?.total_out || 0);
@@ -3599,11 +3728,11 @@ async function saveDispatchedRunInfo(env, jobIds, dispatched) {
     });
   }
 }
-async function cancelJobCleanly(env, jobId, source = "web") {
+async function cancelJobCleanly(env, jobId, source = "web", allowPrivate = true) {
   const row = await env.DB.prepare(
-    "SELECT id, title, batch_id, gh_run_id, gh_run_url, status, config_json, created_at FROM jobs WHERE id = ?"
+    "SELECT id, title, batch_id, gh_run_id, gh_run_url, status, config_json, created_at, visibility FROM jobs WHERE id = ?"
   ).bind(jobId).first();
-  if (!row) {
+  if (!row || !allowPrivate && row.visibility === "private") {
     return {
       found: false,
       ghCancelled: false,
@@ -3698,6 +3827,7 @@ async function cancelJobCleanly(env, jobId, source = "web") {
     action: "job.cancel",
     message: `Cancelled "${row.title.slice(0, 80)}"${ghCancelled ? " (stopped GitHub run)" : otherActiveSiblings > 0 ? ` (${otherActiveSiblings} sibling job(s) kept running)` : ""}${seedboxCleaned ? " \xB7 removed Seedbox download" : ""}`,
     entityId: row.id,
+    visibility: row.visibility === "private" ? "private" : "shared",
     details: {
       source,
       runId,
@@ -4136,13 +4266,14 @@ function diskFlags(sizeBytes, isArchive = false) {
     exceedsRunnerDisk: sizeBytes > MAX_RUNNER_INPUT_BYTES
   };
 }
-async function findDuplicate(env, normalizedUrl) {
+async function findDuplicate(env, normalizedUrl, allowPrivate = true) {
   const hash = await sha256Hex(normalizedUrl);
+  const visAnd = allowPrivate ? "" : "AND COALESCE(j.visibility, 'shared') = 'shared'";
   const row = await env.DB.prepare(
     `SELECT j.id, j.title, j.completed_at, j.preset_name, j.album_url,
             (SELECT f.url FROM job_files f WHERE f.job_id = j.id ORDER BY f.part_index ASC LIMIT 1) AS first_url
      FROM jobs j
-     WHERE j.source_url_hash = ? AND j.status = 'completed'
+     WHERE j.source_url_hash = ? AND j.status = 'completed' ${visAnd}
      ORDER BY j.completed_at DESC LIMIT 1`
   ).bind(hash).first();
   if (!row) return null;
@@ -4185,7 +4316,7 @@ async function runPreflightForUrl(env, rawUrl, opts = {}) {
     return { url: rawUrl, normalizedUrl: "", sourceType: "direct", status: "error", message: "Empty URL" };
   }
   const sourceType = classifySourceUrl(trimmed, opts.sourceOverride || "auto");
-  const duplicateJob = await findDuplicate(env, trimmed);
+  const duplicateJob = await findDuplicate(env, trimmed, opts.allowPrivate !== false);
   if (sourceType === "magnet") {
     const valid = /^magnet:\?.*xt=urn:btih:[a-zA-Z0-9]{32,40}/i.test(trimmed) || /^magnet:\?.*xt=urn:btmh:/i.test(trimmed);
     const dn = extractMagnetName(trimmed) || "Magnet Torrent";
@@ -5325,11 +5456,15 @@ function formatAllowedUserDisplay(u) {
   const extra = u.username && !name.includes(`@${u.username}`) ? ` (@${u.username})` : "";
   return `${name}${extra}`;
 }
-async function listTelegramInbox(env, chatId) {
+async function listTelegramInbox(env, chatIdOrOpts) {
   await ensureTelegramInboxTable(env);
+  const chatId = typeof chatIdOrOpts === "string" ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === "object" ? chatIdOrOpts?.excludeChatId : void 0;
   const stmt = chatId ? env.DB.prepare(
     "SELECT * FROM telegram_inbox WHERE status = 'queued' AND chat_id = ? ORDER BY created_at ASC LIMIT ?"
-  ).bind(String(chatId), MAX_INBOX_ITEMS) : env.DB.prepare(
+  ).bind(String(chatId), MAX_INBOX_ITEMS) : excludeChatId ? env.DB.prepare(
+    "SELECT * FROM telegram_inbox WHERE status = 'queued' AND chat_id != ? ORDER BY created_at ASC LIMIT ?"
+  ).bind(String(excludeChatId), MAX_INBOX_ITEMS) : env.DB.prepare(
     "SELECT * FROM telegram_inbox WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?"
   ).bind(MAX_INBOX_ITEMS);
   const { results } = await stmt.all();
@@ -5348,28 +5483,38 @@ async function listTelegramInbox(env, chatId) {
   }
   return rows;
 }
-async function renameTelegramInboxItem(env, id, customName, chatId) {
+async function renameTelegramInboxItem(env, id, customName, chatIdOrOpts) {
   await ensureTelegramInboxTable(env);
   const clean = customName.trim().slice(0, 160) || null;
+  const chatId = typeof chatIdOrOpts === "string" ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === "object" ? chatIdOrOpts?.excludeChatId : void 0;
   const res = chatId ? await env.DB.prepare(
     "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND chat_id = ? AND status = 'queued'"
-  ).bind(clean, id, String(chatId)).run() : await env.DB.prepare(
+  ).bind(clean, id, String(chatId)).run() : excludeChatId ? await env.DB.prepare(
+    "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND chat_id != ? AND status = 'queued'"
+  ).bind(clean, id, String(excludeChatId)).run() : await env.DB.prepare(
     "UPDATE telegram_inbox SET custom_name = ? WHERE id = ? AND status = 'queued'"
   ).bind(clean, id).run();
   return Boolean(res.meta?.changes);
 }
-async function removeTelegramInboxItem(env, id, chatId) {
+async function removeTelegramInboxItem(env, id, chatIdOrOpts) {
   await ensureTelegramInboxTable(env);
+  const chatId = typeof chatIdOrOpts === "string" ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === "object" ? chatIdOrOpts?.excludeChatId : void 0;
   const res = chatId ? await env.DB.prepare(
     "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND chat_id = ? AND status = 'queued'"
-  ).bind(id, String(chatId)).run() : await env.DB.prepare(
+  ).bind(id, String(chatId)).run() : excludeChatId ? await env.DB.prepare(
+    "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND chat_id != ? AND status = 'queued'"
+  ).bind(id, String(excludeChatId)).run() : await env.DB.prepare(
     "UPDATE telegram_inbox SET status = 'removed' WHERE id = ? AND status = 'queued'"
   ).bind(id).run();
   return Boolean(res.meta?.changes);
 }
-async function clearTelegramInbox(env, chatId) {
+async function clearTelegramInbox(env, chatIdOrOpts) {
   await ensureTelegramInboxTable(env);
-  const res = chatId ? await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued' AND chat_id = ?").bind(String(chatId)).run() : await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued'").run();
+  const chatId = typeof chatIdOrOpts === "string" ? chatIdOrOpts : chatIdOrOpts?.chatId;
+  const excludeChatId = typeof chatIdOrOpts === "object" ? chatIdOrOpts?.excludeChatId : void 0;
+  const res = chatId ? await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued' AND chat_id = ?").bind(String(chatId)).run() : excludeChatId ? await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued' AND chat_id != ?").bind(String(excludeChatId)).run() : await env.DB.prepare("UPDATE telegram_inbox SET status = 'removed' WHERE status = 'queued'").run();
   return Number(res.meta?.changes || 0);
 }
 function botStateStorageKey(chatId, isOwner = true) {
@@ -5396,6 +5541,7 @@ async function getBotState(env, chatId, isOwner = true) {
       newAlbumName: String(p.newAlbumName || ""),
       newAlbumPublic: Boolean(p.newAlbumPublic),
       delivery: p.delivery === "telegram" || p.delivery === "both" ? p.delivery : "bunkr",
+      visibility: isOwner ? p.visibility === "shared" ? "shared" : "private" : "shared",
       maxParallel: MAX_PARALLEL_RUNNERS,
       autoStart: Boolean(p.autoStart),
       awaitingInput: p.awaitingInput || null,
@@ -5422,6 +5568,7 @@ async function getBotState(env, chatId, isOwner = true) {
       newAlbumName: "",
       newAlbumPublic: false,
       delivery: "both",
+      visibility: "shared",
       maxParallel: MAX_PARALLEL_RUNNERS,
       autoStart: false,
       awaitingInput: null,
@@ -5434,7 +5581,7 @@ async function getBotState(env, chatId, isOwner = true) {
     await saveSettingKey(env, storageKey, initUser);
     return initUser;
   }
-  const comp = await getComposerState(env);
+  const comp = await getComposerState(env, "owner");
   let albumName = "";
   let albumUrl = "";
   let albumCache = [];
@@ -5472,6 +5619,7 @@ async function getBotState(env, chatId, isOwner = true) {
     newAlbumName: comp.newAlbumName || "",
     newAlbumPublic: Boolean(comp.newAlbumPublic),
     delivery: comp.config.delivery || "bunkr",
+    visibility: "private",
     maxParallel: MAX_PARALLEL_RUNNERS,
     autoStart: false,
     awaitingInput: null,
@@ -5487,12 +5635,13 @@ async function getBotState(env, chatId, isOwner = true) {
 async function saveBotState(env, state) {
   await saveSettingKey(env, state.stateKey || BOT_STATE_KEY, state);
 }
-async function getAlbumsCached(env, state, force = false) {
+async function getAlbumsCached(env, state, force = false, isOwner = true) {
+  const privateIds = isOwner ? /* @__PURE__ */ new Set() : await getPrivateBunkrAlbumIds(env);
   if (!force && state.albumCache.length > 0 && Date.now() - state.albumCacheAt < ALBUM_CACHE_TTL_MS) {
-    return state.albumCache;
+    return isOwner ? state.albumCache : state.albumCache.filter((a) => !privateIds.has(a.id));
   }
   const raw = await bunkrListAlbums(env);
-  const mapped = raw.map((a) => ({
+  const mapped = raw.filter((a) => isOwner || !privateIds.has(String(a.id))).map((a) => ({
     id: String(a.id),
     name: a.name,
     url: a.url,
@@ -5506,6 +5655,11 @@ async function getAlbumsCached(env, state, force = false) {
     if (match) {
       state.albumName = match.name;
       state.albumUrl = match.url;
+    } else if (!isOwner && privateIds.has(state.albumId)) {
+      state.albumMode = "none";
+      state.albumId = "";
+      state.albumName = "";
+      state.albumUrl = "";
     }
   }
   await saveBotState(env, state);
@@ -5579,13 +5733,14 @@ function deliveryBadge(d) {
   return "\u2601\uFE0F Bunkr";
 }
 async function dispatchTelegramInbox(env, opts) {
-  await ensureTelegramInboxTable(env);
-  const allQueued = await listTelegramInbox(env, opts.chatId);
+  await Promise.all([ensureTelegramInboxTable(env), ensureVisibilitySchema(env)]);
+  const allQueued = await listTelegramInbox(env, { chatId: opts.chatId, excludeChatId: opts.excludeChatId });
   const wanted = opts.itemIds?.length ? new Set(opts.itemIds) : null;
   const items = wanted ? allQueued.filter((it) => wanted.has(it.id)) : allQueued;
   if (!items.length) {
     throw new Error("No queued Telegram inbox items to start.");
   }
+  const jobVisibility = opts.visibility === "private" ? "private" : "shared";
   const delivery = opts.config.delivery || "bunkr";
   const needsBunkr = delivery === "bunkr" || delivery === "both";
   let albumId = null;
@@ -5595,7 +5750,14 @@ async function dispatchTelegramInbox(env, opts) {
   if (needsBunkr) {
     const mode = opts.albumMode || "none";
     if (mode === "existing" && opts.albumId) {
-      albumId = String(opts.albumId);
+      const requestedAlbumId = String(opts.albumId);
+      if (opts.isOwner === false) {
+        const privSet = await getPrivateBunkrAlbumIds(env);
+        if (privSet.has(requestedAlbumId)) {
+          throw new Error("Selected Bunkr album is not available.");
+        }
+      }
+      albumId = requestedAlbumId;
       albumName = opts.albumName || null;
       albumUrl = opts.albumUrl || null;
       if (!albumName || !albumUrl) {
@@ -5619,6 +5781,11 @@ async function dispatchTelegramInbox(env, opts) {
       albumId = String(created.id);
       albumName = created.name;
       albumUrl = created.url;
+      if (jobVisibility === "private") {
+        await addPrivateBunkrAlbumId(env, albumId).catch(() => {
+        });
+        createdAlbum = { ...created, isPrivate: true };
+      }
     }
   }
   const appSettings = await getAppSettings(env);
@@ -5755,8 +5922,8 @@ async function dispatchTelegramInbox(env, opts) {
     await env.DB.prepare(
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
        progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-       selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
+       selected_files, inspection_id, input_size_bytes, destination, visibility, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
     ).bind(
       jobId,
       batchId,
@@ -5776,6 +5943,7 @@ async function dispatchTelegramInbox(env, opts) {
       item.inspection_id || null,
       item.size_bytes ?? null,
       delivery,
+      jobVisibility,
       ts,
       ts
     ).run();
@@ -5829,6 +5997,7 @@ async function dispatchTelegramInbox(env, opts) {
         action: "telegram.dispatch",
         message: `Dispatched ${immediateJobIds.length} Telegram inbox job${immediateJobIds.length === 1 ? "" : "s"} (cap ${Math.min(maxParallel, immediateJobIds.length)}\xD7)${deferredJobIds.length > 0 ? ` \xB7 ${deferredJobIds.length} waiting on Seedbox` : ""}`,
         entityId: batchId || immediateJobIds[0] || null,
+        visibility: jobVisibility,
         details: { count: immediateJobIds.length, deferred: deferredJobIds.length, maxParallel: Math.min(maxParallel, immediateJobIds.length), runId: dispatched.runId }
       });
     } catch (err) {
@@ -5844,7 +6013,8 @@ async function dispatchTelegramInbox(env, opts) {
         category: "github",
         action: "telegram.dispatch_failed",
         message: `Telegram dispatch failed (${immediateJobIds.length} job(s)): ${msg}`,
-        entityId: batchId || immediateJobIds[0] || null
+        entityId: batchId || immediateJobIds[0] || null,
+        visibility: jobVisibility
       });
       throw new Error(msg);
     }
@@ -5855,6 +6025,7 @@ async function dispatchTelegramInbox(env, opts) {
       action: "seedbox.deferred",
       message: `Staged ${deferredJobIds.length} Telegram torrent${deferredJobIds.length === 1 ? "" : "s"} on Seedbox \u2014 GitHub runner will auto-start at 100%`,
       entityId: batchId || deferredJobIds[0] || null,
+      visibility: jobVisibility,
       details: { deferred: deferredJobIds.length }
     });
   }
@@ -5891,9 +6062,10 @@ async function removeDuplicateInboxItems(env, chatId) {
   ).bind(String(chatId)).run();
   return Number(res.meta?.changes || 0);
 }
-async function countActiveJobs(env) {
+async function countActiveJobs(env, allowPrivate = true) {
+  const visAnd = allowPrivate ? "" : "AND COALESCE(visibility, 'shared') = 'shared'";
   const row = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM jobs WHERE status NOT IN ('completed','failed','cancelled')"
+    `SELECT COUNT(*) AS n FROM jobs WHERE status NOT IN ('completed','failed','cancelled') ${visAnd}`
   ).first();
   return Number(row?.n || 0);
 }
@@ -5960,9 +6132,16 @@ function buildMainPanel(items, state, allPresets, notice, activeJobCount = 0) {
   lines.push(`<code>${escHtml(summarizeShortConfig(config))}</code>`);
   lines.push(`\u{1F5C2} Album: ${albumSummaryText(state)}`);
   const overflowCount = Math.max(0, items.length - MAX_PARALLEL_RUNNERS);
+  const isOwnerState = !state.stateKey || state.stateKey === BOT_STATE_KEY;
+  const effVis = isOwnerState ? state.visibility === "shared" ? "shared" : "private" : "shared";
   lines.push(
     `\u{1F4E4} Dest: <b>${deliveryBadge(state.delivery)}</b> \xB7 \u26A1 <b>Max (${MAX_PARALLEL_RUNNERS}) runners</b>${overflowCount > 0 ? ` <i>(+${overflowCount} auto-queued)</i>` : ""}${state.autoStart ? " \xB7 \u{1F680} <b>Auto-start ON</b>" : ""}`
   );
+  if (isOwnerState) {
+    lines.push(
+      `\u{1F441} History: <b>${effVis === "private" ? "\u{1F512} Private (Owner only)" : "\u{1F465} Shared"}</b>`
+    );
+  }
   const kb = [];
   if (items.length > 0) {
     const startLabel = items.length === 1 ? "\u25B6\uFE0F Start Compression (1 item)" : `\u25B6\uFE0F Start Batch (${items.length} items)`;
@@ -5984,6 +6163,9 @@ function buildMainPanel(items, state, allPresets, notice, activeJobCount = 0) {
   const row3 = [
     { text: `\u{1F4E4} ${state.delivery === "both" ? "Both" : state.delivery === "telegram" ? "Telegram" : "Bunkr"}`, callback_data: "p:dest" }
   ];
+  if (isOwnerState) {
+    row3.push({ text: effVis === "private" ? "\u{1F512} Private" : "\u{1F465} Shared", callback_data: "p:vis" });
+  }
   if (items.length > 0) {
     row3.push({ text: `\u270F\uFE0F Items (${items.length})`, callback_data: "p:items:0" });
     row3.push({ text: "\u{1F5D1} Clear", callback_data: items.length > 1 ? "p:clr" : "p:clr:ok" });
@@ -6206,11 +6388,14 @@ function buildItemsMenu(items, page) {
   ]);
   return { text: lines.join("\n"), keyboard: kb };
 }
-async function buildStatusView(env) {
+async function buildStatusView(env, allowPrivate = true) {
+  const visAnd = allowPrivate ? "" : "AND COALESCE(visibility, 'shared') = 'shared'";
+  const visAndJ = allowPrivate ? "" : "AND COALESCE(j.visibility, 'shared') = 'shared'";
+  const visAndJ2 = allowPrivate ? "" : "AND COALESCE(j2.visibility, 'shared') = 'shared'";
   const { results: allActive } = await env.DB.prepare(
     `SELECT id, title, status, stage_label, progress_pct, speed_text, eta_sec, album_name, input_size_bytes
      FROM jobs
-     WHERE status NOT IN ('completed','failed','cancelled')
+     WHERE status NOT IN ('completed','failed','cancelled') ${visAnd}
      ORDER BY progress_pct DESC, created_at ASC LIMIT 60`
   ).all();
   const cutoff48h = new Date(Date.now() - 48 * 36e5).toISOString();
@@ -6219,9 +6404,11 @@ async function buildStatusView(env) {
      FROM jobs j
      WHERE j.status = 'failed'
        AND j.created_at >= ?
+       ${visAndJ}
        AND NOT EXISTS (
          SELECT 1 FROM jobs j2
          WHERE j2.source_url_hash = j.source_url_hash
+           ${visAndJ2}
            AND j2.status NOT IN ('failed','cancelled')
        )
      ORDER BY j.updated_at DESC LIMIT 20`
@@ -6317,21 +6504,22 @@ async function buildStatusView(env) {
   }
   kb.push([
     { text: "\u{1F504} Refresh", callback_data: "p:stat" },
-    { text: "\u{1F9F9} Clean GH Runs", callback_data: "p:clean" },
+    ...allowPrivate ? [{ text: "\u{1F9F9} Clean GH Runs", callback_data: "p:clean" }] : [],
     { text: "\u2B05 Inbox", callback_data: "p:main" }
   ]);
   return { text: lines.join("\n"), keyboard: kb };
 }
-async function buildRecentView(env) {
+async function buildRecentView(env, allowPrivate = true) {
+  const visAnd = allowPrivate ? "" : "AND COALESCE(j.visibility, 'shared') = 'shared'";
   const { results } = await env.DB.prepare(
     `SELECT j.id, j.title, j.input_size_bytes, j.output_size_bytes, j.album_name, j.album_url, j.destination,
             (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
      FROM jobs j
-     WHERE j.status = 'completed'
+     WHERE j.status = 'completed' ${visAnd}
      ORDER BY j.completed_at DESC LIMIT 8`
   ).all();
   const settings = await getAppSettings(env);
-  const stats = await getDashboardStats(env, settings.monthlyMinuteBudget);
+  const stats = await getDashboardStats(env, settings.monthlyMinuteBudget, allowPrivate ? "all" : "shared");
   const lines = [
     `\u{1F4DC} <b>Recent Completed</b> \xB7 Total saved: <b>${fmtSize(stats.totalSavedBytes)}</b> (${stats.savedPct}%)`,
     ""
@@ -6587,13 +6775,14 @@ function extractUrlsWithNames(text) {
   }
   return out.slice(0, 25);
 }
-async function checkDuplicate(env, hashInput) {
+async function checkDuplicate(env, hashInput, allowPrivate = true) {
   const hash = await sha256Hex(hashInput);
+  const visAnd = allowPrivate ? "" : "AND COALESCE(j.visibility, 'shared') = 'shared'";
   const existing = await env.DB.prepare(
     `SELECT j.album_url,
             (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
      FROM jobs j
-     WHERE j.source_url_hash = ? AND j.status = 'completed'
+     WHERE j.source_url_hash = ? AND j.status = 'completed' ${visAnd}
      ORDER BY j.completed_at DESC LIMIT 1`
   ).bind(hash).first();
   if (existing) {
@@ -6768,7 +6957,7 @@ async function handleTelegramWebhook(env, request, hooks) {
   } catch {
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
   }
-  await ensureTelegramInboxTable(env);
+  await Promise.all([ensureTelegramInboxTable(env), ensureVisibilitySchema(env)]);
   let activeChatId = ownerId;
   try {
     if (update.callback_query) {
@@ -6920,7 +7109,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
           getBotState(env, ownerId, isOwner),
           hooks.listCustomPresets(env),
           listTelegramInbox(env, ownerId),
-          countActiveJobs(env)
+          countActiveJobs(env, isOwner)
         ]);
         const allPresets2 = [...BUILTIN_PRESETS, ...customPresets2];
         const view = buildMainPanel(
@@ -6935,6 +7124,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
       return;
     }
     const uniqHash = await sha256Hex(`tg:uniq:${mediaInfo.media.file_unique_id}`);
+    const dupVisAnd = isOwner ? "" : "AND COALESCE(j.visibility, 'shared') = 'shared'";
     const batchRes = await env.DB.batch([
       env.DB.prepare(
         "SELECT id, message_id, file_unique_id, title, created_at FROM telegram_inbox WHERE chat_id = ? AND status = 'queued' ORDER BY created_at DESC LIMIT ?"
@@ -6943,7 +7133,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
         `SELECT j.album_url,
                 (SELECT url FROM job_files WHERE job_id = j.id ORDER BY part_index ASC LIMIT 1) AS first_url
          FROM jobs j
-         WHERE j.source_url_hash = ? AND j.status = 'completed'
+         WHERE j.source_url_hash = ? AND j.status = 'completed' ${dupVisAnd}
          ORDER BY j.completed_at DESC LIMIT 1`
       ).bind(uniqHash)
     ]);
@@ -6972,7 +7162,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
           getBotState(env, ownerId, isOwner),
           hooks.listCustomPresets(env),
           listTelegramInbox(env, ownerId),
-          countActiveJobs(env)
+          countActiveJobs(env, isOwner)
         ]);
         const allPresets2 = [...BUILTIN_PRESETS, ...customPresets2];
         const view = buildMainPanel(
@@ -7052,7 +7242,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
     const arg = restParts.join(" ").trim();
     state.awaitingInput = null;
     if (cmd === "/start" || cmd === "/menu" || cmd === "/panel" || cmd === "/inbox") {
-      const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+      const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
       const view = buildMainPanel(items, state, allPresets, void 0, activeCnt);
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
       return;
@@ -7124,7 +7314,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
       let albums = [];
       let errMsg;
       try {
-        albums = await getAlbumsCached(env, state, false);
+        albums = await getAlbumsCached(env, state, false, isOwner);
       } catch (e) {
         errMsg = e instanceof Error ? e.message : "Failed to load Bunkr albums";
       }
@@ -7142,16 +7332,16 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
     if (cmd === "/status") {
       await hooks.reconcileActiveJobs(env, { force: true }).catch(() => {
       });
-      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { forceNew: true });
+      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { forceNew: true });
       return;
     }
     if (cmd === "/recent") {
-      await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env), { forceNew: true });
+      await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env, isOwner), { forceNew: true });
       return;
     }
     if (cmd === "/stats") {
       const settings = await getAppSettings(env);
-      const stats = await getDashboardStats(env, settings.monthlyMinuteBudget);
+      const stats = await getDashboardStats(env, settings.monthlyMinuteBudget, isOwner ? "all" : "shared");
       const txt = [
         "\u{1F4C8} <b>Squash Compression Stats</b>",
         "",
@@ -7188,7 +7378,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
       return;
     }
     if (cmd === "/sync") {
-      await syncStateFromWebComposer(env, state);
+      await syncStateFromWebComposer(env, state, isOwner);
       const items = await listTelegramInbox(env, ownerId);
       const view = buildMainPanel(items, state, allPresets, "\u{1F504} Synced preset, album & runners from Squash web app");
       await showOrEditPanel(env, botToken, ownerId, state, view, { forceNew: true });
@@ -7247,7 +7437,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
       return;
     }
     if (cmd === "/cancel" && arg) {
-      const res = await cancelJobFromBot(env, arg.trim());
+      const res = await cancelJobFromBot(env, arg.trim(), isOwner);
       await tgApi(botToken, "sendMessage", { chat_id: ownerId, text: res });
       return;
     }
@@ -7341,7 +7531,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
       }
       const stype = classifySourceUrl(entry.url, "auto");
       const title = filenameFromUrl(entry.url);
-      const dup = await checkDuplicate(env, entry.url);
+      const dup = await checkDuplicate(env, entry.url, isOwner);
       const id = randomId("tgi");
       await env.DB.prepare(
         `INSERT INTO telegram_inbox
@@ -7359,7 +7549,7 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
       const [freshState, updated, activeCnt] = await Promise.all([
         getBotState(env, ownerId, isOwner),
         listTelegramInbox(env, ownerId),
-        countActiveJobs(env)
+        countActiveJobs(env, isOwner)
       ]);
       freshState.lastMessageId = Math.max(freshState.lastMessageId || 0, msg.message_id);
       if (freshState.autoStart && updated.length > 0 && !(freshState.albumMode === "create_new" && !freshState.newAlbumName.trim())) {
@@ -7381,8 +7571,8 @@ async function handleMessage(env, botToken, ownerId, msg, hooks, isOwner = true,
     parse_mode: "HTML"
   });
 }
-async function syncStateFromWebComposer(env, state) {
-  const comp = await getComposerState(env);
+async function syncStateFromWebComposer(env, state, isOwner = true) {
+  const comp = await getComposerState(env, isOwner ? "owner" : "shared");
   state.presetId = comp.presetId || "asmr-av1-essential";
   state.crfOverride = null;
   state.speedOverride = null;
@@ -7396,7 +7586,7 @@ async function syncStateFromWebComposer(env, state) {
   state.maxParallel = MAX_PARALLEL_RUNNERS;
   if (comp.config.delivery) state.delivery = comp.config.delivery;
   if (state.albumMode === "existing" && state.albumId) {
-    const albums = await getAlbumsCached(env, state, true).catch(() => state.albumCache);
+    const albums = await getAlbumsCached(env, state, true, isOwner).catch(() => state.albumCache);
     const found = albums.find((a) => a.id === state.albumId);
     state.albumName = found?.name || "";
     state.albumUrl = found?.url || "";
@@ -7406,8 +7596,8 @@ async function syncStateFromWebComposer(env, state) {
   }
   await saveBotState(env, state);
 }
-async function cancelJobFromBot(env, jobId) {
-  const res = await cancelJobCleanly(env, jobId, "telegram");
+async function cancelJobFromBot(env, jobId, allowPrivate = true) {
+  const res = await cancelJobCleanly(env, jobId, "telegram", allowPrivate);
   if (!res.found) return "Job not found.";
   if (res.alreadyDone) return `Job already ${res.status}.`;
   const parts = [];
@@ -7431,6 +7621,7 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
     return;
   }
   const isOwner = !state.stateKey || state.stateKey === BOT_STATE_KEY;
+  const effVis = isOwner ? state.visibility === "shared" ? "shared" : "private" : "shared";
   const { preset, config } = resolveEffectiveConfig(state, allPresets);
   const launched = await dispatchTelegramInbox(env, {
     itemIds: opts?.itemIds,
@@ -7447,7 +7638,8 @@ async function triggerBotBatchStart(env, botToken, ownerId, state, allPresets, o
     rememberCreatedAlbumInBot: true,
     replyToMessageId: state.lastMessageId,
     chatId: ownerId,
-    isOwner
+    isOwner,
+    visibility: effVis
   });
   const freshState = await getBotState(env, ownerId, isOwner);
   const remaining = await listTelegramInbox(env, ownerId);
@@ -7513,14 +7705,26 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
   }
   if (data === "p:main") {
     state.awaitingInput = null;
-    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, void 0, activeCnt), { editMessageId: msgId });
     await answer();
     return;
   }
+  if (data === "p:vis") {
+    if (!isOwner) {
+      await answer("Shared history mode", false);
+      return;
+    }
+    state.visibility = state.visibility === "shared" ? "private" : "shared";
+    await saveBotState(env, state);
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
+    await answer(state.visibility === "private" ? "\u{1F512} Private (Owner only)" : "\u{1F465} Shared history");
+    await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, void 0, activeCnt), { editMessageId: msgId });
+    return;
+  }
   if (data === "p:rmdups") {
     const removed = await removeDuplicateInboxItems(env, ownerId);
-    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env)]);
+    const [items, activeCnt] = await Promise.all([listTelegramInbox(env, ownerId), countActiveJobs(env, isOwner)]);
     await answer(removed > 0 ? `Removed ${removed} duplicate${removed === 1 ? "" : "s"}` : "No duplicates in inbox");
     await showOrEditPanel(
       env,
@@ -7547,7 +7751,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     let albums = [];
     let errMsg;
     try {
-      albums = await getAlbumsCached(env, state, false);
+      albums = await getAlbumsCached(env, state, false, isOwner);
     } catch (e) {
       errMsg = e instanceof Error ? e.message : "Failed to fetch albums";
     }
@@ -7559,7 +7763,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     let albums = [];
     let errMsg;
     try {
-      albums = await getAlbumsCached(env, state, true);
+      albums = await getAlbumsCached(env, state, true, isOwner);
       await answer(`Loaded ${albums.length} album(s)`);
     } catch (e) {
       errMsg = e instanceof Error ? e.message : "Refresh failed";
@@ -7827,7 +8031,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     return;
   }
   if (data === "p:sync") {
-    await syncStateFromWebComposer(env, state);
+    await syncStateFromWebComposer(env, state, isOwner);
     await answer("Synced from Squash web app");
     const items = await listTelegramInbox(env, ownerId);
     await showOrEditPanel(env, botToken, ownerId, state, buildMainPanel(items, state, allPresets, "\u{1F504} Synced defaults from web app"), {
@@ -7879,22 +8083,22 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
   if (data === "p:stat") {
     await hooks.reconcileActiveJobs(env, { force: true }).catch(() => {
     });
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     await answer("Refreshed");
     return;
   }
   if (data === "p:retryfail") {
-    const res = await hooks.retryFailedBatch(env);
+    const res = await hooks.retryFailedBatch(env, { allowPrivate: isOwner });
     if (res.ok) {
       await answer(`\u{1F501} Retrying ${res.jobIds.length} failed job(s) in 1 batch`);
-      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+      await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     } else {
       await answer(res.error || "No failed jobs to retry", true);
     }
     return;
   }
   if (data === "p:recent") {
-    await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildRecentView(env, isOwner), { editMessageId: msgId });
     await answer();
     return;
   }
@@ -7940,14 +8144,14 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
   }
   if (data.startsWith("p:cancel:")) {
     const jid = data.slice(9);
-    const msg = await cancelJobFromBot(env, jid);
+    const msg = await cancelJobFromBot(env, jid, isOwner);
     await answer(msg);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
   if (data.startsWith("retry:")) {
     const jid = data.slice(6);
-    const res = await hooks.retryJobById(env, jid);
+    const res = await hooks.retryJobById(env, jid, { allowPrivate: isOwner });
     if (res.ok) {
       await answer(`\u{1F501} Retrying ${trunc(res.title || jid, 30)}`);
       await tgApi(botToken, "sendMessage", {
@@ -7962,7 +8166,7 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     return;
   }
   if (data === "p:canall") {
-    const activeCnt = await countActiveJobs(env);
+    const activeCnt = await countActiveJobs(env, isOwner);
     if (activeCnt === 0) {
       await answer("No active jobs to cancel");
       return;
@@ -7987,17 +8191,20 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     return;
   }
   if (data === "p:canall:ok") {
+    const visAnd = isOwner ? "" : "AND COALESCE(visibility, 'shared') = 'shared'";
     const { results: activeRows } = await env.DB.prepare(
-      "SELECT id, gh_run_id, config_json FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100"
+      `SELECT id, gh_run_id, config_json FROM jobs WHERE status NOT IN ('completed','failed','cancelled') ${visAnd} LIMIT 100`
     ).all();
     const rows = activeRows || [];
     const runIdSet = new Set(
       rows.map((r) => r.gh_run_id).filter((x) => typeof x === "number" && x > 0)
     );
-    const recent = await listRecentRuns(env, 15).catch(() => []);
-    for (const rr of recent) {
-      if (isRunnerWorkflowName(rr.name) && ["queued", "in_progress", "waiting", "pending", "requested"].includes(rr.status)) {
-        runIdSet.add(rr.id);
+    if (isOwner) {
+      const recent = await listRecentRuns(env, 15).catch(() => []);
+      for (const rr of recent) {
+        if (isRunnerWorkflowName(rr.name) && ["queued", "in_progress", "waiting", "pending", "requested"].includes(rr.status)) {
+          runIdSet.add(rr.id);
+        }
       }
     }
     await Promise.all(Array.from(runIdSet).map((rid) => cancelWorkflowRun(env, rid).catch(() => false)));
@@ -8015,17 +8222,18 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
       category: "telegram",
       action: "job.cancel_all",
       message: `Cancelled all ${rows.length} active job${rows.length === 1 ? "" : "s"} via Telegram (${runIdSet.size} GitHub run(s) stopped)`,
+      visibility: isOwner ? "private" : "shared",
       details: { jobs: rows.length, runs: runIdSet.size }
     });
     await answer(`Cancelled ${rows.length} job(s)`);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
   if (data.startsWith("p:moveall:")) {
     const page = Number(data.slice(10)) || 0;
     const [albums, activeCnt] = await Promise.all([
-      getAlbumsCached(env, state, false).catch(() => state.albumCache),
-      countActiveJobs(env)
+      getAlbumsCached(env, state, false, isOwner).catch(() => state.albumCache),
+      countActiveJobs(env, isOwner)
     ]);
     const perPage = 6;
     const totalPages = Math.max(1, Math.ceil(albums.length / perPage));
@@ -8055,27 +8263,35 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
   }
   if (data.startsWith("p:maset:")) {
     const target = data.slice(8);
+    if (!isOwner && target !== "none") {
+      const privSet = await getPrivateBunkrAlbumIds(env);
+      if (privSet.has(target)) {
+        await answer("Album not available", true);
+        return;
+      }
+    }
     const album = target === "none" ? { id: null, name: null, url: null } : (() => {
       const f = state.albumCache.find((a) => a.id === target);
       return { id: target, name: f?.name || `Album #${target}`, url: f?.url || null };
     })();
+    const visAnd = isOwner ? "" : "AND COALESCE(visibility, 'shared') = 'shared'";
     const { results: activeRows } = await env.DB.prepare(
-      "SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') LIMIT 100"
+      `SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled') ${visAnd} LIMIT 100`
     ).all();
     let moved = 0;
     for (const r of activeRows || []) {
-      const res = await hooks.reassignJobAlbum(env, r.id, album);
+      const res = await hooks.reassignJobAlbum(env, r.id, album, { allowPrivate: isOwner });
       if (res.ok) moved++;
     }
     await answer(`Moved ${moved} active job(s) \u2192 ${album.name || "No Album"}`);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
   if (data.startsWith("p:move:")) {
     const parts = data.split(":");
     const jid = parts[2];
     const page = Number(parts[3]) || 0;
-    const albums = await getAlbumsCached(env, state, false).catch(() => state.albumCache);
+    const albums = await getAlbumsCached(env, state, false, isOwner).catch(() => state.albumCache);
     const perPage = 6;
     const totalPages = Math.max(1, Math.ceil(albums.length / perPage));
     const p = Math.max(0, Math.min(totalPages - 1, page));
@@ -8106,13 +8322,20 @@ async function handleCallback(env, botToken, ownerId, cq, hooks, isOwner = true,
     const parts = data.split(":");
     const jid = parts[2];
     const target = parts[3];
+    if (!isOwner && target !== "none") {
+      const privSet = await getPrivateBunkrAlbumIds(env);
+      if (privSet.has(target)) {
+        await answer("Album not available", true);
+        return;
+      }
+    }
     const album = target === "none" ? { id: null, name: null, url: null } : (() => {
       const f = state.albumCache.find((a) => a.id === target);
       return { id: target, name: f?.name || `Album #${target}`, url: f?.url || null };
     })();
-    const res = await hooks.reassignJobAlbum(env, jid, album);
+    const res = await hooks.reassignJobAlbum(env, jid, album, { allowPrivate: isOwner });
     await answer(res.ok ? `Moved to ${album.name || "No Album"}` : res.error || "Could not move", !res.ok);
-    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env), { editMessageId: msgId });
+    await showOrEditPanel(env, botToken, ownerId, state, await buildStatusView(env, isOwner), { editMessageId: msgId });
     return;
   }
   await answer();
@@ -8334,9 +8557,11 @@ async function copyTelegramMessagesToRecipients(env, groups, recipientIds) {
     sourceMissing
   };
 }
-async function reassignSingleJobAlbum(env, jobId, album) {
-  const row = await env.DB.prepare("SELECT id, status FROM jobs WHERE id = ?").bind(jobId).first();
-  if (!row) return { ok: false, error: "Job not found" };
+async function reassignSingleJobAlbum(env, jobId, album, opts) {
+  const row = await env.DB.prepare("SELECT id, status, visibility FROM jobs WHERE id = ?").bind(jobId).first();
+  if (!row || opts?.allowPrivate === false && row.visibility === "private") {
+    return { ok: false, error: "Job not found" };
+  }
   if (["completed", "failed", "cancelled"].includes(row.status)) {
     return { ok: false, error: `Job already ${row.status}` };
   }
@@ -8467,7 +8692,7 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
   }
   const { results } = await env.DB.prepare(
     `SELECT id, batch_id, title, selected_files, config_json, input_size_bytes,
-            stage_label, progress_pct, speed_text, created_at, updated_at
+            stage_label, progress_pct, speed_text, created_at, updated_at, visibility
      FROM jobs
      WHERE status = 'downloading'
        AND gh_run_id IS NULL
@@ -8517,6 +8742,7 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
           action: "seedbox.missing",
           message: `Torrent removed from ${sbLabel} before "${row.title.slice(0, 70)}" completed`,
           entityId: row.id,
+          visibility: row.visibility === "private" ? "private" : "shared",
           details: { hash }
         });
         failedCount += 1;
@@ -8538,6 +8764,7 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
         action: "seedbox.torrent_error",
         message: `${sbLabel} torrent error (${st}) for "${row.title.slice(0, 70)}"`,
         entityId: row.id,
+        visibility: row.visibility === "private" ? "private" : "shared",
         details: { hash, state: st }
       });
       failedCount += 1;
@@ -8648,6 +8875,7 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
         ids.length
       )
     );
+    const grpVisibility = grp.some((g) => g.row.visibility === "private") ? "private" : "shared";
     try {
       const dispatched = await dispatchCompressWorkflow(env, ids, maxPar);
       await saveDispatchedRunInfo(env, ids, dispatched);
@@ -8658,6 +8886,7 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
         action: "seedbox.ready_dispatch",
         message: `${sbLabel} reached 100% \u2014 auto-started ${ids.length} GitHub runner${ids.length === 1 ? "" : "s"} (${opts.source || "watcher"})`,
         entityId: grp[0].row.batch_id || ids[0],
+        visibility: grpVisibility,
         details: { count: ids.length, runId: dispatched.runId, source: opts.source || "watcher" }
       });
     } catch (err) {
@@ -8680,7 +8909,8 @@ async function checkDeferredSeedboxJobs(env, opts = {}) {
         category: "github",
         action: "seedbox.dispatch_retry_later",
         message: `${sbLabel} ready (100%) but GitHub dispatch failed (${msg.slice(0, 140)}) \u2014 will auto-retry on next tick`,
-        entityId: grp[0].row.batch_id || ids[0]
+        entityId: grp[0].row.batch_id || ids[0],
+        visibility: grpVisibility
       });
     }
   }
@@ -8776,7 +9006,7 @@ async function checkDeferredRetryJobs(env, opts = {}) {
   }
   lastPollCheckMs = nowMs;
   const { results } = await env.DB.prepare(
-    `SELECT id, batch_id, title, source_url, source_type, config_json, updated_at
+    `SELECT id, batch_id, title, source_url, source_type, config_json, updated_at, visibility
      FROM jobs
      WHERE status = 'queued'
        AND gh_run_id IS NULL
@@ -8862,7 +9092,8 @@ async function checkDeferredRetryJobs(env, opts = {}) {
           category: "job",
           action: "job.deferred_retry_exhausted",
           message: `"${row.title.slice(0, 70)}" stayed unreachable after ${dr.maxAttempts} checks`,
-          entityId: row.id
+          entityId: row.id,
+          visibility: row.visibility === "private" ? "private" : "shared"
         }).catch(() => {
         });
         failed++;
@@ -8911,6 +9142,7 @@ async function checkDeferredRetryJobs(env, opts = {}) {
         action: "job.deferred_retry_dispatched",
         message: `"${row.title.slice(0, 70)}" came back online \u2014 auto-started runner (check ${dr.attempt}/${dr.maxAttempts})`,
         entityId: row.id,
+        visibility: row.visibility === "private" ? "private" : "shared",
         details: { runId: disp.runId, attempt: dr.attempt, cdnHost: detectedHost }
       }).catch(() => {
       });
@@ -8930,11 +9162,11 @@ async function checkDeferredRetryJobs(env, opts = {}) {
   }
   return { checked, stillOffline, dispatched, failed };
 }
-async function triggerDeferredRetryNow(env, jobId) {
+async function triggerDeferredRetryNow(env, jobId, allowPrivate = true) {
   const row = await env.DB.prepare(
-    `SELECT id, title, status, gh_run_id, config_json FROM jobs WHERE id = ?`
+    `SELECT id, title, status, gh_run_id, config_json, visibility FROM jobs WHERE id = ?`
   ).bind(jobId).first();
-  if (!row) return { ok: false, error: "Job not found" };
+  if (!row || !allowPrivate && row.visibility === "private") return { ok: false, error: "Job not found" };
   const cfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
   if (row.status !== "queued" || row.gh_run_id || !cfg.deferredRetry?.active) {
     return { ok: false, error: "Job is not waiting for auto-retry" };
@@ -9145,7 +9377,8 @@ async function dispatchBunkrTransferForJob(env, row, cfg, bt, opts = {}) {
     category: "job",
     action: "bunkr.transfer_started",
     message: `Started private Release \u2192 Bunkr transfer for "${row.title.slice(0, 75)}" (${pendingAssets.length} file${pendingAssets.length === 1 ? "" : "s"})`,
-    entityId: row.id
+    entityId: row.id,
+    visibility: row.visibility === "private" ? "private" : "shared"
   }).catch(() => {
   });
   return { ok: true, transferId };
@@ -9215,7 +9448,7 @@ async function checkPendingBunkrTransfers(env, opts = {}) {
   lastTransferPollMs = nowMs;
   const reconciled = await reconcileStaleBunkrTransfers(env, nowMs).catch(() => 0);
   const { results } = await env.DB.prepare(
-    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at
+    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at, visibility
      FROM jobs
      WHERE status = 'completed'
        AND release_tag IS NOT NULL
@@ -9276,12 +9509,12 @@ async function checkPendingBunkrTransfers(env, opts = {}) {
   }
   return { reconciled, waiting: rows.length, bunkrOnline: true, dispatched, stillDown: 0 };
 }
-async function triggerBunkrTransferNow(env, jobId) {
+async function triggerBunkrTransferNow(env, jobId, allowPrivate = true) {
   const row = await env.DB.prepare(
-    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at
+    `SELECT id, title, album_id, album_name, album_url, release_tag, config_json, updated_at, visibility
      FROM jobs WHERE id = ?`
   ).bind(jobId).first();
-  if (!row || !row.release_tag) {
+  if (!row || !allowPrivate && row.visibility === "private" || !row.release_tag) {
     return { ok: false, error: "No pending GitHub Release fallback found on this job." };
   }
   const cfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
@@ -9373,13 +9606,33 @@ function extractMagnetInfoHash(url) {
   const m = String(url || "").match(/xt=urn:btih:([a-fA-F0-9]{40}|[A-Z2-7]{32})/i);
   return m ? m[1].toLowerCase() : null;
 }
-async function annotateTorrentFilesWithHistory(env, infoHash, files) {
+function extractBunkrFileSlug(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    const m = u.pathname.match(/\/(?:f|v|i|d|file)\/([A-Za-z0-9_-]{4,64})/i);
+    if (m) return m[1].toLowerCase();
+  } catch {
+  }
+  return null;
+}
+function redactSettingsForShared(s) {
+  return {
+    ...s,
+    discordWebhookUrl: "",
+    telegramBotToken: "",
+    telegramChatId: ""
+  };
+}
+async function annotateTorrentFilesWithHistory(env, infoHash, files, allowPrivate = true) {
   if (!files.length) return { files, alreadyDoneCount: 0 };
   const normHash = (infoHash || "").trim().toLowerCase();
+  const visAnd = allowPrivate ? "" : "AND COALESCE(visibility, 'shared') = 'shared'";
   const { results: jobRows } = await env.DB.prepare(
     `SELECT id, title, source_url, status, selected_files, input_size_bytes, album_url, config_json, completed_at
      FROM jobs
-     WHERE source_type IN ('torrent', 'magnet') AND status != 'cancelled'
+     WHERE source_type IN ('torrent', 'magnet') AND status != 'cancelled' ${visAnd}
      ORDER BY created_at DESC LIMIT 300`
   ).all();
   if (!jobRows?.length) return { files, alreadyDoneCount: 0 };
@@ -9559,7 +9812,7 @@ async function reconcileActiveJobs(env, opts) {
   lastReconcileMemMs = nowMs;
   const staleCutoff = new Date(nowMs - 45e3).toISOString();
   const { results } = await env.DB.prepare(
-    `SELECT id, batch_id, status, gh_run_id, created_at, updated_at
+    `SELECT id, batch_id, status, gh_run_id, created_at, updated_at, visibility
      FROM jobs
      WHERE status NOT IN ('completed','failed','cancelled')
        AND updated_at < ?
@@ -9586,7 +9839,7 @@ async function reconcileActiveJobs(env, opts) {
     const exactOld = `Compress (${jobId})`;
     return ghJobs.find((j) => j.name === exactNew || j.name === exactOld) || ghJobs.find((j) => j.name.includes(jobId)) || null;
   };
-  const settleDeadJob = async (jobId, conclusion, durSec, directUrl, isMatrixJob) => {
+  const settleDeadJob = async (jobId, conclusion, durSec, directUrl, isMatrixJob, jobVisibility = "shared") => {
     const finalStatus = conclusion === "cancelled" ? "cancelled" : "failed";
     const msg = conclusion === "cancelled" ? "Job cancelled on GitHub Actions." : conclusion === "startup_failure" ? "GitHub Actions failed to start this workflow (GitHub service disruption). Click Retry once GitHub Actions recovers." : conclusion === "timed_out" ? "Exceeded GitHub Actions 6-hour maximum job timeout." : conclusion === "success" ? "GitHub Actions runner exited cleanly, but its completion webhook could not reach the dashboard (check Bunkr/Telegram for output)." : isMatrixJob ? `GitHub Actions runner failed (${conclusion || "failure"}) without delivering its error report (open the Run link to inspect logs).` : `GitHub Actions job ended (${conclusion || "unknown"}) without reporting completion.`;
     const ts = nowIso();
@@ -9614,6 +9867,7 @@ async function reconcileActiveJobs(env, opts) {
       action: conclusion === "startup_failure" ? "github.startup_failure" : "job.reconciled",
       message: `${msg}`,
       entityId: jobId,
+      visibility: jobVisibility,
       details: { conclusion, isMatrixJob }
     });
   };
@@ -9682,7 +9936,8 @@ async function reconcileActiveJobs(env, opts) {
         if (!compMs || nowMs - compMs >= 3e4) {
           const startMs = ghJob.started_at ? Date.parse(ghJob.started_at) : 0;
           const durSec = startMs && compMs && compMs > startMs ? Math.max(1, Math.round((compMs - startMs) / 1e3)) : null;
-          await settleDeadJob(job.id, ghJob.conclusion, durSec, ghJob.html_url || run?.html_url || null, true);
+          const jVis = job.visibility === "private" ? "private" : "shared";
+          await settleDeadJob(job.id, ghJob.conclusion, durSec, ghJob.html_url || run?.html_url || null, true, jVis);
           continue;
         }
       }
@@ -9691,7 +9946,8 @@ async function reconcileActiveJobs(env, opts) {
           1,
           Math.round((new Date(run.updated_at).getTime() - new Date(run.created_at).getTime()) / 1e3)
         );
-        await settleDeadJob(job.id, run.conclusion, durSec, ghJob?.html_url || run.html_url || null, false);
+        const jVis = job.visibility === "private" ? "private" : "shared";
+        await settleDeadJob(job.id, run.conclusion, durSec, ghJob?.html_url || run.html_url || null, false, jVis);
       }
     } else if (ageMs > 15 * 6e4) {
       if (anyActiveGhRun === null) {
@@ -9769,6 +10025,8 @@ async function reconcileStaleRelays(env, nowMs = Date.now()) {
 }
 async function retryJobsBatch(env, opts = {}) {
   const cap = Math.max(1, Math.min(50, Number(opts.limit || 40)));
+  const allowPrivate = opts.allowPrivate !== false;
+  const visAnd = allowPrivate ? "" : "AND COALESCE(visibility, 'shared') = 'shared'";
   let rows = [];
   if (opts.jobIds && opts.jobIds.length > 0) {
     const cleanIds = Array.from(
@@ -9776,12 +10034,12 @@ async function retryJobsBatch(env, opts = {}) {
     ).slice(0, cap);
     if (!cleanIds.length) return { ok: false, jobIds: [], batchId: null, skipped: 0, error: "No valid job IDs provided" };
     const ph = cleanIds.map(() => "?").join(",");
-    const res = await env.DB.prepare(`SELECT * FROM jobs WHERE id IN (${ph}) ORDER BY created_at ASC`).bind(...cleanIds).all();
+    const res = await env.DB.prepare(`SELECT * FROM jobs WHERE id IN (${ph}) ${visAnd} ORDER BY created_at ASC`).bind(...cleanIds).all();
     rows = res.results || [];
   } else {
     const cutoff = new Date(Date.now() - 48 * 36e5).toISOString();
     const res = await env.DB.prepare(
-      `SELECT * FROM jobs WHERE status = 'failed' AND created_at >= ? ORDER BY created_at ASC LIMIT ?`
+      `SELECT * FROM jobs WHERE status = 'failed' AND created_at >= ? ${visAnd} ORDER BY created_at ASC LIMIT ?`
     ).bind(cutoff, cap).all();
     rows = res.results || [];
   }
@@ -9798,7 +10056,7 @@ async function retryJobsBatch(env, opts = {}) {
       const ph = slice.map(() => "?").join(",");
       const existing = await env.DB.prepare(
         `SELECT DISTINCT source_url_hash FROM jobs
-         WHERE source_url_hash IN (${ph}) AND status NOT IN ('failed','cancelled')`
+         WHERE source_url_hash IN (${ph}) ${visAnd} AND status NOT IN ('failed','cancelled')`
       ).bind(...slice).all();
       for (const e of existing.results || []) alreadyGood.add(e.source_url_hash);
     }
@@ -9918,12 +10176,13 @@ async function retryJobsBatch(env, opts = {}) {
     } else {
       delete nextCfg.telegramRecipients;
     }
+    const origVisibility = orig.visibility === "private" ? "private" : "shared";
     const newId = randomId("j");
     await env.DB.prepare(
       `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
        progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-       selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       selected_files, inspection_id, input_size_bytes, destination, visibility, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       newId,
       batchId,
@@ -9944,6 +10203,7 @@ async function retryJobsBatch(env, opts = {}) {
       orig.inspection_id ?? null,
       orig.input_size_bytes ?? null,
       delivery,
+      origVisibility,
       ts,
       ts
     ).run();
@@ -9980,6 +10240,7 @@ async function retryJobsBatch(env, opts = {}) {
     if (isDeferredSb) deferredIds.push(newId);
     else immediateIds.push(newId);
   }
+  const retryBatchVis = toRetry.some((r) => r.visibility === "private") ? "private" : "shared";
   if (immediateIds.length > 0) {
     try {
       const dispatched = await dispatchCompressWorkflow(env, immediateIds, Math.min(MAX_PARALLEL_RUNNERS, immediateIds.length));
@@ -9990,6 +10251,7 @@ async function retryJobsBatch(env, opts = {}) {
         action: "job.retry_batch",
         message: `Retried ${immediateIds.length} job${immediateIds.length === 1 ? "" : "s"} in 1 batch${deferredIds.length > 0 ? ` \xB7 ${deferredIds.length} waiting on Seedbox` : ""}`,
         entityId: batchId || immediateIds[0] || null,
+        visibility: retryBatchVis,
         details: { count: immediateIds.length, deferred: deferredIds.length, skipped, runId: dispatched.runId }
       });
     } catch (err) {
@@ -10009,6 +10271,7 @@ async function retryJobsBatch(env, opts = {}) {
       action: "seedbox.deferred",
       message: `Retried ${deferredIds.length} job${deferredIds.length === 1 ? "" : "s"} on Seedbox \u2014 GitHub runner will auto-start at 100%`,
       entityId: batchId || deferredIds[0] || null,
+      visibility: retryBatchVis,
       details: { deferred: deferredIds.length }
     });
   }
@@ -10219,6 +10482,7 @@ async function handleWebhook(ctx, path) {
   const { request, env } = ctx;
   const { valid, bodyBytes } = await verifyWebhookRequest(request, env.WEBHOOK_SECRET);
   if (!valid) return errorJson("Invalid webhook signature", 401);
+  await ensureVisibilitySchema(env);
   const td2 = new TextDecoder();
   const mPayload = path.match(/^\/api\/webhook\/payload\/(job|inspect)\/([A-Za-z0-9_-]+)$/);
   if (request.method === "GET" && mPayload) {
@@ -10482,7 +10746,7 @@ async function handleWebhook(ctx, path) {
       const status2 = d.status === "completed" ? "completed" : "failed";
       const ts2 = nowIso();
       await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
-      const pRow = await env.DB.prepare("SELECT id, title, destination, config_json FROM jobs WHERE id = ?").bind(relayParent).first();
+      const pRow = await env.DB.prepare("SELECT id, title, destination, config_json, visibility FROM jobs WHERE id = ?").bind(relayParent).first();
       if (!pRow) return json({ ok: true });
       const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(pRow.config_json, {}) };
       const curRel = pCfg.telegramRelay;
@@ -10528,7 +10792,8 @@ async function handleWebhook(ctx, path) {
           category: "telegram",
           action: status2 === "completed" ? "telegram.relay_completed" : "telegram.relay_failed",
           message: status2 === "completed" ? `Sent "${pRow.title.slice(0, 80)}" to ${deliveredRecs2.length} Telegram recipient(s)` : `Failed sending "${pRow.title.slice(0, 80)}" to Telegram: ${String(d.error_message || "error").slice(0, 160)}`,
-          entityId: relayParent
+          entityId: relayParent,
+          visibility: pRow.visibility === "private" ? "private" : "shared"
         }).catch(() => {
         })
       );
@@ -10540,7 +10805,7 @@ async function handleWebhook(ctx, path) {
       const ts2 = nowIso();
       await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
       const pRow = await env.DB.prepare(
-        "SELECT id, title, destination, album_id, album_name, album_url, release_tag, config_json, warnings_json FROM jobs WHERE id = ?"
+        "SELECT id, title, destination, album_id, album_name, album_url, release_tag, config_json, warnings_json, visibility FROM jobs WHERE id = ?"
       ).bind(btrParent).first();
       if (!pRow) return json({ ok: true });
       const pCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(pRow.config_json, {}) };
@@ -10640,7 +10905,8 @@ async function handleWebhook(ctx, path) {
             category: "job",
             action: "bunkr.fallback_transferred",
             message: `Auto-transferred "${pRow.title.slice(0, 75)}" from private GitHub Release to Bunkr and deleted temporary release`,
-            entityId: btrParent
+            entityId: btrParent,
+            visibility: pRow.visibility === "private" ? "private" : "shared"
           }).catch(() => {
           })
         );
@@ -10677,7 +10943,8 @@ async function handleWebhook(ctx, path) {
           category: "job",
           action: "bunkr.transfer_retry",
           message: `Bunkr transfer for "${pRow.title.slice(0, 75)}" deferred (${errText.slice(0, 120)})`,
-          entityId: btrParent
+          entityId: btrParent,
+          visibility: pRow.visibility === "private" ? "private" : "shared"
         }).catch(() => {
         })
       );
@@ -10689,7 +10956,7 @@ async function handleWebhook(ctx, path) {
     if (status === "failed") {
       const errMsgRaw = d.error_message ? String(d.error_message).slice(0, 1e3) : "";
       const preRow = await env.DB.prepare(
-        "SELECT id, status, title, source_url, source_type, config_json FROM jobs WHERE id = ?"
+        "SELECT id, status, title, source_url, source_type, config_json, visibility FROM jobs WHERE id = ?"
       ).bind(jobId).first();
       if (preRow && preRow.status !== "cancelled" && isTransientSourceFailure(
         preRow.source_type,
@@ -10738,6 +11005,7 @@ async function handleWebhook(ctx, path) {
               action: "job.deferred_retry",
               message: `"${preRow.title.slice(0, 70)}" source offline \u2014 queued auto-retry ${nextAttempt}/${maxAtt} (0 runner minutes used)`,
               entityId: jobId,
+              visibility: preRow.visibility === "private" ? "private" : "shared",
               details: { attempt: nextAttempt, maxAttempts: maxAtt, cdnHost: nextDr.cdnHost, error: nextDr.lastError }
             }).catch(() => {
             })
@@ -10836,7 +11104,7 @@ async function handleWebhook(ctx, path) {
       }
     }
     await env.DB.prepare("DELETE FROM job_payloads WHERE id = ?").bind(jobId).run();
-    const jobRow = await env.DB.prepare("SELECT title, album_name, album_url, gh_run_id, destination, config_json FROM jobs WHERE id = ?").bind(jobId).first();
+    const jobRow = await env.DB.prepare("SELECT title, album_name, album_url, gh_run_id, destination, config_json, visibility FROM jobs WHERE id = ?").bind(jobId).first();
     const jobCfg = safeJsonParse(jobRow?.config_json, {});
     const deliveredMsgs = normalizeDeliveredMsgRefs(d.telegram_delivered_msgs);
     const deliveredRecs = mergeUniqueRecipientIds(
@@ -10866,6 +11134,7 @@ async function handleWebhook(ctx, path) {
     const outInfoObj = d.output_info && typeof d.output_info === "object" ? d.output_info : null;
     ctx.waitUntil(
       (async () => {
+        const jobVis = jobRow?.visibility === "private" ? "private" : "shared";
         let sbCleaned = false;
         if (status === "completed" && jobCfg.seedboxHash && jobCfg.seedboxOwned && jobCfg.seedboxCleanup === "delete_after") {
           sbCleaned = await maybeAutoCleanupSeedboxHash(env, jobCfg.seedboxHash).catch(() => false);
@@ -10876,6 +11145,7 @@ async function handleWebhook(ctx, path) {
               action: "seedbox.cleanup",
               message: `Auto-removed completed Squash torrent (${jobCfg.seedboxHash.slice(0, 10)}) from Seedbox`,
               entityId: jobId,
+              visibility: jobVis,
               details: { hash: jobCfg.seedboxHash }
             });
           }
@@ -10886,6 +11156,7 @@ async function handleWebhook(ctx, path) {
           action: status === "completed" ? "job.completed" : "job.failed",
           message: status === "completed" ? `Completed "${(jobRow?.title || jobId).slice(0, 90)}" (${files.length} file${files.length === 1 ? "" : "s"})` : `Failed "${(jobRow?.title || jobId).slice(0, 90)}": ${String(d.error_message || "Unknown error").slice(0, 180)}`,
           entityId: jobId,
+          visibility: jobVis,
           details: {
             engine: jobCfg.torrentEngine || null,
             files: files.length,
@@ -11332,11 +11603,12 @@ var onRequest = async (ctx) => {
     if (path.startsWith("/api/webhook/")) {
       return await handleWebhook(ctx, path);
     }
+    await ensureVisibilitySchema(env);
     if (path === "/api/telegram/webhook" && request.method === "POST") {
       return await handleTelegramWebhook(env, request, {
         waitUntil: (p) => ctx.waitUntil(p),
         reconcileActiveJobs: (e, opts) => reconcileActiveJobs(e, opts),
-        retryFailedBatch: (e) => retryJobsBatch(e, { dedupeActiveOrCompleted: true, limit: 40 }),
+        retryFailedBatch: (e, opts) => retryJobsBatch(e, { dedupeActiveOrCompleted: true, limit: 40, allowPrivate: opts?.allowPrivate }),
         purgeCompletedRuns: async (e) => {
           const r = await purgeCompletedWorkflowRuns(e, { maxAgeHours: 0, limit: 50 });
           if (r.remaining === 0) {
@@ -11347,9 +11619,12 @@ var onRequest = async (ctx) => {
           return { deleted: r.deleted, failed: r.failed, remaining: r.remaining };
         },
         listCustomPresets,
-        retryJobById: async (e, origId) => {
+        retryJobById: async (e, origId, opts) => {
           const orig = await e.DB.prepare("SELECT * FROM jobs WHERE id = ?").bind(origId).first();
-          if (!orig) return { ok: false, error: "Job not found" };
+          if (!orig || opts?.allowPrivate === false && orig.visibility === "private") {
+            return { ok: false, error: "Job not found" };
+          }
+          const origVis = orig.visibility === "private" ? "private" : "shared";
           const nextCfg = {
             ...BASE_ENCODER_CONFIG,
             ...safeJsonParse(orig.config_json, {})
@@ -11427,8 +11702,8 @@ var onRequest = async (ctx) => {
           await e.DB.prepare(
             `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
              progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-             selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             selected_files, inspection_id, input_size_bytes, destination, visibility, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             newId,
             String(orig.title),
@@ -11448,6 +11723,7 @@ var onRequest = async (ctx) => {
             orig.inspection_id ?? null,
             orig.input_size_bytes ?? null,
             delivery,
+            origVis,
             ts,
             ts
           ).run();
@@ -11484,6 +11760,7 @@ var onRequest = async (ctx) => {
               action: "job.retry",
               message: `Retried "${String(orig.title).slice(0, 80)}" via Telegram${includeSeedbox ? " (Seedbox)" : ""}`,
               entityId: newId,
+              visibility: origVis,
               details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
             });
           } else {
@@ -11492,7 +11769,8 @@ var onRequest = async (ctx) => {
               category: "seedbox",
               action: "seedbox.deferred",
               message: `Retried "${String(orig.title).slice(0, 80)}" on ${sbLbl} \u2014 GitHub runner will auto-start at 100%`,
-              entityId: newId
+              entityId: newId,
+              visibility: origVis
             });
           }
           if ((orig.status === "failed" || orig.status === "cancelled") && !orig.release_tag) {
@@ -11508,16 +11786,21 @@ var onRequest = async (ctx) => {
       });
     }
     if (path === "/api/auth/status" && request.method === "GET") {
-      const sv = await getSessionVersion(env);
+      const [versions, ownerHash] = await Promise.all([getRoleSessionVersions(env), getOwnerPasswordHash(env)]);
       const token = getCookie(request, SESSION_COOKIE_NAME);
-      const check = await verifySessionToken(token, sv, env.SESSION_SECRET);
+      const check = await verifySessionToken(token, versions, env.SESSION_SECRET);
       let refreshCookie = null;
       if (check.valid && check.needsRefresh) {
-        const fresh = await createSessionToken(sv, env.SESSION_SECRET);
+        const fresh = await createSessionToken(versions[check.role], env.SESSION_SECRET, check.role);
         refreshCookie = buildSessionCookieHeader(fresh, request.url);
       }
       return withCookie(
-        json({ authenticated: check.valid, appName: env.APP_NAME || "Squash" }),
+        json({
+          authenticated: check.valid,
+          appName: env.APP_NAME || "Squash",
+          role: check.valid ? check.role : void 0,
+          ownerPasswordConfigured: Boolean(ownerHash)
+        }),
         refreshCookie
       );
     }
@@ -11531,8 +11814,16 @@ var onRequest = async (ctx) => {
         const body = await readJsonBody(request);
         password = String(body.password || "");
       }
-      const ok = password.length > 0 && await verifyPassword(password, env.APP_PASSWORD_HASH);
-      if (!ok) {
+      let matchedRole = null;
+      if (password.length > 0) {
+        const ownerHash = await getOwnerPasswordHash(env);
+        if (ownerHash && await verifyPassword(password, ownerHash)) {
+          matchedRole = "owner";
+        } else if (env.APP_PASSWORD_HASH && await verifyPassword(password, env.APP_PASSWORD_HASH)) {
+          matchedRole = "shared";
+        }
+      }
+      if (!matchedRole) {
         await logActivity(env, {
           level: "warn",
           category: "auth",
@@ -11542,14 +11833,15 @@ var onRequest = async (ctx) => {
         await new Promise((r) => setTimeout(r, 450));
         return errorJson("Incorrect password", 401);
       }
-      const sv = await getSessionVersion(env);
-      const token = await createSessionToken(sv, env.SESSION_SECRET);
+      const sv = await getRoleSessionVersion(env, matchedRole);
+      const token = await createSessionToken(sv, env.SESSION_SECRET, matchedRole);
       const cookie = buildSessionCookieHeader(token, request.url);
       await logActivity(env, {
         level: "ok",
         category: "auth",
         action: "auth.login",
-        message: "Signed in to Squash dashboard"
+        message: matchedRole === "owner" ? "Signed in as Owner" : "Signed in to Squash dashboard",
+        visibility: matchedRole === "owner" ? "private" : "shared"
       });
       const accept = request.headers.get("Accept") || "";
       if (ct.includes("application/x-www-form-urlencoded") && accept.includes("text/html")) {
@@ -11558,56 +11850,130 @@ var onRequest = async (ctx) => {
           headers: { Location: "/", "Set-Cookie": cookie }
         });
       }
-      return withCookie(json({ ok: true, authenticated: true }), cookie);
+      return withCookie(json({ ok: true, authenticated: true, role: matchedRole }), cookie);
     }
     if (path === "/api/auth/logout" && request.method === "POST") {
-      await logActivity(env, { level: "info", category: "auth", action: "auth.logout", message: "Signed out of session" });
+      const versions = await getRoleSessionVersions(env);
+      const curTok = getCookie(request, SESSION_COOKIE_NAME);
+      const curCheck = await verifySessionToken(curTok, versions, env.SESSION_SECRET);
+      await logActivity(env, {
+        level: "info",
+        category: "auth",
+        action: "auth.logout",
+        message: "Signed out of session",
+        visibility: curCheck.valid && curCheck.role === "owner" ? "private" : "shared"
+      });
       return withCookie(json({ ok: true }), buildClearCookieHeader(request.url));
     }
-    const sessionVersion = await getSessionVersion(env);
+    const roleVersions = await getRoleSessionVersions(env);
     const cookieToken = getCookie(request, SESSION_COOKIE_NAME);
-    const verified = await verifySessionToken(cookieToken, sessionVersion, env.SESSION_SECRET);
+    const verified = await verifySessionToken(cookieToken, roleVersions, env.SESSION_SECRET);
     if (!verified.valid) {
       return errorJson("Authentication required", 401);
     }
+    const role = verified.role;
+    const isOwner = role === "owner";
     let slidingCookie = null;
     if (verified.needsRefresh) {
-      const fresh = await createSessionToken(sessionVersion, env.SESSION_SECRET);
+      const fresh = await createSessionToken(roleVersions[role], env.SESSION_SECRET, role);
       slidingCookie = buildSessionCookieHeader(fresh, request.url);
     }
     if (path === "/api/auth/logout-all" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
-      const newVersion = await bumpSessionVersion(env);
+      const requestedTarget = isOwner ? body.targetRole || "self" : "self";
+      if (isOwner && requestedTarget === "shared") {
+        await bumpRoleSessionVersion(env, "shared");
+        await logActivity(env, {
+          level: "info",
+          category: "auth",
+          action: "auth.logout_shared",
+          message: "Signed out all Shared access devices",
+          visibility: "private"
+        });
+        return withCookie(json({ ok: true, loggedOut: false, revokedRole: "shared" }), slidingCookie);
+      }
+      const newVersion = await bumpRoleSessionVersion(env, role);
+      if (isOwner && requestedTarget === "all") {
+        await bumpRoleSessionVersion(env, "shared");
+      }
       await logActivity(env, {
         level: "info",
         category: "auth",
         action: "auth.logout_all",
-        message: body.includeCurrent ? "Revoked all active sessions including current device" : "Revoked all other device sessions"
+        message: body.includeCurrent ? "Revoked all active sessions including current device" : requestedTarget === "all" ? "Revoked all other Owner and Shared sessions" : "Revoked all other device sessions",
+        visibility: isOwner ? "private" : "shared"
       });
       if (body.includeCurrent) {
         return withCookie(json({ ok: true, loggedOut: true }), buildClearCookieHeader(request.url));
       }
-      const fresh = await createSessionToken(newVersion, env.SESSION_SECRET);
+      const fresh = await createSessionToken(newVersion, env.SESSION_SECRET, role);
       return withCookie(json({ ok: true, loggedOut: false }), buildSessionCookieHeader(fresh, request.url));
+    }
+    if (path === "/api/auth/owner-password" && request.method === "POST") {
+      if (!isOwner) return errorJson("Owner access required", 403);
+      const body = await readJsonBody(request);
+      const curPw = String(body.currentPassword || "");
+      const newPw = String(body.newPassword || "");
+      if (newPw.length < 6 || newPw.length > 128) {
+        return errorJson("New Owner password must be 6\u2013128 characters.", 400);
+      }
+      const curHash = await getOwnerPasswordHash(env);
+      if (!curHash || !await verifyPassword(curPw, curHash)) {
+        await new Promise((r) => setTimeout(r, 400));
+        return errorJson("Current Owner password is incorrect.", 401);
+      }
+      if (env.APP_PASSWORD_HASH && await verifyPassword(newPw, env.APP_PASSWORD_HASH)) {
+        return errorJson("Owner password must be different from the Shared password.", 400);
+      }
+      const nextHash = await hashPassword(newPw);
+      await saveSettingKey(env, "owner_password_hash", nextHash);
+      const nextVer = await bumpRoleSessionVersion(env, "owner");
+      const fresh = await createSessionToken(nextVer, env.SESSION_SECRET, "owner");
+      await logActivity(env, {
+        level: "ok",
+        category: "auth",
+        action: "auth.owner_password_changed",
+        message: "Updated Owner password and refreshed Owner sessions",
+        visibility: "private"
+      });
+      return withCookie(json({ ok: true }), buildSessionCookieHeader(fresh, request.url));
     }
     if (path === "/api/bootstrap" && request.method === "GET") {
       const appSettings = await getAppSettings(env);
-      const [composerState, customPresets, albums, bunkrHealth, repoInfo, seedboxHealth, stats, tgRecipientInfo] = await Promise.all([
-        getComposerState(env),
+      const [
+        composerState,
+        sharedComposerState,
+        ownerSettings,
+        privateAlbumIds,
+        customPresets,
+        rawAlbums,
+        bunkrHealth,
+        repoInfo,
+        seedboxHealth,
+        stats,
+        tgRecipientInfo
+      ] = await Promise.all([
+        getComposerState(env, role),
+        isOwner ? getComposerState(env, "shared") : Promise.resolve(void 0),
+        isOwner ? getOwnerSettings(env) : Promise.resolve(void 0),
+        getPrivateBunkrAlbumIds(env),
         listCustomPresets(env),
         bunkrListAlbums(env).catch(() => []),
         bunkrCheck(env),
         getRepoInfo(env),
         getSeedboxHealth(env, { timeoutMs: 5500, settings: appSettings }),
-        getDashboardStats(env, appSettings.monthlyMinuteBudget),
+        getDashboardStats(env, appSettings.monthlyMinuteBudget, isOwner ? "all" : "shared"),
         listTelegramRecipients(env).catch(() => ({ configured: false, ownerId: null, recipients: [] }))
       ]);
+      const albums = isOwner ? rawAlbums.map((a) => ({ ...a, isPrivate: privateAlbumIds.has(String(a.id)) })) : rawAlbums.filter((a) => !privateAlbumIds.has(String(a.id)));
       return withCookie(
         json({
           ok: true,
           appName: env.APP_NAME || "Squash",
-          appSettings,
+          role,
+          appSettings: isOwner ? appSettings : redactSettingsForShared(appSettings),
           composerState,
+          ...isOwner ? { ownerSettings, sharedComposerState, privateAlbumIds: Array.from(privateAlbumIds) } : {},
           customPresets,
           albums,
           stats,
@@ -11621,7 +11987,15 @@ var onRequest = async (ctx) => {
       );
     }
     if (path === "/api/settings" && request.method === "GET") {
-      return withCookie(json({ ok: true, settings: await getAppSettings(env) }), slidingCookie);
+      const s = await getAppSettings(env);
+      return withCookie(
+        json({
+          ok: true,
+          settings: isOwner ? s : redactSettingsForShared(s),
+          ...isOwner ? { ownerSettings: await getOwnerSettings(env) } : {}
+        }),
+        slidingCookie
+      );
     }
     if (path === "/api/settings" && request.method === "PUT") {
       const incoming = await readJsonBody(request);
@@ -11632,6 +12006,12 @@ var onRequest = async (ctx) => {
         ...DEFAULT_APP_SETTINGS,
         ...current,
         ...incoming,
+        // Never allow Shared sessions to overwrite Owner's bot/webhook secrets
+        ...!isOwner ? {
+          discordWebhookUrl: current.discordWebhookUrl,
+          telegramBotToken: current.telegramBotToken,
+          telegramChatId: current.telegramChatId
+        } : {},
         monthlyMinuteBudget: Math.max(100, Math.min(1e5, Number(incoming.monthlyMinuteBudget ?? current.monthlyMinuteBudget) || 2e3)),
         bunkrChunkMb: Math.max(10, Math.min(90, Number(incoming.bunkrChunkMb ?? current.bunkrChunkMb) || 50)),
         seedboxEnabled: typeof incoming.seedboxEnabled === "boolean" ? incoming.seedboxEnabled : current.seedboxEnabled,
@@ -11657,14 +12037,52 @@ var onRequest = async (ctx) => {
         message: "Updated global settings",
         details: { seedboxEnabled: merged.seedboxEnabled, seedboxPublicUploadLimitKbps: merged.seedboxPublicUploadLimitKbps }
       });
-      return withCookie(json({ ok: true, settings: merged }), slidingCookie);
+      return withCookie(json({ ok: true, settings: isOwner ? merged : redactSettingsForShared(merged) }), slidingCookie);
+    }
+    if (path === "/api/settings/owner" && request.method === "PUT") {
+      if (!isOwner) return errorJson("Owner access required", 403);
+      const incoming = await readJsonBody(request);
+      const current = await getOwnerSettings(env);
+      const merged = {
+        ...DEFAULT_OWNER_SETTINGS,
+        ...current,
+        ...incoming,
+        defaultDispatchVisibility: incoming.defaultDispatchVisibility === "shared" ? "shared" : incoming.defaultDispatchVisibility === "private" ? "private" : current.defaultDispatchVisibility
+      };
+      await saveSettingKey(env, "owner_settings", merged);
+      return withCookie(json({ ok: true, ownerSettings: merged }), slidingCookie);
     }
     if (path === "/api/composer-state" && request.method === "GET") {
-      return withCookie(json({ ok: true, state: await getComposerState(env) }), slidingCookie);
+      return withCookie(json({ ok: true, state: await getComposerState(env, role) }), slidingCookie);
     }
     if (path === "/api/composer-state" && request.method === "PUT") {
       const incoming = await readJsonBody(request);
-      const current = await getComposerState(env);
+      const current = await getComposerState(env, role);
+      const merged = {
+        ...DEFAULT_COMPOSER_STATE,
+        ...current,
+        ...incoming,
+        maxParallel: Math.max(
+          1,
+          Math.min(MAX_PARALLEL_RUNNERS, Number(incoming.maxParallel ?? current.maxParallel) || MAX_PARALLEL_RUNNERS)
+        ),
+        config: {
+          ...BASE_ENCODER_CONFIG,
+          ...current.config,
+          ...incoming.config || {}
+        }
+      };
+      await saveSettingKey(env, composerStateKeyForRole(role), merged);
+      return withCookie(json({ ok: true, state: merged }), slidingCookie);
+    }
+    if (path === "/api/composer-state/shared" && request.method === "GET") {
+      if (!isOwner) return errorJson("Owner access required", 403);
+      return withCookie(json({ ok: true, state: await getComposerState(env, "shared") }), slidingCookie);
+    }
+    if (path === "/api/composer-state/shared" && request.method === "PUT") {
+      if (!isOwner) return errorJson("Owner access required", 403);
+      const incoming = await readJsonBody(request);
+      const current = await getComposerState(env, "shared");
       const merged = {
         ...DEFAULT_COMPOSER_STATE,
         ...current,
@@ -11731,6 +12149,7 @@ var onRequest = async (ctx) => {
             userAgent: body.userAgent,
             cookie: body.cookie,
             sourceOverride: body.sourceOverride,
+            allowPrivate: isOwner,
             ...hasGofile ? { gofileTokens } : {}
           })
         )
@@ -11769,7 +12188,7 @@ var onRequest = async (ctx) => {
       const appSettings = await getAppSettings(env);
       const checkSeedbox = Boolean(getSeedboxConfig(env) && appSettings.seedboxEnabled !== false);
       const [{ files: annotatedFilesRaw, alreadyDoneCount }, seedboxMatch] = await Promise.all([
-        annotateTorrentFilesWithHistory(env, infoHash, parsed.files),
+        annotateTorrentFilesWithHistory(env, infoHash, parsed.files, isOwner),
         checkSeedbox ? findSeedboxTorrentByHash(env, infoHash, 1800) : Promise.resolve(null)
       ]);
       const annotatedFiles = seedboxMatch ? await annotateFilesWithSeedboxProgress(env, infoHash, annotatedFilesRaw, 2e3) : annotatedFilesRaw;
@@ -11814,7 +12233,7 @@ var onRequest = async (ctx) => {
       if (stype === "magnet" && targetUrl.toLowerCase().startsWith("magnet:")) {
         const sbRes = await inspectMagnetViaSeedbox(env, targetUrl, 14e3);
         if (sbRes.status === "ready" && sbRes.files?.length) {
-          const histRes = await annotateTorrentFilesWithHistory(env, sbRes.infoHash || null, sbRes.files);
+          const histRes = await annotateTorrentFilesWithHistory(env, sbRes.infoHash || null, sbRes.files, isOwner);
           const seedboxMatch = sbRes.alreadyOnSeedbox && sbRes.infoHash ? await findSeedboxTorrentByHash(env, sbRes.infoHash, 1800) : null;
           await env.DB.prepare(
             `INSERT INTO inspections (id, source_url, source_type, title, status, files_json, torrent_b64, total_size_bytes, created_at, updated_at)
@@ -11950,7 +12369,7 @@ var onRequest = async (ctx) => {
       const appSettings = isTorInsp && row.status === "ready" ? await getAppSettings(env).catch(() => null) : null;
       const checkSb = Boolean(appSettings && appSettings.seedboxEnabled !== false && getSeedboxConfig(env));
       const [histRes, seedboxMatch] = await Promise.all([
-        isTorInsp && row.status === "ready" && rawFiles.length > 0 ? annotateTorrentFilesWithHistory(env, inspHash, rawFiles) : Promise.resolve({ files: rawFiles, alreadyDoneCount: 0 }),
+        isTorInsp && row.status === "ready" && rawFiles.length > 0 ? annotateTorrentFilesWithHistory(env, inspHash, rawFiles, isOwner) : Promise.resolve({ files: rawFiles, alreadyDoneCount: 0 }),
         checkSb && inspHash ? findSeedboxTorrentByHash(env, inspHash, 1500) : Promise.resolve(null)
       ]);
       const finalFiles = seedboxMatch && inspHash && histRes.files.length > 0 ? await annotateFilesWithSeedboxProgress(env, inspHash, histRes.files, 1800) : histRes.files;
@@ -12004,11 +12423,18 @@ var onRequest = async (ctx) => {
         await Promise.race([bgAll, new Promise((resolve) => setTimeout(resolve, 4500))]);
       }
       const statusFilter = (url.searchParams.get("status") || "all").toLowerCase();
+      const rawScope = (url.searchParams.get("scope") || "all").toLowerCase();
+      const effectiveScope = isOwner ? rawScope === "private" ? "private" : rawScope === "shared" ? "shared" : "all" : "shared";
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
       const defaultLimit = statusFilter === "active" ? 200 : 120;
       const limit = Math.max(1, Math.min(250, Number(url.searchParams.get("limit") || defaultLimit)));
       const where = [];
       const binds = [];
+      if (effectiveScope === "private") {
+        where.push("visibility = 'private'");
+      } else if (effectiveScope === "shared") {
+        where.push("COALESCE(visibility, 'shared') = 'shared'");
+      }
       if (statusFilter === "active") {
         where.push("status NOT IN ('completed','failed','cancelled')");
       } else if (statusFilter === "completed" || statusFilter === "failed" || statusFilter === "cancelled") {
@@ -12152,11 +12578,35 @@ var onRequest = async (ctx) => {
           }
         }
       }
-      const stats = await getDashboardStats(env, appSettings.monthlyMinuteBudget);
-      return withCookie(json({ ok: true, jobs, stats }), slidingCookie);
+      const [stats, scopeAgg] = await Promise.all([
+        getDashboardStats(env, appSettings.monthlyMinuteBudget, effectiveScope),
+        isOwner ? env.DB.prepare(
+          `SELECT
+                 COUNT(*) AS all_cnt,
+                 SUM(CASE WHEN visibility = 'private' THEN 1 ELSE 0 END) AS priv_cnt,
+                 SUM(CASE WHEN COALESCE(visibility, 'shared') = 'shared' THEN 1 ELSE 0 END) AS shared_cnt
+               FROM jobs`
+        ).first() : Promise.resolve(null)
+      ]);
+      return withCookie(
+        json({
+          ok: true,
+          jobs,
+          stats,
+          ...isOwner && scopeAgg ? {
+            scopeCounts: {
+              all: Number(scopeAgg.all_cnt || 0),
+              private: Number(scopeAgg.priv_cnt || 0),
+              shared: Number(scopeAgg.shared_cnt || 0)
+            }
+          } : {}
+        }),
+        slidingCookie
+      );
     }
     if (path === "/api/jobs" && request.method === "POST") {
       const body = await readJsonBody(request);
+      const jobVisibility = isOwner ? body.visibility === "shared" ? "shared" : "private" : "shared";
       const items = (body.items || []).filter((it) => it && String(it.url || "").trim()).slice(0, 200);
       if (!items.length) return errorJson("Provide at least one source URL or torrent");
       const appSettings = await getAppSettings(env);
@@ -12280,6 +12730,7 @@ var onRequest = async (ctx) => {
             action: "seedbox.stage_ok",
             message: staged.alreadyPresent ? `Matched existing torrent on Seedbox (${staged.hash.slice(0, 10)})` : `Staged torrent on Seedbox (${staged.hash.slice(0, 10)} \xB7 ${staged.trackerTier})`,
             entityId: staged.hash,
+            visibility: jobVisibility,
             details: { alreadyPresent: staged.alreadyPresent, trackerTier: staged.trackerTier, owned: staged.seedboxOwned }
           });
         } catch (err) {
@@ -12289,7 +12740,8 @@ var onRequest = async (ctx) => {
             category: "seedbox",
             action: "seedbox.stage_failed",
             message: `Seedbox staging failed (${msg}) \u2014 dispatch aborted to avoid silent GitHub WARP fallback`,
-            entityId: grp.infoHash || null
+            entityId: grp.infoHash || null,
+            visibility: jobVisibility
           });
           return errorJson(
             `Seedbox staging failed (${msg}). Nothing was started on GitHub Runner \u2014 retry in a moment or switch Download to Runner.`,
@@ -12304,7 +12756,14 @@ var onRequest = async (ctx) => {
       const needsBunkrAlbum = delivery !== "telegram";
       const mode = body.albumMode || "none";
       if (needsBunkrAlbum && mode === "existing" && body.albumId) {
-        albumId = String(body.albumId);
+        const reqAlbId = String(body.albumId);
+        if (!isOwner) {
+          const privSet = await getPrivateBunkrAlbumIds(env);
+          if (privSet.has(reqAlbId)) {
+            return errorJson("Selected Bunkr album is not available.", 403);
+          }
+        }
+        albumId = reqAlbId;
         albumName = body.albumName || null;
         albumUrl = body.albumUrl || null;
       } else if (needsBunkrAlbum && (mode === "create_new" || mode === "auto_per_batch")) {
@@ -12315,6 +12774,11 @@ var onRequest = async (ctx) => {
           albumId = String(created.id);
           albumName = created.name;
           albumUrl = created.url;
+          if (jobVisibility === "private") {
+            await addPrivateBunkrAlbumId(env, albumId).catch(() => {
+            });
+            createdAlbum = { ...created, isPrivate: true };
+          }
         } catch (err) {
           if (!config.fallbackToRelease) {
             return errorJson(`Could not create Bunkr album: ${err instanceof Error ? err.message : "error"}`, 502);
@@ -12408,8 +12872,8 @@ var onRequest = async (ctx) => {
           env.DB.prepare(
             `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
              progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-             selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             selected_files, inspection_id, input_size_bytes, destination, visibility, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             jobId,
             batchId,
@@ -12430,6 +12894,7 @@ var onRequest = async (ctx) => {
             item.inspectionId || null,
             item.knownSizeBytes ?? null,
             delivery,
+            jobVisibility,
             ts,
             ts
           )
@@ -12501,6 +12966,7 @@ var onRequest = async (ctx) => {
             action: "job.dispatch",
             message: `Dispatched ${immediateDispatchIds.length} job${immediateDispatchIds.length === 1 ? "" : "s"} (${sbCount > 0 ? "Seedbox" : "Runner"}, cap ${Math.min(maxParallel, immediateDispatchIds.length)}\xD7)${deferredJobIds.length > 0 ? ` \xB7 ${deferredJobIds.length} waiting on ${sbLabelName}` : ""}`,
             entityId: batchId || immediateDispatchIds[0] || null,
+            visibility: jobVisibility,
             details: {
               count: immediateDispatchIds.length,
               deferred: deferredJobIds.length,
@@ -12530,7 +12996,8 @@ var onRequest = async (ctx) => {
             category: "github",
             action: "job.dispatch_failed",
             message: `GitHub dispatch failed (${immediateDispatchIds.length} job(s)): ${msg}`,
-            entityId: batchId || immediateDispatchIds[0] || null
+            entityId: batchId || immediateDispatchIds[0] || null,
+            visibility: jobVisibility
           });
           return errorJson(msg, 502);
         }
@@ -12541,6 +13008,7 @@ var onRequest = async (ctx) => {
           action: "seedbox.deferred",
           message: `Staged ${deferredJobIds.length} job${deferredJobIds.length === 1 ? "" : "s"} on ${sbLabelName} \u2014 GitHub runner will auto-start at 100%`,
           entityId: batchId || deferredJobIds[0] || null,
+          visibility: jobVisibility,
           details: { deferred: deferredJobIds.length, maxParallel }
         });
       }
@@ -12571,6 +13039,10 @@ var onRequest = async (ctx) => {
       if (mode === "existing") {
         const rawId = String(body.albumId || "").trim();
         if (!rawId) return errorJson("Select a target Bunkr album");
+        if (!isOwner) {
+          const privSet = await getPrivateBunkrAlbumIds(env);
+          if (privSet.has(rawId)) return errorJson("Selected Bunkr album is not available.", 403);
+        }
         albumId = rawId;
         albumName = body.albumName?.trim() || null;
         albumUrl = body.albumUrl?.trim() || null;
@@ -12598,12 +13070,14 @@ var onRequest = async (ctx) => {
       const updatedIds = [];
       const uploadingIds = [];
       const skippedIds = [];
+      let anyUpdatedShared = false;
       for (const jid of jobIds) {
-        const row = await env.DB.prepare("SELECT id, status FROM jobs WHERE id = ?").bind(jid).first();
-        if (!row || ["completed", "failed", "cancelled"].includes(row.status)) {
+        const row = await env.DB.prepare("SELECT id, status, visibility FROM jobs WHERE id = ?").bind(jid).first();
+        if (!row || !isOwner && row.visibility === "private" || ["completed", "failed", "cancelled"].includes(row.status)) {
           skippedIds.push(jid);
           continue;
         }
+        if (row.visibility !== "private") anyUpdatedShared = true;
         await env.DB.prepare(
           `UPDATE jobs SET album_id = ?, album_name = ?, album_url = ?, updated_at = ?
            WHERE id = ? AND status NOT IN ('completed','failed','cancelled')`
@@ -12623,6 +13097,11 @@ var onRequest = async (ctx) => {
           }
         }
       }
+      if (isOwner && createdAlbum && updatedIds.length > 0 && !anyUpdatedShared) {
+        await addPrivateBunkrAlbumId(env, String(createdAlbum.id)).catch(() => {
+        });
+        createdAlbum = { ...createdAlbum, isPrivate: true };
+      }
       return withCookie(
         json({
           ok: true,
@@ -12636,8 +13115,9 @@ var onRequest = async (ctx) => {
       );
     }
     if (path === "/api/jobs/failed" && request.method === "DELETE") {
+      const deadVisAnd = isOwner ? "" : "AND COALESCE(visibility, 'shared') = 'shared'";
       const { results: deadRows } = await env.DB.prepare(
-        "SELECT id FROM jobs WHERE status IN ('failed','cancelled') AND (release_tag IS NULL OR release_tag = '') LIMIT 200"
+        `SELECT id FROM jobs WHERE status IN ('failed','cancelled') AND (release_tag IS NULL OR release_tag = '') ${deadVisAnd} LIMIT 200`
       ).all();
       const deadIds = (deadRows || []).map((r) => r.id);
       if (deadIds.length > 0) {
@@ -12671,13 +13151,44 @@ var onRequest = async (ctx) => {
       const body = await request.json().catch(() => ({}));
       const res = await retryJobsBatch(env, {
         jobIds: Array.isArray(body.jobIds) ? body.jobIds : void 0,
-        dedupeActiveOrCompleted: body.dedupe !== false
+        dedupeActiveOrCompleted: body.dedupe !== false,
+        allowPrivate: isOwner
       });
       if (!res.ok) return errorJson(res.error || "Could not retry failed jobs", 400);
       return withCookie(json(res), slidingCookie);
     }
+    const mVis = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/visibility$/);
+    if (mVis && request.method === "PATCH") {
+      if (!isOwner) return errorJson("Owner access required", 403);
+      const body = await readJsonBody(request);
+      if (body.visibility !== "private" && body.visibility !== "shared") {
+        return errorJson('visibility must be "private" or "shared"', 400);
+      }
+      const row = await env.DB.prepare("SELECT id, title FROM jobs WHERE id = ?").bind(mVis[1]).first();
+      if (!row) return errorJson("Job not found", 404);
+      const ts = nowIso();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE jobs SET visibility = ?, updated_at = ? WHERE id = ?").bind(body.visibility, ts, row.id),
+        env.DB.prepare("UPDATE activity_logs SET visibility = ? WHERE entity_id = ?").bind(body.visibility, row.id)
+      ]);
+      await logActivity(env, {
+        level: "info",
+        category: "job",
+        action: "job.visibility",
+        message: body.visibility === "shared" ? `Moved "${row.title.slice(0, 75)}" to Shared history` : `Marked "${row.title.slice(0, 75)}" as Private (Owner-only)`,
+        entityId: row.id,
+        visibility: "private"
+      });
+      return withCookie(json({ ok: true, id: row.id, visibility: body.visibility }), slidingCookie);
+    }
     const mPrev = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/preview$/);
     if (mPrev && request.method === "GET") {
+      if (!isOwner) {
+        const jobVisRow = await env.DB.prepare("SELECT visibility FROM jobs WHERE id = ?").bind(mPrev[1]).first();
+        if (!jobVisRow || jobVisRow.visibility === "private") {
+          return errorJson("Preview not found or expired", 404);
+        }
+      }
       const size = (url.searchParams.get("size") || "thumb").toLowerCase() === "full" ? "full" : "thumb";
       const col = size === "full" ? "full_b64" : "thumb_b64";
       const assetCol = size === "full" ? "full_asset_id" : "thumb_asset_id";
@@ -12728,8 +13239,8 @@ var onRequest = async (ctx) => {
       const body = await readJsonBody(request);
       const cleanTitle = String(body.title || "").replace(/[\r\n\t\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
       if (!cleanTitle) return errorJson("Enter a non-empty filename.", 400);
-      const row = await env.DB.prepare("SELECT id, status, total_files_count, config_json FROM jobs WHERE id = ?").bind(mRename[1]).first();
-      if (!row) return errorJson("Job not found", 404);
+      const row = await env.DB.prepare("SELECT id, status, total_files_count, config_json, visibility FROM jobs WHERE id = ?").bind(mRename[1]).first();
+      if (!row || !isOwner && row.visibility === "private") return errorJson("Job not found", 404);
       if (["completed", "failed", "cancelled"].includes(row.status)) {
         return errorJson(`Cannot rename a ${row.status} job \u2014 only active jobs can be renamed before upload.`, 409);
       }
@@ -12761,8 +13272,8 @@ var onRequest = async (ctx) => {
     const mSkipEnc = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/skip-encode$/);
     if (mSkipEnc && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
-      const row = await env.DB.prepare("SELECT id, status, config_json, destination FROM jobs WHERE id = ?").bind(mSkipEnc[1]).first();
-      if (!row) return errorJson("Job not found", 404);
+      const row = await env.DB.prepare("SELECT id, status, config_json, destination, visibility FROM jobs WHERE id = ?").bind(mSkipEnc[1]).first();
+      if (!row || !isOwner && row.visibility === "private") return errorJson("Job not found", 404);
       const allowedStatuses = /* @__PURE__ */ new Set(["queued", "preflight", "cleanup", "downloading", "probing", "encoding"]);
       if (!allowedStatuses.has(row.status)) {
         return errorJson(`Cannot skip compression while job is ${row.status}`, 409);
@@ -12836,8 +13347,8 @@ var onRequest = async (ctx) => {
       const uploadingIds = [];
       const skippedIds = [];
       for (const jid of jobIds) {
-        const row = await env.DB.prepare("SELECT id, status, destination, config_json FROM jobs WHERE id = ?").bind(jid).first();
-        if (!row || ["completed", "failed", "cancelled"].includes(row.status)) {
+        const row = await env.DB.prepare("SELECT id, status, destination, config_json, visibility FROM jobs WHERE id = ?").bind(jid).first();
+        if (!row || !isOwner && row.visibility === "private" || ["completed", "failed", "cancelled"].includes(row.status)) {
           skippedIds.push(jid);
           continue;
         }
@@ -12872,8 +13383,8 @@ var onRequest = async (ctx) => {
     }
     const mSendTgCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram\/cancel$/);
     if (mSendTgCancel && request.method === "POST") {
-      const row = await env.DB.prepare("SELECT id, config_json FROM jobs WHERE id = ?").bind(mSendTgCancel[1]).first();
-      if (!row) return errorJson("Job not found", 404);
+      const row = await env.DB.prepare("SELECT id, config_json, visibility FROM jobs WHERE id = ?").bind(mSendTgCancel[1]).first();
+      if (!row || !isOwner && row.visibility === "private") return errorJson("Job not found", 404);
       const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
       const rel = curCfg.telegramRelay;
       if (!rel || !["queued", "running"].includes(rel.status)) {
@@ -12899,8 +13410,8 @@ var onRequest = async (ctx) => {
     }
     const mSendTgDismiss = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/send-telegram\/dismiss$/);
     if (mSendTgDismiss && request.method === "POST") {
-      const row = await env.DB.prepare("SELECT id, config_json FROM jobs WHERE id = ?").bind(mSendTgDismiss[1]).first();
-      if (!row) return errorJson("Job not found", 404);
+      const row = await env.DB.prepare("SELECT id, config_json, visibility FROM jobs WHERE id = ?").bind(mSendTgDismiss[1]).first();
+      if (!row || !isOwner && row.visibility === "private") return errorJson("Job not found", 404);
       const curCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(row.config_json, {}) };
       if (curCfg.telegramRelay && !["queued", "running"].includes(curCfg.telegramRelay.status)) {
         curCfg.telegramRelay = null;
@@ -12915,9 +13426,9 @@ var onRequest = async (ctx) => {
       if (!checked.configured) return errorJson("Telegram bot is not configured yet.", 400);
       if (!checked.valid.length) return errorJson("Select at least one Telegram recipient.", 400);
       const jobRow = await env.DB.prepare(
-        "SELECT id, title, status, destination, album_name, album_url, input_size_bytes, duration_sec, config_json FROM jobs WHERE id = ?"
+        "SELECT id, title, status, destination, album_name, album_url, input_size_bytes, duration_sec, config_json, visibility FROM jobs WHERE id = ?"
       ).bind(mSendTg[1]).first();
-      if (!jobRow) return errorJson("Job not found", 404);
+      if (!jobRow || !isOwner && jobRow.visibility === "private") return errorJson("Job not found", 404);
       if (jobRow.status === "failed" || jobRow.status === "cancelled") {
         return errorJson(`Cannot send a ${jobRow.status} job to Telegram \u2014 use Retry instead.`, 409);
       }
@@ -13010,7 +13521,8 @@ var onRequest = async (ctx) => {
                 category: "telegram",
                 action: "telegram.instant_copy",
                 message: `Instant-copied "${jobRow.title.slice(0, 80)}" (${targetFiles.length} file${targetFiles.length === 1 ? "" : "s"}) to ${copyRes.deliveredChatIds.length} user(s)`,
-                entityId: jobRow.id
+                entityId: jobRow.id,
+                visibility: jobRow.visibility === "private" ? "private" : "shared"
               }).catch(() => {
               })
             );
@@ -13119,7 +13631,8 @@ var onRequest = async (ctx) => {
           category: "telegram",
           action: "telegram.relay_started",
           message: `Started Bunkr \u2192 Telegram relay for "${jobRow.title.slice(0, 80)}" (${httpFiles.length} file${httpFiles.length === 1 ? "" : "s"}) \u2192 ${checked.valid.length} user(s)`,
-          entityId: jobRow.id
+          entityId: jobRow.id,
+          visibility: jobRow.visibility === "private" ? "private" : "shared"
         }).catch(() => {
         })
       );
@@ -13136,7 +13649,7 @@ var onRequest = async (ctx) => {
     }
     const mCancel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/cancel$/);
     if (mCancel && request.method === "POST") {
-      const res = await cancelJobCleanly(env, mCancel[1], "web");
+      const res = await cancelJobCleanly(env, mCancel[1], "web", isOwner);
       if (!res.found) return errorJson("Job not found", 404);
       return withCookie(
         json({
@@ -13151,20 +13664,21 @@ var onRequest = async (ctx) => {
     }
     const mRetryNow = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry-now$/);
     if (mRetryNow && request.method === "POST") {
-      const res = await triggerDeferredRetryNow(env, mRetryNow[1]);
-      if (!res.ok) return errorJson(res.error || "Could not retry job now", 400);
+      const res = await triggerDeferredRetryNow(env, mRetryNow[1], isOwner);
+      if (!res.ok) return errorJson(res.error || "Could not retry job now", res.error === "Job not found" ? 404 : 400);
       return withCookie(json({ ok: true, runId: res.runId ?? null }), slidingCookie);
     }
     const mTransferBunkr = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/transfer-bunkr$/);
     if (mTransferBunkr && request.method === "POST") {
-      const res = await triggerBunkrTransferNow(env, mTransferBunkr[1]);
+      const res = await triggerBunkrTransferNow(env, mTransferBunkr[1], isOwner);
       if (!res.ok) return errorJson(res.error || "Could not start Bunkr transfer", 400);
       return withCookie(json({ ok: true, transferId: res.transferId ?? null }), slidingCookie);
     }
     const mRetry = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/retry$/);
     if (mRetry && request.method === "POST") {
       const orig = await env.DB.prepare("SELECT * FROM jobs WHERE id = ?").bind(mRetry[1]).first();
-      if (!orig) return errorJson("Job not found", 404);
+      if (!orig || !isOwner && orig.visibility === "private") return errorJson("Job not found", 404);
+      const retryVis = orig.visibility === "private" ? "private" : "shared";
       const body = await request.json().catch(() => ({}));
       const origCfg = { ...BASE_ENCODER_CONFIG, ...safeJsonParse(orig.config_json, {}) };
       const nextCfg = { ...origCfg, ...body.config || {} };
@@ -13261,8 +13775,8 @@ var onRequest = async (ctx) => {
       await env.DB.prepare(
         `INSERT INTO jobs (id, title, source_url, source_url_hash, source_type, status, stage_label,
          progress_pct, preset_id, preset_name, config_json, album_id, album_name, album_url,
-         selected_files, inspection_id, input_size_bytes, destination, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         selected_files, inspection_id, input_size_bytes, destination, visibility, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         newId,
         String(orig.title),
@@ -13282,6 +13796,7 @@ var onRequest = async (ctx) => {
         orig.inspection_id ?? null,
         orig.input_size_bytes ?? null,
         retryDelivery,
+        retryVis,
         ts,
         ts
       ).run();
@@ -13323,6 +13838,7 @@ var onRequest = async (ctx) => {
           action: "job.retry",
           message: `Retried "${String(orig.title).slice(0, 80)}"${includeSeedbox ? " (Seedbox)" : ""}`,
           entityId: newId,
+          visibility: retryVis,
           details: { runId: dispatched.runId, engine: nextCfg.torrentEngine || null }
         });
       } else {
@@ -13331,7 +13847,8 @@ var onRequest = async (ctx) => {
           category: "seedbox",
           action: "seedbox.deferred",
           message: `Retried "${String(orig.title).slice(0, 80)}" on ${sbLbl} \u2014 GitHub runner will auto-start at 100%`,
-          entityId: newId
+          entityId: newId,
+          visibility: retryVis
         });
       }
       if ((orig.status === "failed" || orig.status === "cancelled") && !orig.release_tag) {
@@ -13349,7 +13866,8 @@ var onRequest = async (ctx) => {
     }
     const mDelRel = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)\/release$/);
     if (mDelRel && request.method === "DELETE") {
-      const row = await env.DB.prepare("SELECT release_tag, config_json FROM jobs WHERE id = ?").bind(mDelRel[1]).first();
+      const row = await env.DB.prepare("SELECT release_tag, config_json, visibility FROM jobs WHERE id = ?").bind(mDelRel[1]).first();
+      if (!row || !isOwner && row.visibility === "private") return errorJson("Job not found", 404);
       if (row?.release_tag) {
         const cfg = safeJsonParse(row.config_json, {});
         await deleteReleaseByTag(env, row.release_tag, cfg.bunkrTransfer?.repo || null);
@@ -13364,13 +13882,12 @@ var onRequest = async (ctx) => {
     }
     const mJob = path.match(/^\/api\/jobs\/([A-Za-z0-9_-]+)$/);
     if (mJob && request.method === "DELETE") {
-      if (url.searchParams.get("deleteRelease") === "1") {
-        const row = await env.DB.prepare("SELECT release_tag, config_json FROM jobs WHERE id = ?").bind(mJob[1]).first();
-        if (row?.release_tag) {
-          const cfg = safeJsonParse(row.config_json, {});
-          await deleteReleaseByTag(env, row.release_tag, cfg.bunkrTransfer?.repo || null).catch(() => {
-          });
-        }
+      const targetRow = await env.DB.prepare("SELECT release_tag, config_json, visibility FROM jobs WHERE id = ?").bind(mJob[1]).first();
+      if (!targetRow || !isOwner && targetRow.visibility === "private") return errorJson("Job not found", 404);
+      if (url.searchParams.get("deleteRelease") === "1" && targetRow.release_tag) {
+        const cfg = safeJsonParse(targetRow.config_json, {});
+        await deleteReleaseByTag(env, targetRow.release_tag, cfg.bunkrTransfer?.repo || null).catch(() => {
+        });
       }
       await ensurePreviewTable(env).catch(() => {
       });
@@ -13499,17 +14016,99 @@ var onRequest = async (ctx) => {
       return withCookie(json({ ok: true, health: await bunkrCheck(env) }), slidingCookie);
     }
     if (path === "/api/bunkr/albums" && request.method === "GET") {
-      return withCookie(json({ ok: true, albums: await bunkrListAlbums(env) }), slidingCookie);
+      const [rawAlbums, privateIds] = await Promise.all([bunkrListAlbums(env), getPrivateBunkrAlbumIds(env)]);
+      const albums = isOwner ? rawAlbums.map((a) => ({ ...a, isPrivate: privateIds.has(String(a.id)) })) : rawAlbums.filter((a) => !privateIds.has(String(a.id)));
+      return withCookie(json({ ok: true, albums }), slidingCookie);
     }
     if (path === "/api/bunkr/albums" && request.method === "POST") {
       const body = await readJsonBody(request);
       if (!body.name?.trim()) return errorJson("Album name is required");
       const album = await bunkrCreateAlbum(env, body.name, body.description || "", Boolean(body.public));
-      return withCookie(json({ ok: true, album }), slidingCookie);
+      const markPrivate = isOwner && Boolean(body.isPrivate);
+      if (markPrivate) {
+        await addPrivateBunkrAlbumId(env, String(album.id)).catch(() => {
+        });
+      }
+      return withCookie(json({ ok: true, album: markPrivate ? { ...album, isPrivate: true } : album }), slidingCookie);
+    }
+    const mAlbPriv = path.match(/^\/api\/bunkr\/albums\/(\d+)\/privacy$/);
+    if (mAlbPriv && request.method === "PATCH") {
+      if (!isOwner) return errorJson("Owner access required", 403);
+      const body = await readJsonBody(request);
+      const privateAlbumIds = await setBunkrAlbumPrivacy(env, mAlbPriv[1], Boolean(body.isPrivate));
+      return withCookie(json({ ok: true, id: mAlbPriv[1], isPrivate: Boolean(body.isPrivate), privateAlbumIds }), slidingCookie);
     }
     if (path === "/api/bunkr/uploads" && request.method === "GET") {
       const page = Math.max(0, Number(url.searchParams.get("page") || 0) || 0);
       const data = await bunkrListUploads(env, page);
+      if (!isOwner && data.files.length > 0) {
+        const privateAlbumIds = await getPrivateBunkrAlbumIds(env);
+        const pageUrls = Array.from(new Set(data.files.map((f) => String(f.url || "").trim()).filter(Boolean)));
+        const pageNames = Array.from(
+          new Set(data.files.map((f) => String(f.original || f.name || "").trim().toLowerCase()).filter(Boolean))
+        );
+        const privateUrls = /* @__PURE__ */ new Set();
+        const sharedUrls = /* @__PURE__ */ new Set();
+        const privateSlugs = /* @__PURE__ */ new Set();
+        const sharedSlugs = /* @__PURE__ */ new Set();
+        const privateNames = /* @__PURE__ */ new Set();
+        const sharedNames = /* @__PURE__ */ new Set();
+        for (let i = 0; i < pageUrls.length; i += 40) {
+          const sl = pageUrls.slice(i, i + 40);
+          const ph = sl.map(() => "?").join(",");
+          const rows = await env.DB.prepare(
+            `SELECT jf.url, j.visibility FROM job_files jf JOIN jobs j ON j.id = jf.job_id WHERE jf.url IN (${ph})`
+          ).bind(...sl).all();
+          for (const r of rows.results || []) {
+            const slug = extractBunkrFileSlug(r.url);
+            if (r.visibility === "private") {
+              if (r.url) privateUrls.add(r.url);
+              if (slug) privateSlugs.add(slug);
+            } else {
+              if (r.url) sharedUrls.add(r.url);
+              if (slug) sharedSlugs.add(slug);
+            }
+          }
+        }
+        for (let i = 0; i < pageNames.length; i += 40) {
+          const sl = pageNames.slice(i, i + 40);
+          const ph = sl.map(() => "?").join(",");
+          const rows = await env.DB.prepare(
+            `SELECT jf.url, LOWER(jf.file_name) AS fname, LOWER(COALESCE(jf.original_name, '')) AS oname, j.visibility
+             FROM job_files jf JOIN jobs j ON j.id = jf.job_id
+             WHERE LOWER(jf.file_name) IN (${ph}) OR LOWER(COALESCE(jf.original_name, '')) IN (${ph})`
+          ).bind(...sl, ...sl).all();
+          for (const r of rows.results || []) {
+            const slug = extractBunkrFileSlug(r.url);
+            if (r.visibility === "private") {
+              if (r.fname) privateNames.add(r.fname);
+              if (r.oname) privateNames.add(r.oname);
+              if (slug) privateSlugs.add(slug);
+            } else {
+              if (r.fname) sharedNames.add(r.fname);
+              if (r.oname) sharedNames.add(r.oname);
+              if (slug) sharedSlugs.add(slug);
+            }
+          }
+        }
+        const beforeLen = data.files.length;
+        data.files = data.files.filter((f) => {
+          if (f.albumid && privateAlbumIds.has(String(f.albumid))) return false;
+          const u = String(f.url || "").trim();
+          const slug = extractBunkrFileSlug(u);
+          const nm = String(f.original || f.name || "").trim().toLowerCase();
+          if (u && sharedUrls.has(u)) return true;
+          if (u && privateUrls.has(u)) return false;
+          if (slug && sharedSlugs.has(slug)) return true;
+          if (slug && privateSlugs.has(slug)) return false;
+          if (nm && privateNames.has(nm) && !sharedNames.has(nm)) return false;
+          return true;
+        });
+        const hiddenHere = beforeLen - data.files.length;
+        if (hiddenHere > 0) {
+          data.count = Math.max(data.files.length, data.count - hiddenHere);
+        }
+      }
       try {
         if (data.files.length > 0) {
           await ensurePreviewTable(env).catch(() => {
@@ -13518,12 +14117,13 @@ var onRequest = async (ctx) => {
           const nameList = Array.from(
             new Set(data.files.map((f) => String(f.original || f.name || "").trim().toLowerCase()).filter(Boolean))
           );
+          const visJoin = isOwner ? "" : "JOIN jobs j ON j.id = jf.job_id AND COALESCE(j.visibility, 'shared') = 'shared'";
           const matchedJobs = /* @__PURE__ */ new Map();
           for (let i = 0; i < urlList.length; i += 40) {
             const sl = urlList.slice(i, i + 40);
             const ph = sl.map(() => "?").join(",");
             const rows = await env.DB.prepare(
-              `SELECT job_id, url, file_name FROM job_files WHERE url IN (${ph}) ORDER BY created_at DESC`
+              `SELECT jf.job_id, jf.url, jf.file_name FROM job_files jf ${visJoin} WHERE jf.url IN (${ph}) ORDER BY jf.created_at DESC`
             ).bind(...sl).all();
             for (const r of rows.results || []) {
               if (r.url && !matchedJobs.has(r.url)) matchedJobs.set(r.url, { jobId: r.job_id, fileName: r.file_name });
@@ -13534,7 +14134,7 @@ var onRequest = async (ctx) => {
             const sl = nameList.slice(i, i + 40);
             const ph = sl.map(() => "?").join(",");
             const rows = await env.DB.prepare(
-              `SELECT job_id, file_name FROM job_files WHERE LOWER(file_name) IN (${ph}) ORDER BY created_at DESC`
+              `SELECT jf.job_id, jf.file_name FROM job_files jf ${visJoin} WHERE LOWER(jf.file_name) IN (${ph}) ORDER BY jf.created_at DESC`
             ).bind(...sl).all();
             for (const r of rows.results || []) {
               const k = String(r.file_name || "").toLowerCase();
@@ -13595,6 +14195,7 @@ var onRequest = async (ctx) => {
       const checked = await validateTelegramRecipients(env, body.recipients);
       if (!checked.configured) return errorJson("Telegram bot is not configured yet.", 400);
       if (!checked.valid.length) return errorJson("Select at least one Telegram recipient.", 400);
+      const vaultVis = isOwner ? body.visibility === "shared" ? "shared" : "private" : "shared";
       const fileUrl = String(body.url || "").trim();
       const fileIdStr = body.fileId !== void 0 && body.fileId !== null ? String(body.fileId).trim() : "";
       if (!/^https?:\/\//i.test(fileUrl) && !/^\d+$/.test(fileIdStr)) {
@@ -13634,9 +14235,9 @@ var onRequest = async (ctx) => {
         env.DB.prepare(
           `INSERT INTO jobs (id, batch_id, title, source_url, source_url_hash, source_type, status, stage_label,
            progress_pct, preset_id, preset_name, config_json, album_name, album_url, destination,
-           input_size_bytes, total_files_count, created_at, updated_at)
+           visibility, input_size_bytes, total_files_count, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'bunkr', 'queued', 'Queued for Telegram...', 0, 'direct-send', 'Direct Send',
-                   ?, ?, ?, 'telegram', ?, 1, ?, ?)`
+                   ?, ?, ?, 'telegram', ?, ?, 1, ?, ?)`
         ).bind(
           jobId,
           batchId,
@@ -13646,6 +14247,7 @@ var onRequest = async (ctx) => {
           JSON.stringify(cfg),
           body.albumName || null,
           body.albumUrl || null,
+          vaultVis,
           typeof body.sizeBytes === "number" && body.sizeBytes > 0 ? body.sizeBytes : null,
           ts,
           ts
@@ -13667,9 +14269,11 @@ var onRequest = async (ctx) => {
       return withCookie(json({ ok: true, jobId, recipients: checked.valid }), slidingCookie);
     }
     if (path === "/api/telegram/status" && request.method === "GET") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       return withCookie(json({ ok: true, status: await getTelegramBotStatus(env, request.url) }), slidingCookie);
     }
     if (path === "/api/telegram/setup" && request.method === "POST") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const res = await registerTelegramWebhook(env, request.url);
       if (!res.ok) return errorJson(res.error || "Webhook setup failed", 400);
       return withCookie(
@@ -13678,11 +14282,13 @@ var onRequest = async (ctx) => {
       );
     }
     if (path === "/api/telegram/disconnect" && request.method === "POST") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const res = await deleteTelegramWebhook(env);
       if (!res.ok) return errorJson(res.error || "Webhook disconnect failed", 400);
       return withCookie(json({ ok: true, status: await getTelegramBotStatus(env, request.url) }), slidingCookie);
     }
     if (path === "/api/telegram/test" && request.method === "POST") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const res = await sendTelegramTestPing(env);
       if (!res.ok) return errorJson(res.error || "Failed to send test ping", 400);
       return withCookie(json({ ok: true }), slidingCookie);
@@ -13709,6 +14315,7 @@ var onRequest = async (ctx) => {
       );
     }
     if (path === "/api/telegram/users" && request.method === "POST") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const body = await readJsonBody(request);
       const res = await addTelegramAllowedUser(env, String(body.id || ""), {
         label: typeof body.label === "string" ? body.label : void 0,
@@ -13721,17 +14328,20 @@ var onRequest = async (ctx) => {
         category: "telegram",
         action: "telegram.user_added",
         message: `Added Telegram user ${res.user?.id || body.id}${res.user?.label ? ` (${res.user.label})` : ""}`,
-        entityId: res.user?.id || null
+        entityId: res.user?.id || null,
+        visibility: "private"
       });
       return withCookie(json({ ok: true, user: res.user, users: res.users, recipients: recInfo.recipients }), slidingCookie);
     }
     if (path === "/api/telegram/users/config" && request.method === "PATCH") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const body = await readJsonBody(request);
       const next = await setTelegramAuthConfig(env, body.allowPasswordLogin !== false);
       return withCookie(json({ ok: true, ...next }), slidingCookie);
     }
     const mTgUser = path.match(/^\/api\/telegram\/users\/(\d{5,16})$/);
     if (mTgUser && request.method === "PATCH") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const body = await readJsonBody(request);
       const res = await renameTelegramUser(env, mTgUser[1], typeof body.label === "string" ? body.label : "");
       if (!res.ok) return errorJson(res.error || "Could not rename Telegram user", 400);
@@ -13742,7 +14352,8 @@ var onRequest = async (ctx) => {
         category: "telegram",
         action: "telegram.user_renamed",
         message: nextLabel ? `Renamed Telegram account ${mTgUser[1]} to "${nextLabel}"` : `Cleared custom label for Telegram account ${mTgUser[1]}`,
-        entityId: mTgUser[1]
+        entityId: mTgUser[1],
+        visibility: "private"
       });
       return withCookie(
         json({
@@ -13757,16 +14368,19 @@ var onRequest = async (ctx) => {
       );
     }
     if (mTgUser && request.method === "DELETE") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const res = await removeTelegramAllowedUser(env, mTgUser[1]);
       if (!res.ok) return errorJson(res.error || "Could not remove user", 400);
       const recInfo = await listTelegramRecipients(env);
       return withCookie(json({ ok: true, removed: res.removed, users: res.users, recipients: recInfo.recipients }), slidingCookie);
     }
     if (path === "/api/telegram/inbox" && request.method === "GET") {
-      return withCookie(json({ ok: true, items: await listTelegramInbox(env) }), slidingCookie);
+      const excludeChatId = !isOwner ? (await resolveTelegramCreds(env)).ownerId || void 0 : void 0;
+      return withCookie(json({ ok: true, items: await listTelegramInbox(env, { excludeChatId }) }), slidingCookie);
     }
     if (path === "/api/telegram/inbox" && request.method === "DELETE") {
-      const cleared = await clearTelegramInbox(env);
+      const excludeChatId = !isOwner ? (await resolveTelegramCreds(env)).ownerId || void 0 : void 0;
+      const cleared = await clearTelegramInbox(env, { excludeChatId });
       return withCookie(json({ ok: true, cleared }), slidingCookie);
     }
     if (path === "/api/telegram/inbox/start" && request.method === "POST") {
@@ -13785,6 +14399,8 @@ var onRequest = async (ctx) => {
       } else {
         delete config.telegramRecipients;
       }
+      const excludeChatId = !isOwner ? (await resolveTelegramCreds(env)).ownerId || void 0 : void 0;
+      const inboxVis = isOwner ? body.visibility === "shared" ? "shared" : "private" : "shared";
       const customPresets = await listCustomPresets(env);
       const presetId = body.presetId || "custom";
       const presetObj = BUILTIN_PRESETS.find((p) => p.id === presetId) || customPresets.find((p) => p.id === presetId);
@@ -13802,19 +14418,24 @@ var onRequest = async (ctx) => {
         newAlbumPublic: Boolean(body.newAlbumPublic),
         maxParallel: Number(body.maxParallel || MAX_PARALLEL_RUNNERS),
         cookies: body.cookies,
-        rememberCreatedAlbumInBot: false
+        rememberCreatedAlbumInBot: false,
+        excludeChatId,
+        isOwner,
+        visibility: inboxVis
       });
       return withCookie(json({ ok: true, ...launched }), slidingCookie);
     }
     const mTgItem = path.match(/^\/api\/telegram\/inbox\/([A-Za-z0-9_-]+)$/);
     if (mTgItem && request.method === "PATCH") {
       const body = await readJsonBody(request);
-      const ok = await renameTelegramInboxItem(env, mTgItem[1], String(body.customName || ""));
+      const excludeChatId = !isOwner ? (await resolveTelegramCreds(env)).ownerId || void 0 : void 0;
+      const ok = await renameTelegramInboxItem(env, mTgItem[1], String(body.customName || ""), { excludeChatId });
       if (!ok) return errorJson("Inbox item not found", 404);
       return withCookie(json({ ok: true }), slidingCookie);
     }
     if (mTgItem && request.method === "DELETE") {
-      const ok = await removeTelegramInboxItem(env, mTgItem[1]);
+      const excludeChatId = !isOwner ? (await resolveTelegramCreds(env)).ownerId || void 0 : void 0;
+      const ok = await removeTelegramInboxItem(env, mTgItem[1], { excludeChatId });
       if (!ok) return errorJson("Inbox item not found", 404);
       return withCookie(json({ ok: true }), slidingCookie);
     }
@@ -13858,7 +14479,7 @@ var onRequest = async (ctx) => {
       }
       const res = await getSeedboxTorrentFiles(env, mSbFiles[1]);
       if (!res) return errorJson("Torrent not found on Seedbox", 404);
-      const hist = await annotateTorrentFilesWithHistory(env, res.torrent.hash, res.files);
+      const hist = await annotateTorrentFilesWithHistory(env, res.torrent.hash, res.files, isOwner);
       return withCookie(
         json({
           ok: true,
@@ -13899,15 +14520,17 @@ var onRequest = async (ctx) => {
         category: url.searchParams.get("category") || "all",
         level: url.searchParams.get("level") || "all",
         q: url.searchParams.get("q") || "",
-        limit: Number(url.searchParams.get("limit") || 120)
+        limit: Number(url.searchParams.get("limit") || 120),
+        allowPrivate: isOwner
       });
       return withCookie(json({ ok: true, ...data }), slidingCookie);
     }
     if (path === "/api/logs" && request.method === "DELETE") {
-      const deleted = await clearActivityLogs(env);
+      const deleted = await clearActivityLogs(env, isOwner);
       return withCookie(json({ ok: true, deleted }), slidingCookie);
     }
     if (path === "/api/actions/purge" && request.method === "POST") {
+      if (!isOwner) return errorJson("Owner access required", 403);
       const raw = await request.text().catch(() => "");
       const parsed = raw.trim() ? safeJsonParse(raw, {}) : {};
       const maxAgeHours = typeof parsed.maxAgeHours === "number" && Number.isFinite(parsed.maxAgeHours) && parsed.maxAgeHours >= 0 ? Math.min(24 * 365, parsed.maxAgeHours) : 0;
@@ -13928,6 +14551,7 @@ var onRequest = async (ctx) => {
         category: "github",
         action: "github.runs_purged",
         message: `Cleaned ${result.deleted} finished GitHub Actions run${result.deleted === 1 ? "" : "s"}`,
+        visibility: "private",
         details: { deleted: result.deleted, remaining: result.remaining, failed: result.failed }
       });
       return withCookie(json({ ok: true, ...result }), slidingCookie);
@@ -13939,9 +14563,9 @@ var onRequest = async (ctx) => {
       const [bunkrHealth, repoInfo, recentRuns, seedboxHealth, stats] = await Promise.all([
         bunkrCheck(env),
         getRepoInfo(env),
-        listRecentRuns(env, 8),
+        isOwner ? listRecentRuns(env, 8) : Promise.resolve([]),
         getSeedboxHealth(env, { timeoutMs: 6e3, settings: appSettings }),
-        getDashboardStats(env, appSettings.monthlyMinuteBudget)
+        getDashboardStats(env, appSettings.monthlyMinuteBudget, isOwner ? "all" : "shared")
       ]);
       return withCookie(json({ ok: true, bunkrHealth, repoInfo, recentRuns, seedboxHealth, stats }), slidingCookie);
     }
@@ -14050,7 +14674,7 @@ function createD1RestDatabase(cfg) {
 }
 
 // functions/_lib/vercel-entry.ts
-var SQUASH_BUILD_ID = true ? "1fab83adfb90" : "";
+var SQUASH_BUILD_ID = true ? "c957dad907f2" : "";
 var VERCEL_CTX_SYMBOL = Symbol.for("@vercel/request-context");
 function getVercelWaitUntil() {
   const holder = globalThis[VERCEL_CTX_SYMBOL];
@@ -14095,6 +14719,7 @@ function getEnv() {
     WEBHOOK_SECRET: (e.WEBHOOK_SECRET || "").trim(),
     SESSION_SECRET: (e.SESSION_SECRET || "").trim(),
     APP_PASSWORD_HASH: (e.APP_PASSWORD_HASH || "").trim(),
+    OWNER_PASSWORD_HASH: (e.OWNER_PASSWORD_HASH || "").trim() || void 0,
     SEEDBOX_QBT_URL: (e.SEEDBOX_QBT_URL || "").trim() || void 0,
     SEEDBOX_QBT_USER: (e.SEEDBOX_QBT_USER || "").trim() || void 0,
     SEEDBOX_QBT_PASS: (e.SEEDBOX_QBT_PASS || "").trim() || void 0,

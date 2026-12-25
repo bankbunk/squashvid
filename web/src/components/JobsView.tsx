@@ -11,6 +11,7 @@ import {
   CheckSquare,
   HardDrive,
   Loader2,
+  Lock,
   PackageX,
   Pencil,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
   Square,
   Trash2,
   Upload,
+  Users,
   AlertTriangle,
   Sparkles,
   Clock,
@@ -29,7 +31,16 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { BunkrAlbum, DashboardStats, DeliveryMode, JobRecord, JobStatus, TelegramRecipientOption } from '@shared/types.ts';
+import type {
+  BunkrAlbum,
+  DashboardStats,
+  DeliveryMode,
+  JobRecord,
+  JobScopeFilter,
+  JobStatus,
+  TelegramRecipientOption,
+  UserRole,
+} from '@shared/types.ts';
 import { api } from '../lib/api.ts';
 import { copyToClipboard, fmtBytes, fmtClock, fmtDuration, fmtRelativeTime, fmtSourceDisplay, formatBunkrAlbumUrl, sourceLabel } from '../lib/format.ts';
 import { Modal } from './Modal.tsx';
@@ -195,6 +206,10 @@ const SUPPORTS_SIBLING_INDEX =
 const MAX_STAGGER_NEW_CARDS = 8;
 
 interface JobsViewProps {
+  role?: UserRole;
+  scopeFilter?: JobScopeFilter;
+  onScopeFilterChange?: (s: JobScopeFilter) => void;
+  scopeCounts?: { all: number; private: number; shared: number } | null;
   jobs: JobRecord[];
   stats: DashboardStats;
   isPrivateRepo: boolean;
@@ -223,6 +238,10 @@ interface JobsViewProps {
 }
 
 export function JobsView({
+  role = 'shared',
+  scopeFilter = 'all',
+  onScopeFilterChange,
+  scopeCounts = null,
   jobs,
   stats,
   isPrivateRepo,
@@ -705,6 +724,25 @@ export function JobsView({
     }
   }
 
+  async function handleToggleVisibility(job: JobRecord) {
+    const nextVis = job.visibility === 'private' ? 'shared' : 'private';
+    setBusyId(job.id);
+    try {
+      await api.setJobVisibility(job.id, nextVis);
+      notify(
+        nextVis === 'private'
+          ? 'Moved job to Private (hidden from Shared account)'
+          : 'Moved job to Shared (visible to both accounts)',
+        'ok',
+      );
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not change job visibility', 'err');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   const quotaPct = Math.min(100, (stats.monthMinutesUsed / Math.max(1, stats.monthMinuteBudget)) * 100);
   const quotaClass = quotaPct >= 85 ? 'rose' : quotaPct >= 65 ? 'amber' : '';
 
@@ -834,24 +872,52 @@ export function JobsView({
 
       {/* Filter & Search Toolbar */}
       <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
-        <div className="segmented" role="group" aria-label="Filter jobs by status">
-          {(
-            [
-              ['all', statsLoading ? 'All' : `All (${stats.totalJobs})`],
-              ['active', statsLoading ? 'Active' : `Active (${stats.activeJobs})`],
-              ['completed', statsLoading ? 'Completed' : `Completed (${stats.completedJobs})`],
-              ['failed', statsLoading ? 'Failed' : `Failed (${stats.failedJobs})`],
-            ] as const
-          ).map(([key, lbl]) => (
-            <button
-              key={key}
-              type="button"
-              className={`seg-btn accent ${statusFilter === key ? 'active' : ''}`}
-              onClick={() => onStatusFilterChange(key)}
-            >
-              {lbl}
-            </button>
-          ))}
+        <div className="row-wrap" style={{ gap: 8 }}>
+          <div className="segmented" role="group" aria-label="Filter jobs by status">
+            {(
+              [
+                ['all', statsLoading ? 'All' : `All (${stats.totalJobs})`],
+                ['active', statsLoading ? 'Active' : `Active (${stats.activeJobs})`],
+                ['completed', statsLoading ? 'Completed' : `Completed (${stats.completedJobs})`],
+                ['failed', statsLoading ? 'Failed' : `Failed (${stats.failedJobs})`],
+              ] as const
+            ).map(([key, lbl]) => (
+              <button
+                key={key}
+                type="button"
+                className={`seg-btn accent ${statusFilter === key ? 'active' : ''}`}
+                onClick={() => onStatusFilterChange(key)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {role === 'owner' && onScopeFilterChange ? (
+            <div className="segmented" role="group" aria-label="Filter jobs by visibility">
+              {(
+                [
+                  ['all', 'All', scopeCounts?.all],
+                  ['private', 'Private', scopeCounts?.private],
+                  ['shared', 'Shared', scopeCounts?.shared],
+                ] as const
+              ).map(([key, lbl, cnt]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`seg-btn ${key === 'private' ? 'purple' : key === 'shared' ? 'amber' : 'accent'} ${scopeFilter === key ? 'active' : ''}`}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  onClick={() => onScopeFilterChange(key)}
+                >
+                  {key === 'private' ? (
+                    <Lock size={10} aria-hidden="true" />
+                  ) : key === 'shared' ? (
+                    <Users size={10} aria-hidden="true" />
+                  ) : null}
+                  {typeof cnt === 'number' && !statsLoading ? `${lbl} (${cnt})` : lbl}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         <div className="row" style={{ flex: '1 1 260px', maxWidth: 540, flexWrap: 'wrap' }}>
@@ -1273,6 +1339,17 @@ export function JobsView({
                         onClick: () => void doCopy(`src-${job.id}`, job.source_url, 'Copied source URL'),
                       });
                     }
+                    if (role === 'owner') {
+                      const isPriv = job.visibility === 'private';
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'visibility',
+                        label: isPriv ? 'Move to Shared' : 'Make Private',
+                        icon: isPriv ? <Users size={12} /> : <Lock size={12} />,
+                        disabled: isBusy,
+                        onClick: () => void handleToggleVisibility(job),
+                      });
+                    }
                   } else if (job.status === 'completed') {
                     if (canSendCompletedTg) {
                       menuItems.push({
@@ -1340,6 +1417,17 @@ export function JobsView({
                         onClick: () => void doCopy(`src-${job.id}`, job.source_url, 'Copied source URL'),
                       });
                     }
+                    if (role === 'owner') {
+                      const isPriv = job.visibility === 'private';
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'visibility',
+                        label: isPriv ? 'Move to Shared' : 'Make Private',
+                        icon: isPriv ? <Users size={12} /> : <Lock size={12} />,
+                        disabled: isBusy,
+                        onClick: () => void handleToggleVisibility(job),
+                      });
+                    }
                     menuItems.push({ kind: 'sep', key: 'sep-del' });
                     if (job.release_tag) {
                       menuItems.push({
@@ -1386,6 +1474,17 @@ export function JobsView({
                         label: 'Copy Source URL',
                         icon: <Copy size={12} />,
                         onClick: () => void doCopy(`src-${job.id}`, job.source_url, 'Copied source URL'),
+                      });
+                    }
+                    if (role === 'owner') {
+                      const isPriv = job.visibility === 'private';
+                      menuItems.push({
+                        kind: 'button',
+                        key: 'visibility',
+                        label: isPriv ? 'Move to Shared' : 'Make Private',
+                        icon: isPriv ? <Users size={12} /> : <Lock size={12} />,
+                        disabled: isBusy,
+                        onClick: () => void handleToggleVisibility(job),
                       });
                     }
                     menuItems.push({ kind: 'sep', key: 'sep-del' });
@@ -1440,6 +1539,11 @@ export function JobsView({
                           ) : (
                             <span className="badge">cancelled</span>
                           )}
+                          {role === 'owner' && job.visibility === 'private' ? (
+                            <span className="badge purple" title="Private to Owner — hidden from Shared account">
+                              <Lock size={9} aria-hidden="true" /> private
+                            </span>
+                          ) : null}
                           <span
                             className="badge"
                             title={
@@ -2257,7 +2361,7 @@ export function JobsView({
                 <option value="">Select album…</option>
                 {albums.map((a) => (
                   <option key={a.id} value={String(a.id)}>
-                    {a.name} ({a.uploads ?? 0} files)
+                    {a.isPrivate ? '🔒 ' : ''}{a.name} ({a.uploads ?? 0} files)
                   </option>
                 ))}
               </select>

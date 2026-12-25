@@ -19,6 +19,7 @@ export interface Env {
   WEBHOOK_SECRET: string;
   SESSION_SECRET: string;
   APP_PASSWORD_HASH: string;
+  OWNER_PASSWORD_HASH?: string;
   // Optional Seedbox (Giga-Rapid qBittorrent + Exempt HTTPS/FTPS)
   SEEDBOX_QBT_URL?: string;
   SEEDBOX_QBT_USER?: string;
